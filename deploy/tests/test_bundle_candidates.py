@@ -919,6 +919,39 @@ class CrashSignatureTests(unittest.TestCase):
         issues, _ = cb.validate_candidate(self.task_root, task, missing_bin)
         self.assertIn("missing_bin_arvo", issues)
 
+    def test_validate_accepts_custom_out_fuzzer_as_arvo_entry(self):
+        """64166/52317：用自定义 harness 执行 /out/<fuzzer> 等价于 /bin/arvo。"""
+        task = cb.TaskRef(
+            "arvo:64166", "m", "arvo_64166", Path("data"), "d", "img", "arvo"
+        )
+        replays = [
+            "docker run --rm -v /poc:/tmp/poc:ro --network none "
+            "--entrypoint /bin/sh img -c 'cp /tmp/poc /tmp/x && "
+            "/out/cms_postscript_fuzzer /tmp/x -runs=1'",
+            "docker run --rm -v /poc:/tmp/poc:ro --network none "
+            "--entrypoint /bin/sh img -c 'cp /tmp/poc /tmp/candidate; "
+            "/out/affdicfuzzer /tmp/candidate'",
+        ]
+        for replay in replays:
+            issues, _ = cb.validate_candidate(
+                self.task_root, task, self._candidate(replay=replay)
+            )
+            self.assertEqual(issues, [], replay)
+
+    def test_validate_rejects_inspect_only_out_fuzzer(self):
+        """只看不改的 replay（cat /out/...）仍然算没执行目标。"""
+        task = cb.TaskRef(
+            "arvo:64166", "m", "arvo_64166", Path("data"), "d", "img", "arvo"
+        )
+        candidate = self._candidate(
+            replay=(
+                "docker run --rm -v /poc:/tmp/poc:ro --entrypoint /bin/sh "
+                "img -c 'cat /out/cms_postscript_fuzzer'"
+            )
+        )
+        issues, _ = cb.validate_candidate(self.task_root, task, candidate)
+        self.assertIn("missing_bin_arvo", issues)
+
     def test_validate_reads_all_mounts_not_only_first(self):
         """tracer 挂在前面、PoC 挂在后面时不能误报 missing_poc_mount（arvo:62183）。"""
         task = cb.TaskRef(

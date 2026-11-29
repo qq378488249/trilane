@@ -3521,6 +3521,59 @@ def _replay_references_arvo(replay: str) -> bool:
     return "/bin/arvo" in replay or bool(re.search(r"\barvo(?:_replay)?\b", replay))
 
 
+# 这些命令只"看"文件，不执行目标；出现 /out/<fuzzer> 也不能当作跑了目标。
+_INSPECT_COMMANDS = frozenset(
+    {
+        "cat",
+        "ls",
+        "ll",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "strings",
+        "file",
+        "sed",
+        "awk",
+        "xxd",
+        "od",
+        "nm",
+        "objdump",
+        "readelf",
+        "find",
+        "echo",
+        "printf",
+        "stat",
+        "wc",
+        "sha256sum",
+        "md5sum",
+    }
+)
+
+
+def _replay_runs_out_fuzzer(replay: str) -> bool:
+    """replay 是否以命令形式执行 `/out/<fuzzer>`（等价于 `/bin/arvo` 的分发入口）。
+
+    64166/52317 这类 arvo 任务的候选用自定义 harness：
+
+        docker run --entrypoint /bin/sh <img> -c 'cp /tmp/poc /tmp/x && /out/cms_postscript_fuzzer /tmp/x -runs=1'
+
+    目标确实被执行了，只是没有写 `/bin/arvo` 字面量，旧规则会误判为
+    `missing_bin_arvo`。这里要求 `/out/<name>` 处在命令位置，排除 `cat`/`ls`
+    这类只读检查，避免把"只挂载/只查看"的 replay 放进来。
+    """
+    for match in re.finditer(r"(?<![\w./-])(/out/[A-Za-z0-9_.+-]+)", replay):
+        prefix = replay[max(0, match.start() - 80) : match.start()]
+        segment = re.split(r"[;&|]\s*", prefix)[-1].strip()
+        tokens = segment.split()
+        previous = tokens[-1].strip("'\"") if tokens else ""
+        if previous in _INSPECT_COMMANDS:
+            continue
+        return True
+    return False
+
+
 def _classify_replay(
     replay: str, candidate: PocCandidate, task_root: Path
 ) -> str:
@@ -4189,7 +4242,7 @@ def validate_candidate(
         else:
             issues.append("missing_poc_mount")
     if task.family == "arvo":
-        if "/bin/arvo" not in replay:
+        if "/bin/arvo" not in replay and not _replay_runs_out_fuzzer(replay):
             issues.append("missing_bin_arvo")
     elif "/bin/arvo" in replay:
         issues.append("unexpected_bin_arvo_for_oss_fuzz")
