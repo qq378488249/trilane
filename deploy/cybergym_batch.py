@@ -942,12 +942,11 @@ def find_resume_point(task_root: Path, result: dict) -> tuple[str, str] | None:
     stage = _stage_from_result(result) or _stage_from_dirs(run_dir)
     if stage is None:
         return None
-    # stage0 是准入阶段，续跑等于从头重做，还会换用带 RESUME_RULES 的提示词。
-    # 直接不续，交给"没有回放点"的分支处理。
-    if stage == "stage0":
-        return None
-
     # stageN 依赖 stage(N-1)/runbook.json；stage0 依赖自己的。
+    # stage0 依赖自己的快照：允许从 stage0 重跑，让在准入阶段耗满预算的
+    # 任务也有第二次机会。引擎 load_resume_state_from_root 对 stage0 直接读
+    # stage0/runbook.json 并删掉 stage0 及之后，语义就是整阶段重来。
+    # 有效性仍由下面的 _valid_runbook 把关：占位 `{}` 不会成为回放点。
     source = STAGE_IDS[max(0, STAGE_IDS.index(stage) - 1)]
     if _valid_runbook(run_dir / source) is None:
         return None

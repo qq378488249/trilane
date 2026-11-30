@@ -117,14 +117,24 @@ class FindResumePointTests(unittest.TestCase):
         result = {"stages": [{"id": "stage2", "status": "active"}]}
         self.assertIsNone(cb.find_resume_point(self.root, result))
 
-    def test_stage0_is_never_resumed(self):
+    def test_stage0_resumes_from_own_runbook(self):
         make_run(self.state, ["stage0"])
-        self.assertIsNone(cb.find_resume_point(self.root, {}))
-        self.assertIsNone(
+        self.assertEqual(
+            cb.find_resume_point(self.root, {}),
+            ("trilane-20261115-161706", "stage0"),
+        )
+        self.assertEqual(
             cb.find_resume_point(
                 self.root, {"stages": [{"id": "stage0", "status": "active"}]}
-            )
+            ),
+            ("trilane-20261115-161706", "stage0"),
         )
+
+    def test_stage0_placeholder_runbook_is_not_resumed(self):
+        """stage0 的 `{}` 占位不是有效快照，不能作为整阶段重来的回放点。"""
+        run_dir = make_run(self.state, ["stage0"])
+        (run_dir / "stage0" / "runbook.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(cb.find_resume_point(self.root, {}))
 
     def test_placeholder_runbook_is_ignored(self):
         """引擎初始化写的 `{}` 占位不是有效快照，不能被当成回放点。"""
@@ -516,8 +526,8 @@ class RunOneRetryTests(unittest.TestCase):
         )
         self.assertEqual(record["resume_attempts"][0]["outcome"], "completed")
 
-    def test_first_probe_ignores_stage0_active(self):
-        """result.json 显示 stage0 时（只跑了个开头），首轮不该续跑。"""
+    def test_first_probe_resumes_stage0_active(self):
+        """result.json 显示 stage0 且有有效快照时，首轮也从 stage0 续跑。"""
         self._seed_interrupted_run()
         out = self.work_root / "arvo_3938" / "out"
         out.mkdir(parents=True, exist_ok=True)
@@ -532,8 +542,11 @@ class RunOneRetryTests(unittest.TestCase):
             self._args(resume="timeout", agent_retries=1),
             self._first_directive_agent(calls),
         )
-        self.assertFalse(calls["directive"].startswith("TRILANE_RESUME_RUN%"))
-        self.assertEqual(record["resume_attempts"], [])
+        self.assertEqual(
+            calls["directive"],
+            "TRILANE_RESUME_RUN% run=trilane-20261115-161706 stage=stage0",
+        )
+        self.assertEqual(len(record["resume_attempts"]), 1)
 
     def test_first_probe_uses_result_json_stage(self):
         """result.json 指向 stage3 时，首轮从 stage3 续跑。"""

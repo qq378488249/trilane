@@ -199,8 +199,9 @@ while (
 
 可行性校验（不满足就不续跑，退回从头）：
 
-- 目标 stage **不能是 `stage0`**（准入阶段续跑等于从头重做，且会换用带
-  `RESUME_RULES` 的提示词）；
+- 目标 stage **可以是 `stage0`**：`load_resume_state_from_root` 对 stage0 直接
+  读自己的 `stage0/runbook.json` 并删掉 stage0 及之后，相当于从准入阶段整段
+  重来；代价是提示词会带上 `RESUME_RULES`，与全新任务的提示词不同；
 - 目标 stage 的**前一个 stage** 必须存在**有效** `runbook.json`
   （`stageN` 依赖 `stage(N-1)/runbook.json`；`stage0` 依赖自己的）；
 - **`runbook.json` 不能是 `{}` 占位**：引擎初始化时给 6 个 stage 都写
@@ -304,10 +305,7 @@ def find_resume_point(task_root: Path, result: dict) -> tuple[str, str] | None:
     stage = _stage_from_result(result) or _stage_from_dirs(run_dir)
     if stage is None:
         return None
-    # stage0 续跑等于从头重做，还会换用带 RESUME_RULES 的提示词。
-    if stage == "stage0":
-        return None
-
+    # stage0 依赖自己的快照，可以续跑（整阶段重来）；占位由 _valid_runbook 排除。
     idx = STAGE_IDS.index(stage)
     source = STAGE_IDS[max(0, idx - 1)]
     runbook = run_dir / source / "runbook.json"
@@ -521,8 +519,8 @@ TASK_WALL_CLOCK_SEC=0
 
 | 情况 | 行为 |
 |---|---|
-| 超时发生在 stage0（有 `runbook.json`） | **不续跑**（stage0 续跑等于从头重做，且提示词会变），落账为失败，下次批次重跑 |
-| 超时发生在 stage0 开始前（无 runbook.json） | 不续跑，从头跑 |
+| 超时发生在 stage0（有有效 `runbook.json`） | 从 stage0 续跑（整阶段重来，提示词带 `RESUME_RULES`） |
+| 超时发生在 stage0 且只有 `{}` 占位快照 | 无有效回放点，不续跑，从头跑 |
 | stage0 目录不存在 | 不续跑（`find_resume_point` 返回 None） |
 | `runbook.json` 损坏 | 不续跑，从头跑 |
 | 上一次是 `container_failed` | 默认不续跑（`--resume always` 才续） |
