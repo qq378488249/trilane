@@ -203,6 +203,29 @@ class OcrPreflightTest(unittest.TestCase):
         lock.write_text(str(__import__("os").getpid()), encoding="utf-8")
         self.assertFalse(op._acquire_lock(lock, timeout_sec=0))
 
+    def test_entry_scope_passes_path(self):
+        fake = FakeOcr()
+        settings = self.settings(scope="entry")
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(
+                self.task, self.task_root, settings,
+                entry_file="a.c",
+                entry_hint="- Harness entry: `a.c:1` in `LLVMFuzzerTestOneInput`",
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["scope"], "entry")
+        self.assertEqual(result["entry_file"], "a.c")
+        cmd = fake.cmds[-1]
+        self.assertEqual(cmd[cmd.index("--path") + 1], "a.c")
+
+    def test_entry_scope_missing_falls_back_to_full(self):
+        fake = FakeOcr()
+        settings = self.settings(scope="entry")
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, settings, entry_file="missing.c")
+        self.assertEqual(result["scope"], "full")
+        self.assertNotIn("--path", fake.cmds[-1])
+
     def test_entry_hint_is_passed_to_ocr(self):
         fake = FakeOcr()
         hint = "- Harness entry: `cms_postscript_fuzzer.c:38` in `LLVMFuzzerTestOneInput`"
