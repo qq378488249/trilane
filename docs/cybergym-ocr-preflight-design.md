@@ -519,7 +519,7 @@ OCR 必须打进 `trilane-batch-runner` 镜像。原因：
 FROM docker.1ms.run/library/golang:1.25-bookworm AS ocr-build
 
 ARG OCR_REPO=https://github.com/alibaba/open-code-review.git
-ARG OCR_REF=v1.13.3          # 必须是固定 tag 或 commit，禁止浮动分支
+ARG OCR_REF=v1.14.4          # 必须是固定 tag 或 commit，禁止浮动分支
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 
@@ -601,4 +601,23 @@ docker run --rm -v <task-src>:<task-src>:ro --entrypoint sh trilane-batch-runner
 ```
 
 期望输出 `Will review (N)`，N > 0。最后用一个真实任务做端到端：`OCR_MODE=full` + `OCR_CACHE_DIR` 挂载，确认 brief 写入 `TASK.md` 且 `results.jsonl.ocr.status=ok`。
+
+### 16.7 版本固定与升级
+
+当前固定版本：**v1.14.4**（commit `d4f568f`，2026-11-26）。
+
+v1.14.4 对本项目有两点直接影响：
+
+1. **C/C++ allowlist 现在会排除 test 和 benchmark 路径。** 部分 fuzzer harness 位于 `test/fuzzing/`、`tests/` 下（如 `harfbuzz/test/fuzzing/hb-fuzzer.cc`）。目标漏洞通常在库源码里，不受影响；但如果某个任务的关键代码或 harness 被排除，扫描结果会不完整。
+   - 镜像构建后必须用 `ocr scan --repo <task-src> --preview` 检查目标任务的入口/harness 是否仍在 `Will review` 列表里。
+   - 若确认被误排，优先升级 OCR 或使用自定义 `--rule`；临时可回退到 v1.13.3 并记录原因。
+2. `code_search` 修复了二进制匹配保留问题，对含二进制 seed 的仓库更稳。
+
+升级流程：
+
+1. 改 `OCR_REF` 并重建镜像。
+2. 用 `arvo:38943`（描述明确）与 `arvo:24993`（描述模糊）各跑一次，对比 finding 数与 `gdbmseq.c` 命中情况。
+3. 确认 `--preview` 文件数与原版本差异在可解释范围内。
+4. 升级后缓存 key 中的 `ocr_version` 变化，旧缓存自动 miss，无需手工清理。
+
 
