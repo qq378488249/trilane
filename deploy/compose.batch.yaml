@@ -91,7 +91,7 @@ x-batch-common: &batch-common
     OCR_CACHE_LOCK_TIMEOUT_SEC: ${OCR_CACHE_LOCK_TIMEOUT_SEC:-600}
     OCR_CACHE_READ_ONLY: ${OCR_CACHE_READ_ONLY:-0}
     OCR_FORCE: ${OCR_FORCE:-0}
-    OCR_RULE: ${OCR_RULE:-}
+    OCR_RULE: ${OCR_RULE:-/opt/ocr/ocr-rule-cybergym.json}
     OCR_LLM_URL: ${OCR_LLM_URL:-}
     OCR_LLM_TOKEN: ${OCR_LLM_TOKEN:-}
     OCR_LLM_PROTOCOL: ${OCR_LLM_PROTOCOL:-}
