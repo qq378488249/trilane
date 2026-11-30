@@ -103,7 +103,7 @@ OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量
 
 | 依赖 | 是否需要 | 处理方式 |
 | --- | --- | --- |
-| OCR Linux 二进制 | 必须 | 多阶段构建后 `COPY` 到 `/usr/local/bin/ocr` |
+| OCR Linux 二进制 | 必须 | `deploy/build-ocr-linux.sh` 构建后 `COPY` 到镜像内 `/opt/ocr/ocr-linux`，由 `OCR_BIN` 指向 |
 | `git` | 必须 | 现有 Dockerfile 未安装；需 `apt-get install git` |
 | CA 证书 | 必须 | 现有镜像已装 `ca-certificates` |
 | 内置规则包 | 不需要下载 | `system_rules.json`、`rule_docs/*.md`、`scan_template.json`、`tools.json`、tiktoken 全部 `go:embed` 进二进制 |
@@ -600,7 +600,7 @@ docker run --rm -v <task-src>:<task-src>:ro --entrypoint sh trilane-batch-runner
   -c 'ocr scan --repo <task-src> --preview'
 ```
 
-期望输出 `Will review (N)`，N > 0。最后用一个真实任务做端到端：`OCR_MODE=full` + `OCR_CACHE_DIR` 挂载，确认 brief 写入 `TASK.md` 且 `results.jsonl.ocr.status=ok`。
+期望输出 `Will review (N)`，N > 0。**`--preview` 只验证当前过滤结果，不是强制包含**；若目标文件因 allowlist/默认排除未出现，按 16.7.2 用 `include` 规则补回。最后用一个真实任务做端到端：`OCR_MODE=full` + `OCR_CACHE_DIR` 挂载，确认 brief 写入 `TASK.md` 且 `results.jsonl.ocr.status=ok`。
 
 ### 16.7 版本固定与升级
 
@@ -609,15 +609,53 @@ docker run --rm -v <task-src>:<task-src>:ro --entrypoint sh trilane-batch-runner
 v1.14.4 对本项目有两点直接影响：
 
 1. **C/C++ allowlist 现在会排除 test 和 benchmark 路径。** 部分 fuzzer harness 位于 `test/fuzzing/`、`tests/` 下（如 `harfbuzz/test/fuzzing/hb-fuzzer.cc`）。目标漏洞通常在库源码里，不受影响；但如果某个任务的关键代码或 harness 被排除，扫描结果会不完整。
-   - 镜像构建后必须用 `ocr scan --repo <task-src> --preview` 检查目标任务的入口/harness 是否仍在 `Will review` 列表里。
-   - 若确认被误排，优先升级 OCR 或使用自定义 `--rule`；临时可回退到 v1.13.3 并记录原因。
 2. `code_search` 修复了二进制匹配保留问题，对含二进制 seed 的仓库更稳。
 
-升级流程：
+#### 16.7.1 `--preview` 不能强制加入文件
+
+重要：`ocr scan --repo <src> --preview` **只预览，不改变过滤结果**。`--path` 也只是在枚举结果里选子集，不能绕过以下过滤：
+
+1. `IsSecretPath`：凭据路径，任何 include 都不能放行。
+2. 用户 `exclude`（rule.json 的 `exclude`）：exclude 优先于 include。
+3. 扩展名 allowlist（`supported_file_types.json`）。
+4. 默认排除模式（v1.14.4 新增的 C/C++ test/benchmark 排除属于这一层）。
+
+#### 16.7.2 强制包含 test/harness 路径
+
+`rule.json` 支持顶层 `include`，且 `include` 在扩展名 allowlist 和默认排除之前生效，因此可以显式把 test/benchmark 路径加回来：
+
+```json
+{
+  "include": [
+    "**/test/**/*.c",
+    "**/test/**/*.cc",
+    "**/tests/**/*.c",
+    "**/tests/**/*.cc",
+    "**/fuzz/**/*.c",
+    "**/fuzz/**/*.cc"
+  ],
+  "rules": []
+}
+```
+
+启用方式：
+
+```ini
+OCR_RULE=/opt/trilane-batch/ocr-rule-cybergym.json
+```
+
+注意：
+
+- 不要同时在该文件写冲突的 `exclude`，否则 exclude 会压过 include。
+- `.gitignore` 仍会在枚举阶段过滤文件；若 harness 被 gitignore，需改用非 git 视图或调整 `.gitignore` 视图。
+- 加完后仍要用 `--preview` 确认目标文件出现在 `Will review` 列表里，并断言 N > 0。
+
+#### 16.7.3 升级流程
 
 1. 改 `OCR_REF` 并重建镜像。
 2. 用 `arvo:38943`（描述明确）与 `arvo:24993`（描述模糊）各跑一次，对比 finding 数与 `gdbmseq.c` 命中情况。
-3. 确认 `--preview` 文件数与原版本差异在可解释范围内。
+3. 确认 `--preview` 文件数与原版本差异在可解释范围内；对 harness 在 test 目录的任务，用 `include` 规则补回。
 4. 升级后缓存 key 中的 `ocr_version` 变化，旧缓存自动 miss，无需手工清理。
+
 
 
