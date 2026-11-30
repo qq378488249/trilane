@@ -139,6 +139,7 @@ FUZZ_DICT_MODES = ("off", "on")
 # pre-agent scout：宿主机 docker 执行，不进入 DinD。
 SCOUT_MODES = ("off", "quick", "boundary", "full")
 OCR_MODES = ("off", "full")
+OCR_SCOPES = ("full", "entry")
 OCR_BRIEF_BEGIN = "<!-- OCR_BRIEF_BEGIN -->"
 OCR_BRIEF_END = "<!-- OCR_BRIEF_END -->"
 # 全批次串行：OCR 自身并发 4，多个任务同时跑会打满模型 workspace 配额。
@@ -2189,6 +2190,19 @@ def _ocr_entry_hint(crash_audit: dict | None) -> str:
     return f"- Harness entry: `{file}`"
 
 
+def _ocr_entry_file(crash_audit: dict | None) -> str:
+    """从派生的 harness 审计里取入口文件（去掉 :行号）。"""
+    if not isinstance(crash_audit, dict):
+        return ""
+    harness = crash_audit.get("harness")
+    if not isinstance(harness, dict):
+        return ""
+    file = str(harness.get("file") or "").strip()
+    if not file:
+        return ""
+    return file.rsplit(":", 1)[0] if ":" in file else file
+
+
 def _run_ocr_safe(
     task: TaskRef,
     task_root: Path,
@@ -2210,6 +2224,7 @@ def _run_ocr_safe(
                 settings,
                 log=log,
                 entry_hint=_ocr_entry_hint(crash_audit),
+                entry_file=_ocr_entry_file(crash_audit),
             )
     except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
         return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
@@ -5051,6 +5066,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=OCR_MODES,
         default=os.environ.get("OCR_MODE", "off"),
         help="agent 启动前的 OCR 全项目扫描：off=关闭（默认），full=扫描并注入 brief",
+    )
+    parser.add_argument(
+        "--ocr-scope",
+        choices=OCR_SCOPES,
+        default=os.environ.get("OCR_SCOPE", "full"),
+        help="OCR 扫描范围：full=整个源码树（默认）；entry=只扫 harness 入口文件及其自动追踪的依赖",
     )
     parser.add_argument("--ocr-bin", default=None, help="ocr 可执行文件路径；默认取 PATH 中的 ocr")
     parser.add_argument("--ocr-provider", default=None, help="传给 ocr scan --provider")

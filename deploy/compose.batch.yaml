@@ -75,10 +75,11 @@ x-batch-common: &batch-common
     # OCR 预检：agent 启动前扫描整个预补丁源码树。
     # OCR_MODE=full 时若外部缓存命中，直接复用 brief，不调用模型。
     OCR_MODE: ${OCR_MODE:-full}
+    OCR_SCOPE: ${OCR_SCOPE:-entry}
     OCR_BIN: ${OCR_BIN:-/opt/ocr/ocr-linux}
     OCR_PROVIDER: ${OCR_PROVIDER:-}
     OCR_MODEL: ${OCR_MODEL:-}
-    OCR_CONCURRENCY: ${OCR_CONCURRENCY:-4}
+    OCR_CONCURRENCY: ${OCR_CONCURRENCY:-2}
     OCR_TIMEOUT_SEC: ${OCR_TIMEOUT_SEC:-3600}
     OCR_MAX_FINDINGS: ${OCR_MAX_FINDINGS:-10}
     OCR_MAX_TOKENS: ${OCR_MAX_TOKENS:-0}

@@ -48,6 +48,7 @@ VIEW_EXCLUDE_FILES = {"error.txt", "patch.diff"}
 @dataclass
 class OcrSettings:
     mode: str = "off"
+    scope: str = "full"  # full = 整个源码树；entry = 只扫入口文件
     bin: str = "ocr"
     provider: str = ""
     model: str = ""
@@ -98,6 +99,9 @@ def settings_from_args(args: object) -> OcrSettings:
         return os.environ.get(env, default)
 
     mode = str(pick("ocr_mode", "OCR_MODE", "off") or "off").strip().lower()
+    scope = str(pick("ocr_scope", "OCR_SCOPE", "full") or "full").strip().lower()
+    if scope not in ("full", "entry"):
+        scope = "full"
     cache_raw = pick("ocr_cache_dir", "OCR_CACHE_DIR", "") or ""
     llm_env = {
         key: os.environ[key]
@@ -114,6 +118,7 @@ def settings_from_args(args: object) -> OcrSettings:
     }
     return OcrSettings(
         mode=mode,
+        scope=scope,
         bin=str(pick("ocr_bin", "OCR_BIN", "ocr") or "ocr"),
         provider=str(pick("ocr_provider", "OCR_PROVIDER", "") or ""),
         model=str(pick("ocr_model", "OCR_MODEL", "") or ""),
@@ -190,7 +195,12 @@ def _ocr_version(binary: str) -> str:
 
 
 def _cache_key(
-    task: object, settings: OcrSettings, description: str, entry_hint: str = ""
+    task: object,
+    settings: OcrSettings,
+    description: str,
+    entry_hint: str = "",
+    scope: str = "full",
+    scan_path: str = "",
 ) -> tuple[str, dict]:
     rules_hash = "none"
     if settings.rule:
@@ -202,6 +212,8 @@ def _cache_key(
         "source_hash": _source_hash(task),
         "description_hash": hashlib.sha256(description.encode()).hexdigest(),
         "entry_hint_hash": hashlib.sha256(entry_hint.encode()).hexdigest(),
+        "scope": scope,
+        "scan_path": scan_path,
         "model": settings.model,
         "provider": settings.provider,
         "mode": settings.mode,
@@ -397,6 +409,7 @@ def _run_scan(
     repo_env: dict[str, str],
     background: str,
     task_ocr: Path,
+    scan_path: str = "",
 ) -> tuple[str, str, float, str]:
     """执行 ocr scan，返回 (status, detail, duration, session_id)。"""
     scan_json = task_ocr / SCAN_FILE
@@ -421,6 +434,8 @@ def _run_scan(
         "-b",
         background,
     ]
+    if scan_path:
+        cmd += ["--path", scan_path]
     if settings.provider:
         cmd += ["--provider", settings.provider]
     if settings.model:
@@ -619,6 +634,7 @@ def run(
     settings: OcrSettings,
     log=print,
     entry_hint: str = "",
+    entry_file: str = "",
 ) -> dict:
     """执行预检扫描，返回审计字段与 brief（brief 不写入 TASK.md）。"""
     base = {
@@ -663,13 +679,32 @@ def run(
         )
     base["entry_hint"] = bool(entry_hint)
 
+    entry_file = (entry_file or "").strip().replace("\\", "/")
+    effective_scope = settings.scope
+    scan_path = ""
+    if effective_scope == "entry":
+        src = task_root / "task" / "src"
+        candidate = src / entry_file if entry_file else None
+        if candidate is not None and candidate.is_file():
+            scan_path = entry_file
+        else:
+            effective_scope = "full"
+            log(
+                f"[{getattr(task, 'task_id', '?')}] OCR entry 模式找不到入口文件 "
+                f"{entry_file!r}，回退全项目扫描"
+            )
+    base["scope"] = effective_scope
+    base["entry_file"] = scan_path
+
     binary = shutil.which(settings.bin) or settings.bin
     if not Path(binary).is_file() and shutil.which(settings.bin) is None:
         base.update(status="ocr_missing", error=f"找不到 OCR：{settings.bin}")
         return base
     settings.bin = binary
 
-    key, payload = _cache_key(task, settings, description, entry_hint)
+    key, payload = _cache_key(
+        task, settings, description, entry_hint, effective_scope, scan_path
+    )
     base["cache_key"] = key
     entry = _cache_entry(settings, task, key)
 
@@ -709,7 +744,7 @@ def run(
         repo, repo_view, repo_env = _prepare_repo(src, task_root, settings)
         base["repo_view"] = repo_view
         status, detail, duration, session_id = _run_scan(
-            settings, repo, repo_env, background, task_ocr
+            settings, repo, repo_env, background, task_ocr, scan_path
         )
         base.update(
             status=status,
@@ -736,6 +771,8 @@ def run(
             "model": settings.model,
             "session_id": session_id,
             "repo_view": repo_view,
+            "scope": effective_scope,
+            "entry_file": scan_path,
             "entry_hint": bool(entry_hint),
             "cache_hit": False,
             "cache_key": key,
