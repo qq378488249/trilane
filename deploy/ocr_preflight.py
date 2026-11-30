@@ -23,7 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-CACHE_FORMAT = "v1"
+# v2: 缓存键只依赖 task_id，跨机器/跨模型可复用；v1 的键含模型等配置字段。
+CACHE_FORMAT = "v2"
 BRIEF_FILE = "OCR_BRIEF.md"
 SCAN_FILE = "scan.json"
 META_FILE = "scan.meta.json"
@@ -194,36 +195,14 @@ def _ocr_version(binary: str) -> str:
     return value
 
 
-def _cache_key(
-    task: object,
-    settings: OcrSettings,
-    description: str,
-    entry_hint: str = "",
-    scope: str = "full",
-    scan_path: str = "",
-) -> tuple[str, dict]:
-    rules_hash = "none"
-    if settings.rule:
-        rule_path = Path(settings.rule).expanduser()
-        if rule_path.is_file():
-            rules_hash = _sha256_file(rule_path)
-    payload = {
-        "task_id": str(getattr(task, "task_id")),
-        "source_hash": _source_hash(task),
-        "description_hash": hashlib.sha256(description.encode()).hexdigest(),
-        "entry_hint_hash": hashlib.sha256(entry_hint.encode()).hexdigest(),
-        "scope": scope,
-        "scan_path": scan_path,
-        "model": settings.model,
-        "provider": settings.provider,
-        "mode": settings.mode,
-        "max_tokens": settings.max_tokens,
-        "max_tokens_budget": settings.max_tokens_budget,
-        "exclude": settings.exclude,
-        "rules_hash": rules_hash,
-        "ocr_version": _ocr_version(settings.bin),
-        "schema": SCHEMA_VERSION,
-    }
+def _cache_key(task: object) -> tuple[str, dict]:
+    """缓存键只依赖任务 ID。
+
+    这样缓存可以整目录搬到任何机器复用：模型名、OCR 版本、规则文件、
+    scope/token 预算等配置变化都不会让历史结果失效。代价是这些配置变化后
+    需要显式 ``OCR_FORCE=1`` 才会重扫；brief 内容与配置无关，复用是安全的。
+    """
+    payload = {"task_id": str(getattr(task, "task_id"))}
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(raw).hexdigest(), payload
 
@@ -702,9 +681,7 @@ def run(
         return base
     settings.bin = binary
 
-    key, payload = _cache_key(
-        task, settings, description, entry_hint, effective_scope, scan_path
-    )
+    key, payload = _cache_key(task)
     base["cache_key"] = key
     entry = _cache_entry(settings, task, key)
 

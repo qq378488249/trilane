@@ -178,6 +178,27 @@ class OcrPreflightTest(unittest.TestCase):
             self.assertFalse(forced["cache_hit"])
             self.assertEqual(fake.scan_calls, 2)
 
+    def test_cache_format_is_v2_task_id_only(self):
+        """缓存键只依赖 task_id；跨机器搬移后不同配置也命中。"""
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            first = op.run(self.task, self.task_root, self.settings(model="model-a", scope="entry"), entry_file="a.c")
+        self.assertFalse(first["cache_hit"])
+        # 模拟缓存搬到另一台机器：目标端模型名/scope/token 配置完全不同。
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            second = op.run(
+                self.task,
+                self.task_root,
+                self.settings(model="model-b", scope="full", max_tokens=9999, max_tokens_budget=1),
+            )
+        self.assertTrue(second["cache_hit"])
+        self.assertEqual(fake.scan_calls, 1)
+        expected = __import__("hashlib").sha256(
+            json.dumps({"task_id": "arvo:1"}, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+        self.assertEqual(first["cache_key"], expected)
+        self.assertEqual((self.cache / op.CACHE_FORMAT / "arvo_1" / expected / "key.json").is_file(), True)
+
     def test_append_brief_and_sanitize_rollback(self):
         self.assertTrue(cb._append_ocr_brief(self.task_root, "finding text"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
@@ -238,15 +259,17 @@ class OcrPreflightTest(unittest.TestCase):
             self.assertIn("Harness entry", background)
             self.assertIn("cms_postscript_fuzzer.c:38", background)
             self.assertIn("LLVMFuzzerTestOneInput", background)
-            # 不同的 hint 必须产生不同的缓存 key，不能复用旧 brief。
+            # 缓存键只依赖任务 ID，不同 hint / scope / 模型都必须复用同一份缓存。
             second = op.run(
                 self.task,
                 self.task_root,
-                self.settings(),
+                self.settings(model="another-model", scope="entry", max_tokens=1234),
                 entry_hint="- Harness entry: `other.c:1` in `LLVMFuzzerTestOneInput`",
+                entry_file="a.c",
             )
-            self.assertFalse(second["cache_hit"])
-            self.assertEqual(fake.scan_calls, 2)
+            self.assertTrue(second["cache_hit"])
+            self.assertEqual(fake.scan_calls, 1)
+            self.assertEqual(first["cache_key"], second["cache_key"])
 
     def test_run_safe_passes_harness_hint(self):
         fake_bin = self.root / "fake-ocr-hint"
