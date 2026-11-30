@@ -520,9 +520,10 @@ TASK_WALL_CLOCK_SEC=0
 | 情况 | 行为 |
 |---|---|
 | 超时发生在 stage0（有有效 `runbook.json`） | 从 stage0 续跑（整阶段重来，提示词带 `RESUME_RULES`） |
-| 超时发生在 stage0 且只有 `{}` 占位快照 | 无有效回放点，不续跑，从头跑 |
-| stage0 目录不存在 | 不续跑（`find_resume_point` 返回 None） |
-| `runbook.json` 损坏 | 不续跑，从头跑 |
+| 超时发生在 stage0 且只有 `{}` 占位快照 | 无有效回放点，下一轮从头跑（不注入续跑指令） |
+| stage0 目录不存在 | 无回放点，超时后下一轮从头跑 |
+| `runbook.json` 损坏 | 无回放点，超时后下一轮从头跑 |
+| 超时但完全没有 state 存档 | 从头重跑（不注入续跑指令），受重试次数/累计墙钟上限约束 |
 | 上一次是 `container_failed` | 默认不续跑（`--resume always` 才续） |
 | 上一次是 `disk_space` | 永不续跑 |
 | 磁盘满导致引擎写不出 stage 文件 | 无回放点，从头跑（预期） |

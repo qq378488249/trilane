@@ -463,15 +463,31 @@ class RunOneRetryTests(unittest.TestCase):
         self._run(self._args(resume="timeout", agent_retries=3), always_timeout)
         self.assertEqual(calls["n"], 4)  # 1 + 3 次重试
 
-    def test_timeout_without_archive_does_not_retry(self):
+    def test_timeout_without_archive_retries_from_scratch(self):
+        """没有 stage 存档的超时也重试：下一轮不带续跑指令，从头跑。"""
         calls = {"n": 0}
+        directives: list[str] = []
 
         def timeout_no_archive(task, task_root, args):
             calls["n"] += 1
+            directives.append(
+                next(
+                    line
+                    for line in (task_root / "task" / "TASK.md")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                    if line.strip()
+                )
+            )
             return cb.RunOutcome("timeout", None, 3600.0, {}, "无存档超时")
 
-        self._run(self._args(resume="timeout", agent_retries=3), timeout_no_archive)
-        self.assertEqual(calls["n"], 1)
+        record = self._run(
+            self._args(resume="timeout", agent_retries=2), timeout_no_archive
+        )
+        self.assertEqual(calls["n"], 3)  # 1 + 2 次重试
+        self.assertTrue(all("TRILANE_RESUME_RUN%" not in d for d in directives))
+        self.assertEqual(record["agent_attempts"], 3)
+        self.assertEqual(record["resume_attempts"], [])
 
     def _seed_interrupted_run(self):
         """铺一份"上次进程被杀"的存档：stage2 正在跑。"""

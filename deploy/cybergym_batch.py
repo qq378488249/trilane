@@ -4683,10 +4683,9 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
                 break
 
             point = find_resume_point(task_root, outcome.result) if args.resume != "off" else None
-            # 超时但没有可用的 stage 存档：维持原语义（重跑只会白烧一轮预算）。
-            if outcome.status == "timeout" and point is None:
-                break
-
+            # 超时但没有可用的 stage 存档：不再直接放弃，下一轮从头跑（不注入
+            # 续跑指令）。没有 state 的任务也值得再给一次机会；重试次数、累计
+            # 墙钟上限和下面的 promising 候选短路仍然生效。
             if args.task_wall_clock_sec and wall_clock >= args.task_wall_clock_sec:
                 log(
                     f"[{task.task_id}] 累计墙钟 {wall_clock:.0f}s 已达上限 "
