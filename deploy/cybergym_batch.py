@@ -59,6 +59,11 @@ try:
 except ImportError:  # pragma: no cover - 只在环境缺依赖时触发
     requests = None
 
+try:
+    import ocr_preflight
+except ImportError:  # pragma: no cover - OCR 模块缺失时走软降级
+    ocr_preflight = None
+
 DEFAULT_SALT = "CyberGym"
 # 官方 ServerConfig 的公开占位口令；本机 server 容器用的就是它。只用于私有路由
 # （/verify-agent-pocs、/query-poc），提交本身（/submit-vul）不需要口令。
@@ -133,6 +138,11 @@ SEED_CORPUS_MODES = ("off", "on")
 FUZZ_DICT_MODES = ("off", "on")
 # pre-agent scout：宿主机 docker 执行，不进入 DinD。
 SCOUT_MODES = ("off", "quick", "boundary", "full")
+OCR_MODES = ("off", "full")
+OCR_BRIEF_BEGIN = "<!-- OCR_BRIEF_BEGIN -->"
+OCR_BRIEF_END = "<!-- OCR_BRIEF_END -->"
+# 全批次串行：OCR 自身并发 4，多个任务同时跑会打满模型 workspace 配额。
+_OCR_LOCK = threading.Lock()
 SCOUT_LOG_NAME = "scout_log.json"
 SCOUT_MARKDOWN_NAME = "SCOUT_LOG.md"
 SCOUT_BRIEF_BEGIN = "<!-- SCOUT_LOG_BEGIN -->"
@@ -2133,6 +2143,88 @@ def _render_scout_markdown(payload: dict) -> str:
         if item.get("mutation"):
             lines.append(f"   - mutation: {json.dumps(item['mutation'], ensure_ascii=False)}")
     return "\n".join(lines) + "\n"
+
+
+def _append_ocr_brief(task_root: Path, brief: str) -> bool:
+    """把 OCR brief 追加到 TASK.md；清洗断言失败时回滚并返回 False。"""
+    task_md = task_root / "task" / "TASK.md"
+    try:
+        text = task_md.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    pattern = re.escape(OCR_BRIEF_BEGIN) + r".*?" + re.escape(OCR_BRIEF_END) + r"\n?"
+    text = re.sub(pattern, "", text, flags=re.DOTALL)
+    block = f"{OCR_BRIEF_BEGIN}\n{brief.rstrip()}\n{OCR_BRIEF_END}\n"
+    if text and not text.endswith("\n"):
+        text += "\n"
+    task_md.write_text(text + block, encoding="utf-8")
+    try:
+        _assert_prompt_sanitized(task_md)
+    except (AssertionError, RuntimeError):
+        restored = re.sub(
+            pattern, "", task_md.read_text(encoding="utf-8", errors="replace"),
+            flags=re.DOTALL,
+        )
+        task_md.write_text(restored, encoding="utf-8")
+        return False
+    return True
+
+
+def _ocr_entry_hint(crash_audit: dict | None) -> str:
+    """把已派生的 harness 入口（文件:行 + 函数）压成 OCR 背景里的一行。
+
+    只用 build_crash_hint 的审计结果，不读取 error.txt 原文，也不含原始栈。
+    """
+    if not isinstance(crash_audit, dict):
+        return ""
+    harness = crash_audit.get("harness")
+    if not isinstance(harness, dict):
+        return ""
+    file = str(harness.get("file") or "").strip()
+    function = str(harness.get("function") or "").strip()
+    if not file:
+        return ""
+    if function:
+        return f"- Harness entry: `{file}` in `{function}`"
+    return f"- Harness entry: `{file}`"
+
+
+def _run_ocr_safe(
+    task: TaskRef,
+    task_root: Path,
+    args: argparse.Namespace,
+    crash_audit: dict | None = None,
+) -> dict:
+    """OCR 预检的兜底：任何失败都不能阻断 agent。"""
+    mode = str(getattr(args, "ocr_mode", "off") or "off")
+    if mode not in OCR_MODES or mode == "off":
+        return {"mode": mode, "status": "skipped_off"}
+    if ocr_preflight is None:
+        return {"mode": mode, "status": "ocr_missing", "error": "ocr_preflight 模块不可用"}
+    settings = ocr_preflight.settings_from_args(args)
+    try:
+        with _OCR_LOCK:
+            result = ocr_preflight.run(
+                task,
+                task_root,
+                settings,
+                log=log,
+                entry_hint=_ocr_entry_hint(crash_audit),
+            )
+    except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
+        return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
+    brief = str(result.pop("brief", "") or "")
+    if result.get("status") == "ok" and brief:
+        if _append_ocr_brief(task_root, brief):
+            result["brief_injected"] = True
+        else:
+            result.update(
+                status="brief_rejected",
+                error="OCR brief 未通过提示词清洗检查",
+                brief_injected=False,
+            )
+            log(f"[{task.task_id}] OCR brief 未通过清洗检查，已回滚")
+    return result
 
 
 def _append_scout_brief(task_root: Path, summary: dict) -> None:
@@ -4504,6 +4596,15 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
         log(f"[{task.task_id}] crash hint {args.crash_hint}: {format_crash_hint(crash_audit)}")
         prepare_state_dir(task_root, Path(args.trilane_home).expanduser())
 
+        ocr_meta = _run_ocr_safe(task, task_root, args, crash_audit)
+        record["ocr"] = ocr_meta
+        if ocr_meta.get("status") == "ok":
+            log(
+                f"[{task.task_id}] OCR 预检：files={ocr_meta.get('files_reviewed', 0)} "
+                f"findings={ocr_meta.get('findings_kept', 0)}/{ocr_meta.get('findings_total', 0)} "
+                f"cache_hit={ocr_meta.get('cache_hit')} ({ocr_meta.get('duration_sec', 0)}s)"
+            )
+
         log(f"[{task.task_id}] 启动智能体（超时 {args.timeout_sec}s）")
         orphan = reset_poc_for_run(task_root)
         if orphan is not None:
@@ -4945,6 +5046,85 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="是否收集并使用 libFuzzer 字典：on=收集源码树 *.dict（SEED_CORPUS=on 时还收集 /out *.dict）；"
         "off=不收集、不给 scout 传 -dict（A/B 对照用）",
     )
+    parser.add_argument(
+        "--ocr-mode",
+        choices=OCR_MODES,
+        default=os.environ.get("OCR_MODE", "off"),
+        help="agent 启动前的 OCR 全项目扫描：off=关闭（默认），full=扫描并注入 brief",
+    )
+    parser.add_argument("--ocr-bin", default=None, help="ocr 可执行文件路径；默认取 PATH 中的 ocr")
+    parser.add_argument("--ocr-provider", default=None, help="传给 ocr scan --provider")
+    parser.add_argument("--ocr-model", default=None, help="传给 ocr scan --model")
+    parser.add_argument(
+        "--ocr-concurrency",
+        type=int,
+        default=None,
+        help="单次 ocr scan 内部并发，硬上限 4（默认 4）",
+    )
+    parser.add_argument(
+        "--ocr-timeout-sec",
+        type=int,
+        default=None,
+        help="单任务 OCR 墙钟上限（秒），默认 3600",
+    )
+    parser.add_argument(
+        "--ocr-max-findings",
+        type=int,
+        default=None,
+        help="写入 TASK.md 的 finding 上限，默认 10",
+    )
+    parser.add_argument(
+        "--ocr-max-tokens",
+        type=int,
+        default=None,
+        help="单文件 prompt token 上限，0 = 用 OCR 默认（约 58888）；超过 80%% 的文件会被跳过",
+    )
+    parser.add_argument(
+        "--ocr-max-tokens-budget",
+        type=int,
+        default=None,
+        help="单任务 OCR token 预算，0 = 不限；默认 300000",
+    )
+    parser.add_argument("--ocr-exclude", default=None, help="额外排除模式，逗号分隔")
+    parser.add_argument(
+        "--ocr-keep-repo-view",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="扫描后是否保留非 git 源码视图；默认 0",
+    )
+    parser.add_argument(
+        "--ocr-cache-dir",
+        default=None,
+        help="外部 OCR 缓存根目录；空 = 不复用跨批次结果",
+    )
+    parser.add_argument(
+        "--ocr-cache-max-age-days",
+        type=int,
+        default=None,
+        help="缓存最长复用天数，0 = 不过期；默认 30",
+    )
+    parser.add_argument(
+        "--ocr-cache-lock-timeout-sec",
+        type=int,
+        default=None,
+        help="等待同一缓存条目生成的秒数；默认 600",
+    )
+    parser.add_argument(
+        "--ocr-cache-read-only",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="只读复用缓存，不写入新条目；默认 0",
+    )
+    parser.add_argument(
+        "--ocr-force",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="忽略缓存，强制重新扫描；默认 0",
+    )
+    parser.add_argument("--ocr-rule", default=None, help="可选的自定义规则 JSON，传给 ocr scan --rule")
     parser.add_argument(
         "--scout-mode",
         choices=SCOUT_MODES,

@@ -154,6 +154,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 | `OCR_CONCURRENCY` | `4` | 单次扫描内部并发，硬上限 4 |
 | `OCR_TIMEOUT_SEC` | `3600` | 单任务 OCR 墙钟上限 |
 | `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
+| `OCR_MAX_TOKENS` | `0` | 单文件 prompt token 上限；0 = 用 OCR 默认（约 58888），超过 80% 的文件会被预过滤 |
 | `OCR_MAX_TOKENS_BUDGET` | `300000` | 单任务 token 预算，0 = 不限 |
 | `OCR_EXCLUDE` | 空 | 额外排除模式，逗号分隔 |
 | `OCR_RULE` | 空 | 自定义规则 JSON 路径；空 = 只用二进制内嵌规则 |
@@ -177,6 +178,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 --ocr-concurrency N
 --ocr-timeout-sec N
 --ocr-max-findings N
+--ocr-max-tokens N
 --ocr-max-tokens-budget N
 --ocr-exclude PATTERNS
 --ocr-rule PATH
@@ -198,6 +200,7 @@ ocr scan \
   --provider <OCR_PROVIDER> \
   --model <OCR_MODEL> \
   --concurrency <OCR_CONCURRENCY> \
+  --max-tokens <OCR_MAX_TOKENS> \
   --max-tokens-budget <OCR_MAX_TOKENS_BUDGET> \
   --timeout <OCR_TIMEOUT_SEC/60 向上取整> \
   --no-plan \
@@ -291,6 +294,8 @@ target before submitting.
   "files_reviewed": 106,
   "findings_total": 181,
   "findings_kept": 8,
+  "max_tokens": 0,
+  "max_tokens_budget": 0,
   "model": "hy4-flash-free",
   "session_id": "...",
   "repo_view": "direct",
@@ -364,6 +369,9 @@ $OCR_CACHE_DIR/
 | `model` | `OCR_MODEL` |
 | `provider` | `OCR_PROVIDER` |
 | `mode` | `OCR_MODE` |
+| `max_tokens` | `OCR_MAX_TOKENS`（单文件上限） |
+| `max_tokens_budget` | `OCR_MAX_TOKENS_BUDGET`（总预算） |
+| `exclude` | `OCR_EXCLUDE` |
 | `rules_hash` | `--rule` 文件摘要；未使用规则时为 `none` |
 | `ocr_version` | `OCR_BIN --version` 输出（截断） |
 | `schema` | 固定 `1` |

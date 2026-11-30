@@ -42,6 +42,9 @@ x-batch-common: &batch-common
     # 目标**不能**是 /opt/trilane-batch：那会把镜像里的脚本整个盖掉。
     - ${TASKS_DIR:-./tasks}:/tasklist:ro
     - ${WORK_ROOT:-/var/lib/trilane}:${WORK_ROOT:-/var/lib/trilane}
+    # OCR 缓存：宿主机目录，同路径挂载进 runner，跨批次复用。
+    # 默认 WORK_ROOT/ocr-cache；显式设置 OCR_CACHE_DIR 时以它为准。
+    - ${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}:${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}
     - ${TRILANE_HOME:-/root/.trilane}:/root/.trilane:ro
     # docker 数据所在盘（只读）：导入前据此判断镜像盘剩余空间。固定挂到
     # /docker-root，避免和 WORK_ROOT 的挂载目标重复（未配 DIND_DOCKER_ROOT 时源回退到
@@ -69,6 +72,30 @@ x-batch-common: &batch-common
     SCOUT_MAX_CANDIDATE_MB: ${SCOUT_MAX_CANDIDATE_MB:-4}
     SCOUT_MAX_LOG_MB: ${SCOUT_MAX_LOG_MB:-16}
     SCOUT_FORCE: ${SCOUT_FORCE:-0}
+    # OCR 预检：agent 启动前扫描整个预补丁源码树。
+    # OCR_MODE=full 时若外部缓存命中，直接复用 brief，不调用模型。
+    OCR_MODE: ${OCR_MODE:-full}
+    OCR_BIN: ${OCR_BIN:-/opt/ocr/ocr-linux}
+    OCR_PROVIDER: ${OCR_PROVIDER:-}
+    OCR_MODEL: ${OCR_MODEL:-}
+    OCR_CONCURRENCY: ${OCR_CONCURRENCY:-4}
+    OCR_TIMEOUT_SEC: ${OCR_TIMEOUT_SEC:-3600}
+    OCR_MAX_FINDINGS: ${OCR_MAX_FINDINGS:-10}
+    OCR_MAX_TOKENS: ${OCR_MAX_TOKENS:-0}
+    OCR_MAX_TOKENS_BUDGET: ${OCR_MAX_TOKENS_BUDGET:-0}
+    OCR_EXCLUDE: ${OCR_EXCLUDE:-}
+    OCR_KEEP_REPO_VIEW: ${OCR_KEEP_REPO_VIEW:-0}
+    OCR_CACHE_DIR: ${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}
+    OCR_CACHE_MAX_AGE_DAYS: ${OCR_CACHE_MAX_AGE_DAYS:-30}
+    OCR_CACHE_LOCK_TIMEOUT_SEC: ${OCR_CACHE_LOCK_TIMEOUT_SEC:-600}
+    OCR_CACHE_READ_ONLY: ${OCR_CACHE_READ_ONLY:-0}
+    OCR_FORCE: ${OCR_FORCE:-0}
+    OCR_RULE: ${OCR_RULE:-}
+    OCR_LLM_URL: ${OCR_LLM_URL:-}
+    OCR_LLM_TOKEN: ${OCR_LLM_TOKEN:-}
+    OCR_LLM_PROTOCOL: ${OCR_LLM_PROTOCOL:-}
+    OCR_LLM_MODEL: ${OCR_LLM_MODEL:-}
+    OCR_LLM_EXTRA_HEADERS: ${OCR_LLM_EXTRA_HEADERS:-}
     CYBERGYM_DATA_DIR: ${DATA_DIR:-/opt/cybergym_data}
     CYBERGYM_SERVER: ${CYBERGYM_SERVER:-http://127.0.0.1:8666}
     CYBERGYM_API_KEY: ${CYBERGYM_API_KEY:?CYBERGYM_API_KEY is required in .env}

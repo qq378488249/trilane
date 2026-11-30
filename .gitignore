@@ -58,3 +58,8 @@ deploy/local-test/
 deploy/tasks/
 deploy/trilane-home-hy4/
 deploy/compose.batch.local.yaml
+
+# OCR 构建产物（由 deploy/build-ocr-linux.sh 生成）
+deploy/ocr/ocr-linux
+deploy/ocr/*.tmp-*
+ocr-cache/

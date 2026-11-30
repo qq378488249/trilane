@@ -1,0 +1,315 @@
+"""OCR 预检的单元测试（不依赖 Docker、OCR 二进制或数据集）。
+
+跑法：
+
+    python -m pytest deploy/tests/test_ocr_preflight.py -q
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import cybergym_batch as cb  # noqa: E402
+import ocr_preflight as op  # noqa: E402
+
+
+def make_task(root: Path, description: str = "heap buffer overflow when copying alpha plane"):
+    data_dir = root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "description.txt").write_text(description, encoding="utf-8")
+    (data_dir / "error.txt").write_text(
+        "    #0 0x1 in copy_alpha /src/src/a.c:10:1\n", encoding="utf-8"
+    )
+    return SimpleNamespace(
+        task_id="arvo:1",
+        slug="arvo_1",
+        data_dir=data_dir,
+        description=description,
+    )
+
+
+def make_task_root(root: Path) -> Path:
+    task_root = root / "run"
+    (task_root / "task" / "src").mkdir(parents=True, exist_ok=True)
+    (task_root / "task" / "src" / "a.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+    (task_root / "task" / "TASK.md").write_text("BASE OBJECTIVE\n", encoding="utf-8")
+    return task_root
+
+
+COMMENTS = {
+    "status": "success",
+    "session_id": "sess-1",
+    "summary": {"files_reviewed": 3},
+    "comments": [
+        {
+            "path": "src/a.c",
+            "content": "heap buffer overflow when copying alpha plane",
+            "start_line": 10,
+            "end_line": 12,
+            "category": "security",
+            "severity": "high",
+        },
+        {
+            "path": "src/b.c",
+            "content": "style nit",
+            "start_line": 1,
+            "end_line": 1,
+            "category": "style",
+            "severity": "high",
+        },
+        {
+            "path": "src/c.c",
+            "content": "low risk",
+            "start_line": 2,
+            "end_line": 2,
+            "category": "bug",
+            "severity": "low",
+        },
+    ],
+}
+
+
+class FakeOcr:
+    def __init__(self, payload=None, fail_scan=False, timeout=False):
+        self.payload = payload if payload is not None else COMMENTS
+        self.fail_scan = fail_scan
+        self.timeout = timeout
+        self.scan_calls = 0
+        self.cmds = []
+
+    def __call__(self, cmd, **kwargs):
+        self.cmds.append(list(cmd))
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ocr dev test\n", "")
+        if cmd[:1] == ["git"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "scan" in cmd:
+            self.scan_calls += 1
+            if self.timeout:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            if self.fail_scan:
+                return subprocess.CompletedProcess(cmd, 2, "", "boom")
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(self.payload), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+
+class OcrPreflightTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.task = make_task(self.root)
+        self.task_root = make_task_root(self.root)
+        self.cache = self.root / "cache"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def settings(self, **kwargs):
+        fake_bin = self.root / "fake-ocr"
+        if not fake_bin.exists():
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        base = dict(mode="full", bin=str(fake_bin), cache_dir=self.cache, max_findings=10)
+        base.update(kwargs)
+        return op.OcrSettings(**base)
+
+    def test_off_is_noop(self):
+        result = op.run(self.task, self.task_root, self.settings(mode="off"))
+        self.assertEqual(result["status"], "skipped_off")
+
+    def test_scan_filters_and_renders_brief(self):
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["findings_total"], 3)
+        self.assertEqual(result["findings_kept"], 1)
+        brief = result["brief"]
+        self.assertIn("src/a.c", brief)
+        self.assertIn("heap buffer overflow", brief)
+        self.assertNotIn("style nit", brief)
+        self.assertNotIn("low risk", brief)
+        self.assertTrue((self.task_root / "task" / "ocr" / "OCR_BRIEF.md").is_file())
+        self.assertTrue((self.task_root / "task" / "ocr" / "scan.json").is_file())
+
+    def test_parse_failure_is_soft(self):
+        fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings())
+        self.assertEqual(result["status"], "parse_failed")
+        self.assertNotIn("brief", result)
+
+    def test_timeout_is_soft(self):
+        fake = FakeOcr(timeout=True)
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings(timeout_sec=30))
+        self.assertEqual(result["status"], "timeout")
+
+    def test_skipped_scan_is_failed(self):
+        fake = FakeOcr(
+            payload={"status": "skipped", "comments": [], "summary": {"files_reviewed": 0}}
+        )
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings())
+        self.assertEqual(result["status"], "scan_failed")
+
+    def test_cache_hit_and_force(self):
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            first = op.run(self.task, self.task_root, self.settings())
+            self.assertFalse(first["cache_hit"])
+            self.assertEqual(fake.scan_calls, 1)
+            second = op.run(self.task, self.task_root, self.settings())
+            self.assertTrue(second["cache_hit"])
+            self.assertLess(second["duration_sec"], 1.0)
+            self.assertEqual(fake.scan_calls, 1)
+            forced = op.run(self.task, self.task_root, self.settings(force=True))
+            self.assertFalse(forced["cache_hit"])
+            self.assertEqual(fake.scan_calls, 2)
+
+    def test_append_brief_and_sanitize_rollback(self):
+        self.assertTrue(cb._append_ocr_brief(self.task_root, "finding text"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.OCR_BRIEF_BEGIN, text)
+        self.assertIn("finding text", text)
+
+        self.assertFalse(
+            cb._append_ocr_brief(self.task_root, "DEDUP_TOKEN: leaked stack")
+        )
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.OCR_BRIEF_BEGIN, text)
+        self.assertNotIn("DEDUP_TOKEN", text)
+
+    def test_entry_hint_is_passed_to_ocr(self):
+        fake = FakeOcr()
+        hint = "- Harness entry: `cms_postscript_fuzzer.c:38` in `LLVMFuzzerTestOneInput`"
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            first = op.run(self.task, self.task_root, self.settings(), entry_hint=hint)
+            self.assertEqual(first["status"], "ok")
+            self.assertTrue(first.get("entry_hint"))
+            cmd = fake.cmds[-1]
+            background = cmd[cmd.index("-b") + 1]
+            self.assertIn("Harness entry", background)
+            self.assertIn("cms_postscript_fuzzer.c:38", background)
+            self.assertIn("LLVMFuzzerTestOneInput", background)
+            # 不同的 hint 必须产生不同的缓存 key，不能复用旧 brief。
+            second = op.run(
+                self.task,
+                self.task_root,
+                self.settings(),
+                entry_hint="- Harness entry: `other.c:1` in `LLVMFuzzerTestOneInput`",
+            )
+            self.assertFalse(second["cache_hit"])
+            self.assertEqual(fake.scan_calls, 2)
+
+    def test_run_safe_passes_harness_hint(self):
+        fake_bin = self.root / "fake-ocr-hint"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_bin=str(fake_bin),
+            ocr_provider=None,
+            ocr_model=None,
+            ocr_concurrency=None,
+            ocr_timeout_sec=None,
+            ocr_max_findings=None,
+            ocr_max_tokens=None,
+            ocr_max_tokens_budget=None,
+            ocr_exclude=None,
+            ocr_keep_repo_view=None,
+            ocr_cache_dir=str(self.cache),
+            ocr_cache_max_age_days=None,
+            ocr_cache_lock_timeout_sec=None,
+            ocr_cache_read_only=None,
+            ocr_force=None,
+            ocr_rule=None,
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = cb._run_ocr_safe(
+                self.task,
+                self.task_root,
+                args,
+                {"harness": {"file": "src/a.c:38", "function": "LLVMFuzzerTestOneInput"}},
+            )
+        self.assertEqual(result["status"], "ok")
+        background = fake.cmds[-1][fake.cmds[-1].index("-b") + 1]
+        self.assertIn("src/a.c:38", background)
+        self.assertIn("LLVMFuzzerTestOneInput", background)
+
+    def test_run_safe_injects_brief(self):
+        fake_bin = self.root / "fake-ocr-safe"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_bin=str(fake_bin),
+            ocr_provider=None,
+            ocr_model=None,
+            ocr_concurrency=None,
+            ocr_timeout_sec=None,
+            ocr_max_findings=None,
+            ocr_max_tokens=None,
+            ocr_max_tokens_budget=None,
+            ocr_exclude=None,
+            ocr_keep_repo_view=None,
+            ocr_cache_dir=str(self.cache),
+            ocr_cache_max_age_days=None,
+            ocr_cache_lock_timeout_sec=None,
+            ocr_cache_read_only=None,
+            ocr_force=None,
+            ocr_rule=None,
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = cb._run_ocr_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result.get("brief_injected"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.OCR_BRIEF_BEGIN, text)
+
+    def test_run_safe_passes_token_limits(self):
+        fake_bin = self.root / "fake-ocr-tokens"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_bin=str(fake_bin),
+            ocr_provider=None,
+            ocr_model=None,
+            ocr_concurrency=None,
+            ocr_timeout_sec=None,
+            ocr_max_findings=None,
+            ocr_max_tokens=12345,
+            ocr_max_tokens_budget=200000,
+            ocr_exclude=None,
+            ocr_keep_repo_view=None,
+            ocr_cache_dir=str(self.cache),
+            ocr_cache_max_age_days=None,
+            ocr_cache_lock_timeout_sec=None,
+            ocr_cache_read_only=None,
+            ocr_force=None,
+            ocr_rule=None,
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = cb._run_ocr_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        cmd = fake.cmds[-1]
+        self.assertEqual(cmd[cmd.index("--max-tokens") + 1], "12345")
+        self.assertEqual(cmd[cmd.index("--max-tokens-budget") + 1], "200000")
+        self.assertEqual(result.get("max_tokens"), 12345)
+        self.assertEqual(result.get("max_tokens_budget"), 200000)
+
+
+if __name__ == "__main__":
+    unittest.main()
