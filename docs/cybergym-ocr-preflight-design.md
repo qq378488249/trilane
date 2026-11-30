@@ -151,7 +151,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 | `OCR_BIN` | `ocr` | OCR 可执行文件路径 |
 | `OCR_PROVIDER` | 空 | 传给 `--provider` |
 | `OCR_MODEL` | 空 | 传给 `--model` |
-| `OCR_CONCURRENCY` | `4` | 单次扫描内部并发，硬上限 4 |
+| `OCR_CONCURRENCY` | `4` | 单次扫描内部并发，由环境变量直接控制（无硬编码上限） |
 | `OCR_TIMEOUT_SEC` | `3600` | 单任务 OCR 墙钟上限 |
 | `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
 | `OCR_MAX_TOKENS` | `0` | 单文件 prompt token 上限；0 = 用 OCR 默认（约 58888），超过 80% 的文件会被预过滤 |

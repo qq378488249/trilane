@@ -122,7 +122,7 @@ def settings_from_args(args: object) -> OcrSettings:
         bin=str(pick("ocr_bin", "OCR_BIN", "ocr") or "ocr"),
         provider=str(pick("ocr_provider", "OCR_PROVIDER", "") or ""),
         model=str(pick("ocr_model", "OCR_MODEL", "") or ""),
-        concurrency=max(1, min(4, _int(pick("ocr_concurrency", "OCR_CONCURRENCY", 4), 4))),
+        concurrency=max(1, _int(pick("ocr_concurrency", "OCR_CONCURRENCY", 4), 4)),
         timeout_sec=max(30, _int(pick("ocr_timeout_sec", "OCR_TIMEOUT_SEC", 3600), 3600)),
         max_findings=max(1, _int(pick("ocr_max_findings", "OCR_MAX_FINDINGS", 10), 10)),
         max_tokens=max(
