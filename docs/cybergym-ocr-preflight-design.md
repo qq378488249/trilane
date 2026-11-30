@@ -1,0 +1,477 @@
+# CyberGym 预检阶段 OCR 代码扫描设计
+
+## 1. 背景与目标
+
+TriLane 当前在 agent 启动前已有两类输入：
+
+- `TASK.md`：目标镜像、源码目录、官方 `description.txt`、可选 crash hint
+- pre-agent scout：quick-try / boundary / libFuzzer 的 vul 侧候选（`task/scout/`）
+
+实测表明，`ocr scan` 的**全项目扫描**能直接发现 CWE 级漏洞，并给出文件、行号和修复建议。以 `arvo:38943` 为例，官方描述已经点名 `gdbm_valid_key_p`，OCR 仍独立给出了同一处的越界读和正确修复；而只扫入口文件时，OCR 只会报告 harness 自身问题（NULL buffer、context 泄漏），命中不了目标漏洞。
+
+因此本设计把 OCR 作为**预检阶段的第三类输入**：在 agent 启动前扫描整个预补丁源码树，把过滤后的 finding 写成 brief 追加到 `TASK.md`，让 agent 带着明确的代码位置开始 S0。
+
+目标：
+
+1. 在 `cybergym_batch.py` 的逐任务准备阶段增加 OCR 全项目扫描，位置在源码解包之后、scout 之前。
+2. 只使用预补丁源码和官方 `description.txt`，不读取 `error.txt`、`patch.diff`、fixed 源码或参考 PoC，保持 level-1 边界。
+3. OCR 结果经过过滤、排序、截断后写入 `task/ocr/`，并追加到 `TASK.md` 的标记块中。
+4. 失败必须软降级：OCR 缺失、超时、模型报错、输出不可解析都不能阻断 agent。
+5. 默认关闭；`OCR_MODE=off` 时行为与现状完全一致。
+6. 全批次串行执行 OCR 预扫（同一时间只跑一个 OCR 任务），避免与跑批 agent 争抢同一模型的并发配额。
+7. 支持**外部 OCR 缓存目录**：命中历史扫描记录时直接复用 brief，不再调用 OCR，节省大量时间。
+
+非目标：
+
+- 不让 OCR finding 进入提交队列，也不作为 solved 依据。
+- 不改变 S0–S5 流程、提交判定、投票和差分验证。
+- 不要求 OCR 复现崩溃；它只提供静态线索。
+- 第一阶段不做增量扫描、不做跨任务去重。
+
+## 2. 关键结论与约束（来自实测）
+
+### 2.1 必须扫整个源码树，不能只扫入口
+
+| 扫描范围 | 实测结果 |
+| --- | --- |
+| 单入口文件 + description | 只报 harness 问题（NULL buffer、context 泄漏、对齐 UB），不报目标漏洞 |
+| 整个 `task/src` + description | `arvo:38943` 命中官方目标漏洞并给出修复代码 |
+
+结论：默认扫描整个 `task/src`，`--path` 留空。
+
+### 2.2 OCR 只枚举非 git 目录
+
+`ocr scan` 在 git 工作树内使用 `git ls-files`，只看到已跟踪和未忽略文件。跑批产物位于 `runs/`，被 `.gitignore` 排除，实测 `0 file(s) discovered`。
+
+处理方式：
+
+- 若 `task/src` 不在 git 工作树内：直接把 `--repo` 指向它。
+- 若在 git 工作树内：在 `task/ocr/repo/` 下用硬链接（同盘）或复制构造一个**无 `.git` 的视图**，再对该视图扫描。
+- 构造失败时降级为 `--repo task/src --path .`，并记录 `repo_view=fallback`。
+- 视图目录不进入 `TASK.md`，扫描后可选清理。
+
+### 2.3 并发与配额
+
+`ocr scan --concurrency 4` 是**单次扫描内部**的文件级并发。若跑批 `CONCURRENCY=8` 且每个任务各自开 OCR，总 LLM 并发会达到 32，远超模型 workspace 限制（实测 `current limit: 5`）。
+
+因此 OCR 预扫必须**全批次串行**：
+
+- 同一时刻只有一个 `ocr scan` 进程。
+- 单次扫描内部 `--concurrency` 默认 4，可配置上限 4。
+- 预扫全部完成后才启动 agent；OCR 阶段不占用 agent 的 `--timeout-sec`。
+
+### 2.4 输出格式与解析
+
+`ocr scan --format json -o <file>` 输出固定结构，关键字段：
+
+```json
+{
+  "status": "success",
+  "comments": [
+    {
+      "path": "gdbm/src/gdbmseq.c",
+      "content": "...",
+      "start_line": 32,
+      "end_line": 35,
+      "category": "security",
+      "severity": "high",
+      "suggestion_code": "..."
+    }
+  ],
+  "project_summary": "...",
+  "session_id": "...",
+  "warnings": []
+}
+```
+
+解析必须容错：JSON 截断、编码非 UTF-8、`status != success` 都按失败处理。
+
+### 2.5 模型与凭据
+
+OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量。跑批不应复制该配置，而是：
+
+- 通过 `--ocr-provider` / `--ocr-model` 指定 provider 与模型；
+- 通过 `OCR_LLM_URL`、`OCR_LLM_TOKEN`、`OCR_LLM_PROTOCOL`、`OCR_LLM_EXTRA_HEADERS` 注入凭据；
+- 凭据来源与 `TRILANE_HOME/secrets.toml` 解耦，避免把 agent 的 key 暴露给 OCR；
+- 未配置时 `OCR_MODE=off`。
+
+## 3. 总体流程
+
+```text
+for task in batch:
+    prepare_task_dir()                    # 解包 src、生成 TASK.md
+    if OCR_MODE != off:
+        key = ocr_cache_key(task)         # 内容指纹
+        if cache_hit(key):                # 外部缓存目录命中
+            reuse_ocr_brief(task, key)    # 直接复用，不调用 OCR
+        else:
+            run_ocr_scan(task_root)       # 全批次串行，在全局锁内
+            store_ocr_cache(key, task)    # 原子写入外部缓存
+        append_ocr_brief(task_root)       # 追加到 TASK.md 标记块
+    run_scouts()                          # 现有 scout
+    run_agent()                           # 现有 agent
+```
+
+全局锁：
+
+```python
+_OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OCR
+```
+
+若未来需要并行预扫，可改为 `threading.Semaphore(1)`；第一阶段固定为串行。
+
+## 4. 配置面
+
+### 4.1 环境变量（compose / .env）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `OCR_MODE` | `off` | `off` / `full`；第一阶段只有这两种 |
+| `OCR_BIN` | `ocr` | OCR 可执行文件路径 |
+| `OCR_PROVIDER` | 空 | 传给 `--provider` |
+| `OCR_MODEL` | 空 | 传给 `--model` |
+| `OCR_CONCURRENCY` | `4` | 单次扫描内部并发，硬上限 4 |
+| `OCR_TIMEOUT_SEC` | `3600` | 单任务 OCR 墙钟上限 |
+| `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
+| `OCR_MAX_TOKENS_BUDGET` | `300000` | 单任务 token 预算，0 = 不限 |
+| `OCR_EXCLUDE` | 空 | 额外排除模式，逗号分隔 |
+| `OCR_KEEP_REPO_VIEW` | `0` | 扫描后是否保留非 git 视图 |
+| `OCR_CACHE_DIR` | 空 | 外部缓存根目录；空 = 只用任务内 `task/ocr/`，不跨批次复用 |
+| `OCR_CACHE_MAX_AGE_DAYS` | `30` | 缓存条目最大复用天数，0 = 不过期 |
+| `OCR_CACHE_LOCK_TIMEOUT_SEC` | `600` | 等待其他进程正在生成的同一缓存条目的上限 |
+| `OCR_CACHE_READ_ONLY` | `0` | 只读复用，不写入新缓存（多机共享/共享盘只读挂载） |
+| `OCR_FORCE` | `0` | 忽略缓存，强制重新扫描 |
+| `OCR_LLM_URL` / `OCR_LLM_TOKEN` / `OCR_LLM_PROTOCOL` | 空 | OCR 模型凭据 |
+
+### 4.2 CLI 参数
+
+与现有 `--scout-*` 风格一致：
+
+```text
+--ocr-mode {off,full}
+--ocr-bin PATH
+--ocr-provider NAME
+--ocr-model NAME
+--ocr-concurrency N
+--ocr-timeout-sec N
+--ocr-max-findings N
+--ocr-max-tokens-budget N
+--ocr-exclude PATTERNS
+--ocr-keep-repo-view {0,1}
+--ocr-cache-dir PATH
+--ocr-cache-max-age-days N
+--ocr-cache-lock-timeout-sec N
+--ocr-cache-read-only {0,1}
+--ocr-force {0,1}
+```
+
+`OCR_MODE=off` 时不解析、不校验 OCR 相关参数。
+
+## 5. 扫描命令
+
+```bash
+ocr scan \
+  --repo <src-or-repo-view> \
+  --provider <OCR_PROVIDER> \
+  --model <OCR_MODEL> \
+  --concurrency <OCR_CONCURRENCY> \
+  --max-tokens-budget <OCR_MAX_TOKENS_BUDGET> \
+  --timeout <OCR_TIMEOUT_SEC/60 向上取整> \
+  --no-plan \
+  --no-summary \
+  --format json \
+  -o <task_root>/task/ocr/scan.json \
+  -b "$(cat <task_root>/task/description.txt)"
+```
+
+说明：
+
+- `--no-plan`：跳过逐文件 PLAN 预检，节省一轮模型调用。
+- `--no-summary`：跳过项目级汇总，brief 只用 `comments`。
+- `-b` 只传 `description.txt`；**不传 crash hint、不传 error.txt**。
+- 源码视图中排除 `error.txt`、`patch.diff`、`poc/`、`scout/`、`seeds/`、`state/`，防止边界泄漏。
+- 超时由两层控制：OCR 自身 `--timeout`（分钟）与 Python `subprocess.run(timeout=...)`（秒）。
+
+## 6. Finding 过滤与排序
+
+原始 comments 可能上百条，直接塞进 `TASK.md` 会挤占 agent 上下文。过滤规则：
+
+1. 保留 `category in {security, bug}`。
+2. 丢弃 `severity in {low}`。
+3. 丢弃空 `path` 或空 `content`。
+4. 按以下分数降序：
+   - `severity`：critical=100，high=60，medium=30
+   - 与 `description.txt` 的关键词重叠数 × 10
+   - 文件路径是否出现在官方 `error.txt` 的栈帧中：+20（仅用于排序，不写入 brief）
+5. 同一文件同一行区间只保留分数最高的一条。
+6. 截断到 `OCR_MAX_FINDINGS`，每条 `content` 截断到 500 字符，去掉 `suggestion_code` 全文（只保留首行注释或省略）。
+
+注意：`error.txt` 只用于排序权重，不进入 OCR 输入，也不写入 brief，避免绕过 level-1。
+
+## 7. 结果落盘与提示词注入
+
+### 7.1 目录结构
+
+```text
+<task_root>/
+  task/
+    ocr/
+      scan.json          # OCR 原始 JSON
+      scan.meta.json     # 状态、耗时、files、findings、模型、session_id
+      OCR_BRIEF.md       # 过滤后的 brief（人可读）
+    TASK.md              # 追加 OCR 标记块
+```
+
+### 7.2 TASK.md 标记块
+
+复用 scout 的标记块风格，独立标记，便于重复运行去重：
+
+```markdown
+<!-- OCR_BRIEF_BEGIN -->
+## Pre-agent OCR scan (pre-patch source only)
+
+The runner scanned the pre-patch source tree before this round. These are static
+clues, not verified answers. Validate anything you use through the vulnerable
+target before submitting.
+
+- mode: full
+- files reviewed: 106
+- findings kept: 8 / 181
+
+- [high/security] `gdbm/src/gdbmseq.c:32-35` — Out-of-bounds read: bucket from
+  _gdbm_hash_key() indexes dbf->dir without gdbm_dir_entry_valid_p(); hash
+  comparison happens before directory validation.
+- [medium/bug] `gdbm/src/hash.c:35-38` — Negative key.dsize is not validated...
+<!-- OCR_BRIEF_END -->
+```
+
+重复执行时，先用正则删除旧的 `OCR_BRIEF_BEGIN..END` 块再追加，避免叠加。
+
+### 7.3 安全断言
+
+追加后必须调用现有 `_assert_prompt_sanitized(task_md)`：
+
+- brief 不得包含 `AddressSanitizer`、`SUMMARY:`、`DEDUP_TOKEN`、原始栈帧等特征。
+- 若断言失败：删除 OCR brief 块、记录 `ocr.brief_rejected=true`、继续跑 agent，不阻断。
+
+## 8. 审计字段
+
+写入 `results.jsonl` 的 `ocr` 字段：
+
+```json
+{
+  "mode": "full",
+  "status": "ok",
+  "duration_sec": 1800.2,
+  "files_reviewed": 106,
+  "findings_total": 181,
+  "findings_kept": 8,
+  "model": "hy4-flash-free",
+  "session_id": "...",
+  "repo_view": "direct",
+  "brief_path": "task/ocr/OCR_BRIEF.md",
+  "cache_hit": true,
+  "cache_key": "3f9c...",
+  "cache_dir": "/var/lib/trilane/ocr-cache",
+  "error": null
+}
+```
+
+`status` 取值：`ok` / `skipped_off` / `ocr_missing` / `timeout` / `scan_failed` / `parse_failed` / `brief_rejected`。
+
+不记录 prompt 原文，不记录 OCR 原始 `content` 全文（按现有崩溃提示的审计口径）。
+
+## 9. 失败与降级
+
+| 场景 | 行为 |
+| --- | --- |
+| `OCR_BIN` 不存在 | `status=ocr_missing`，日志警告，继续 |
+| 源码视图构造失败 | 退回 `--repo task/src --path .`，记录 `repo_view=fallback` |
+| OCR 超时 | kill 进程，`status=timeout`，继续 |
+| 模型 429/5xx | OCR 自带重试；最终失败则 `status=scan_failed` |
+| JSON 解析失败 | `status=parse_failed`，不写 brief |
+| brief 触发 sanitize 断言 | 删除 brief，`status=brief_rejected`，继续 |
+| 外部缓存不可写 | 警告并继续；本次只用任务内 `task/ocr/` |
+| 缓存条目损坏/过期 | 视为 miss，重新扫描并原子覆盖 |
+| 缓存锁等待超时 | 自行扫描，结果原子发布 |
+| `OCR_MODE=off` | 完全不执行，`status=skipped_off` |
+
+任何失败都不得抛出到任务主流程。
+
+## 10. 外部缓存目录与复用
+
+### 10.1 目标
+
+把 OCR 结果从任务目录里独立出来，放到一个可跨批次、跨任务目录复用的外部目录。只要源码、description、模型和扫描配置相同，就直接复用旧记录，**不启动 OCR、不调用模型**。
+
+典型收益：
+
+- 同一任务在修提示词、改 agent 参数、换批次名后重跑时，OCR 只做一次。
+- 13 个失败任务反复重跑时，省掉每轮几十分钟的扫描。
+- 多机共享缓存目录时，新机器可以直接复用已有结果。
+
+### 10.2 目录布局
+
+```text
+$OCR_CACHE_DIR/
+  v1/                                  # 缓存格式版本，升级解析逻辑时 bump
+    <task_slug>/                       # e.g. arvo_64166
+      <cache_key>/                     # 内容指纹，见 10.3
+        scan.json                      # OCR 原始 JSON（或规范化后的 comments）
+        scan.meta.json                 # 状态、耗时、files、findings、模型、版本
+        OCR_BRIEF.md                   # 过滤后的 brief，直接复用
+        key.json                       # 指纹输入明细，便于排查
+```
+
+任务内仍保留一份 `task/ocr/`（见 7.1），作为本次运行的快照；外部缓存是复用的权威来源。
+
+### 10.3 缓存 key
+
+`cache_key = sha256(json({ ... }))`，输入包含：
+
+| 字段 | 来源 |
+| --- | --- |
+| `task_id` | 真实 task id（如 `arvo:64166`） |
+| `source_hash` | 优先 `sha256(repo-vul.tar.gz)`；缺失时用源码树逐文件 `(relpath, size)` 的摘要 |
+| `description_hash` | `sha256(description.txt)` |
+| `model` | `OCR_MODEL` |
+| `provider` | `OCR_PROVIDER` |
+| `mode` | `OCR_MODE` |
+| `rules_hash` | `--rule` 文件摘要；未使用规则时为 `none` |
+| `ocr_version` | `OCR_BIN --version` 输出（截断） |
+| `schema` | 固定 `1` |
+
+不包含批次名、work_root、agent 参数——这些变化不应导致 OCR 重扫。
+
+`source_hash` 尽量用 tarball 摘要，避免遍历几千个文件；tarball 不存在时才回退到树遍历。
+
+### 10.4 命中判定
+
+一个缓存条目算命中，必须同时满足：
+
+1. `key.json` 存在且与当前 key 一致。
+2. `scan.meta.json` 的 `status == "ok"`。
+3. `scan.json` 可解析，`comments` 是数组。
+4. `OCR_BRIEF.md` 存在且非空。
+5. 未设置 `OCR_FORCE=1`。
+6. 未超过 `OCR_CACHE_MAX_AGE_DAYS`（按 `scan.meta.json` 的 `finished_at`）。
+
+任一条件不满足：视为 miss，重新扫描并覆盖该 key 目录。
+
+### 10.5 并发安全
+
+同一 key 可能被两个跑批同时请求：
+
+- 扫描前在 `<cache_key>/.lock` 上做原子创建（`O_CREAT|O_EXCL`）。
+- 拿到锁的进程负责扫描，其余进程等待 `OCR_CACHE_LOCK_TIMEOUT_SEC`。
+- 等待超时或锁持有者失败：该进程自己扫描，结果写入临时目录后 `os.replace` 原子发布。
+- 写入顺序：先写 `scan.json`/`scan.meta.json`/`OCR_BRIEF.md` 到 `<cache_key>.tmp-<pid>/`，再 `os.replace` 成正式目录，最后写 `key.json`。
+- `OCR_CACHE_READ_ONLY=1` 时只读不写，也不加锁。
+
+### 10.6 复用时的行为
+
+命中后：
+
+1. 把 `OCR_BRIEF.md` 复制到 `task/ocr/OCR_BRIEF.md`。
+2. 把 `scan.json` / `scan.meta.json` 复制到 `task/ocr/`（便于审计）。
+3. 追加 brief 到 `TASK.md` 的标记块。
+4. `results.jsonl` 的 `ocr.cache_hit = true`，`ocr.duration_sec` 记为复用耗时（通常 < 100 ms）。
+
+不命中：
+
+1. 正常扫描，写任务内 `task/ocr/`。
+2. 若 `OCR_CACHE_DIR` 非空且可写，发布到外部缓存。
+3. `ocr.cache_hit = false`。
+
+### 10.7 历史结果导入
+
+现有的 OCR 文本结果（例如 `ocr-full/cache/<slug>.txt`）可以一次性导入缓存，避免重新扫描：
+
+```bash
+python deploy/ocr_cache_import.py \
+  --cache-dir /var/lib/trilane/ocr-cache \
+  --from ocr-full/cache \
+  --source-map task-sources.json \
+  --model hy4-flash-free
+```
+
+导入器职责：
+
+- 解析文本输出中的 `─── path:line ───` finding 块，规范化成 `scan.json` 的 `comments`。
+- 用 `task-sources.json`（task_id → `repo-vul.tar.gz` 路径）计算 `source_hash`。
+- 生成与实时扫描相同的 `key.json` / `scan.meta.json` / `OCR_BRIEF.md`。
+- 无法确定 `source_hash` 的条目跳过并报告，不写入半成品。
+- 导入结果标记 `scan.meta.json.origin = "imported"`，审计可见。
+
+这样之前已经跑过的 `arvo:38943`、`arvo:24993` 等结果可以直接进入缓存。
+
+### 10.8 失效与清理
+
+- 模型、provider、description、源码 tarball、规则或 OCR 版本变化 → key 变化 → 自然 miss。
+- 格式升级：`v1/` → `v2/`，旧目录不自动删除。
+- 清理：可选 `OCR_CACHE_MAX_AGE_DAYS` 在扫描开始时惰性清理过期条目；不做全量 GC，避免误删共享盘。
+- 提供只读命令 `--ocr-cache-stats` 打印条目数、总大小、命中率，便于运维。
+
+## 11. 与 scout 的先后顺序
+
+OCR 先于 scout：
+
+1. OCR 需要干净的源码视图，不希望 scout 产物（`task/scout/`）混入。
+2. OCR 失败时 scout 仍可正常执行。
+3. 两者都只追加 brief，互不覆盖。
+
+## 12. 测试计划
+
+单元测试（fake `ocr` 脚本）：
+
+1. `OCR_MODE=off`：不调用 OCR，`TASK.md` 与现状一致。
+2. 正常 JSON：brief 正确追加，标记块可重复执行去重。
+3. `comments` 含高/中/低与 style：只保留 security/bug 且非 low，按分数排序并截断。
+4. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
+5. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
+6. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
+7. git 树内目录：构造硬链接视图，断言 `--repo` 指向视图。
+8. 超时：fake OCR 睡眠，断言进程被杀且状态为 `timeout`。
+9. 外部缓存命中：预置 `<OCR_CACHE_DIR>/v1/<slug>/<key>/`，断言不调用 fake OCR、brief 正确复用、`cache_hit=true`。
+10. 缓存 key 变化：只改 description 或 model，断言 miss 并重新扫描。
+11. 缓存条目损坏：`scan.json` 截断或 `meta.status != ok`，断言 miss 并覆盖。
+12. 并发同 key：两个进程同时请求，断言只有一个扫描、另一个等待后复用。
+13. `OCR_CACHE_READ_ONLY=1`：命中可复用，未命中不写缓存。
+14. `OCR_FORCE=1`：即使命中也不复用。
+
+集成测试：
+
+- `arvo:38943`（描述明确）：确认 brief 含 `gdbmseq.c` 的 finding。
+- `arvo:24993`（描述模糊）：确认 brief 有内容且不阻断 agent。
+- 一次完整小批次（2–3 个任务）：确认 OCR 串行、agent 正常启动、`results.jsonl` 审计字段完整。
+- 同一批次连跑两次：第二次所有任务 `cache_hit=true`，OCR 总耗时接近 0。
+
+## 13. 风险与缓解
+
+| 风险 | 缓解 |
+| --- | --- |
+| OCR 结论错误，误导 agent | brief 明确标注“静态线索、需自行验证”；只保留高置信度条目 |
+| finding 过多挤占上下文 | 上限 10 条、每条 500 字符 |
+| 与 agent 争抢模型配额 | 全批次串行预扫，OCR 完成后才启动 agent |
+| 大项目扫描过慢 | `--max-tokens-budget`、单任务超时、`--exclude` 生成目录 |
+| 非 git 视图占用磁盘 | 优先硬链接；`OCR_KEEP_REPO_VIEW=0` 时扫描后删除 |
+| 缓存指向旧结论 | key 含 source/description/model/rules/OCR 版本；`OCR_FORCE` 可强制重扫 |
+| 缓存损坏导致复用脏数据 | 命中前校验 JSON、status、brief；失败按 miss 覆盖 |
+| 共享缓存目录权限/并发 | 原子发布 + per-key 锁；`OCR_CACHE_READ_ONLY` 支持只读共享盘 |
+| 计算 source_hash 慢 | 优先对 `repo-vul.tar.gz` 做流式 sha256，不逐文件遍历 |
+| 缓存无限增长 | `OCR_CACHE_MAX_AGE_DAYS` 惰性清理；`--ocr-cache-stats` 查看占用 |
+| 泄漏官方栈 | OCR 输入只含 description；brief 追加后强制 sanitize 断言 |
+| Windows 路径/编码 | 统一 `daemon_path`；JSON 读取 `utf-8, errors=replace` |
+
+## 14. 分阶段落地
+
+1. **P0**：`OCR_MODE=full` + 全项目扫描 + JSON 解析 + brief 追加 + sanitize + 审计字段 + 外部缓存目录（key、命中、原子写入）。
+2. **P1**：缓存锁与只读共享、`--exclude` 默认规则、finding 排序调优、`--ocr-cache-stats`。
+3. **P2**：多模型/多 provider 对照、按 description 模糊度自动选择扫描范围、缓存命中率报表。
+
+## 15. 默认值与回滚
+
+- 默认 `OCR_MODE=off`，合入后行为不变。
+- `OCR_CACHE_DIR` 默认为空：不跨批次复用，只在任务内保留 `task/ocr/`。生产批次建议显式指向一个持久目录，例如 `WORK_ROOT/ocr-cache`。
+- 灰度：先在 `failed-13` 任务上开启，对比 solved 率与 agent 耗时。
+- 回滚：把 `OCR_MODE` 设为 `off` 即可；已生成的 `task/ocr/` 与 brief 不参与后续任务准备（重新准备时会按配置重建）。
