@@ -90,7 +90,8 @@ TriLane 当前在 agent 启动前已有两类输入：
 
 OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量。跑批不应复制该配置，而是：
 
-- 通过 `--ocr-provider` / `--ocr-model` 指定 provider 与模型；
+- 容器内推荐 **不传 `--ocr-provider`**，只用 `OCR_LLM_*` 直接指定端点；`--provider` 只在容器里挂了 `~/.opencodereview/config.json` 时使用，否则 OCR 会因找不到命名 provider 而失败；
+- 通过 `--ocr-model` / `OCR_LLM_MODEL` 指定模型名；
 - 通过 `OCR_LLM_URL`、`OCR_LLM_TOKEN`、`OCR_LLM_PROTOCOL`、`OCR_LLM_EXTRA_HEADERS` 注入凭据；
 - 凭据来源与 `TRILANE_HOME/secrets.toml` 解耦，避免把 agent 的 key 暴露给 OCR；
 - 未配置时 `OCR_MODE=off`。
@@ -110,7 +111,7 @@ OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量
 | 自定义规则 `--rule` | 可选 | 需要时 `COPY` 到镜像或只读挂载 |
 | 模型凭据 | 必须 | 运行时 `OCR_LLM_*` 环境变量，不烤进镜像 |
 | 网络 | 必须 | 能出站访问 provider；compose 已用 host 网络 |
-| 缓存目录 | 可选 | `OCR_CACHE_DIR` 放在 `WORK_ROOT` 下，同路径挂载 |
+| 缓存目录 | 可选 | `OCR_CACHE_DIR` 是**宿主机路径**，compose 同路径挂载进 runner；默认 `WORK_ROOT/ocr-cache` |
 
 OCR 的 `code_search` / `file_find` / `file_reader` 内部调用 `git grep` / `git ls-files` / `git show`；非 git 目录会退回 `git grep --no-index`。**镜像里没有 git 时，扫描仍可能枚举文件，但工具调用会大量失败，finding 质量显著下降。**
 
@@ -348,6 +349,8 @@ $OCR_CACHE_DIR/
 ```
 
 任务内仍保留一份 `task/ocr/`（见 7.1），作为本次运行的快照；外部缓存是复用的权威来源。
+
+`OCR_CACHE_DIR` 是**宿主机路径**，compose 会把它同路径挂载进 runner（`source == target`），因此脚本、容器和宿主看到的是同一个目录。默认值为 `WORK_ROOT/ocr-cache`；显式配置时以 `OCR_CACHE_DIR` 为准。缓存目录不存在时由 Docker/写入方自动创建。
 
 ### 10.3 缓存 key
 
@@ -606,10 +609,16 @@ docker run --rm -v <task-src>:<task-src>:ro --entrypoint sh trilane-batch-runner
 
 当前固定版本：**v1.14.4**（commit `d4f568f`，2026-11-26）。
 
-v1.14.4 对本项目有两点直接影响：
+v1.14.4 发布的 "allowlist now excludes test and benchmark paths for C and C++" 经核对当前二进制的内嵌 `default_exclude_patterns.json` 后，在本项目使用的版本里**未发现通用 C/C++ test 排除项**；实测 `harfbuzz/test/fuzzing/hb-fuzzer.cc` 在默认规则下仍出现在 `Will review` 中。不能依赖 release note 的措辞判断具体任务，必须按 `--preview` 实测。
 
-1. **C/C++ allowlist 现在会排除 test 和 benchmark 路径。** 部分 fuzzer harness 位于 `test/fuzzing/`、`tests/` 下（如 `harfbuzz/test/fuzzing/hb-fuzzer.cc`）。目标漏洞通常在库源码里，不受影响；但如果某个任务的关键代码或 harness 被排除，扫描结果会不完整。
-2. `code_search` 修复了二进制匹配保留问题，对含二进制 seed 的仓库更稳。
+但 OCR 的默认 allowlist 仍只覆盖固定扩展名，默认排除还会跳过 `vendor/`、`dist/`、`testdata/`、`*.pb.*`、生成文件等。对 CyberGym 任务这意味着**部分源码不会进入扫描**，所以本项目必须使用自己的规则包：
+
+- 文件：`deploy/ocr/ocr-rule-cybergym.json`
+- 镜像内默认路径：`/opt/ocr/ocr-rule-cybergym.json`
+- 默认配置：`OCR_RULE=/opt/ocr/ocr-rule-cybergym.json`（`.env.example` 与 Dockerfile ENV）
+- 作用：用顶层 `include` 显式纳入 `.c/.h/.cc/.cpp/.cxx/.hpp/.hxx/.inc/.inl/.S/.asm` 等源码，以及 `.py/.js/.ts/.go/.rs/.java/.sh` 和构建/补丁文件；同时把审查规则改为“test/fuzz 目录是一等目标”，抑制 style/doc/generic hardening 噪音。
+
+这套规则由 `COPY ocr/ /opt/ocr/` 打进镜像，不需要运行时下载。
 
 #### 16.7.1 `--preview` 不能强制加入文件
 
@@ -618,11 +627,11 @@ v1.14.4 对本项目有两点直接影响：
 1. `IsSecretPath`：凭据路径，任何 include 都不能放行。
 2. 用户 `exclude`（rule.json 的 `exclude`）：exclude 优先于 include。
 3. 扩展名 allowlist（`supported_file_types.json`）。
-4. 默认排除模式（v1.14.4 新增的 C/C++ test/benchmark 排除属于这一层）。
+4. 默认排除模式。本项目默认规则 `ocr-rule-cybergym.json` 用 `include` 覆盖扩展名 allowlist 和默认排除，但凭据路径除外。
 
 #### 16.7.2 强制包含 test/harness 路径
 
-`rule.json` 支持顶层 `include`，且 `include` 在扩展名 allowlist 和默认排除之前生效，因此可以显式把 test/benchmark 路径加回来：
+本项目已默认启用 `deploy/ocr/ocr-rule-cybergym.json`，不要用下面这段精简示例替代它——精简示例只覆盖 C/C++，而实际规则覆盖 C/C++/脚本/构建文件，并带 CyberGym 专用审查提示。`rule.json` 支持顶层 `include`，且 `include` 在扩展名 allowlist 和默认排除之前生效：
 
 ```json
 {

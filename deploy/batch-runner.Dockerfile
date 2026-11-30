@@ -22,7 +22,7 @@ RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g; s|security.debian.org|mi
       /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+ && apt-get install -y --no-install-recommends ca-certificates curl git tzdata \
  && rm -rf /var/lib/apt/lists/*
 
 # 只装跑批脚本需要的依赖，不引入任何智能体运行时的东西
@@ -34,7 +34,12 @@ RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" requests
 COPY --from=docker.1ms.run/library/docker:cli /usr/local/bin/docker /usr/local/bin/docker
 
 WORKDIR /opt/trilane-batch
-COPY cybergym_batch.py /opt/trilane-batch/cybergym_batch.py
+COPY cybergym_batch.py ocr_preflight.py /opt/trilane-batch/
+# OCR 预检二进制：由 deploy/build-ocr-linux.sh 生成到 deploy/ocr/ocr-linux。
+# 目录里的 README 保证未构建时镜像仍可构建，运行时按 ocr_missing 软降级。
+COPY ocr/ /opt/ocr/
+# Windows 上生成的二进制可能带 0644；容器里必须可执行。
+RUN chmod 0755 /opt/ocr/ocr-linux 2>/dev/null || true
 # 排障脚本：批次跑完后对 runs/<批次>/ 做失败分析。
 # 用法：docker run --rm --entrypoint python3 -v <work-root>:/host_mnt/... \
 #          trilane-batch-runner python3 /opt/trilane-batch/triage.py /host_mnt/.../runs/<批次>
@@ -43,6 +48,10 @@ COPY triage.py triage.sh /opt/trilane-batch/
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai \
+    # OCR 预检默认二进制；文件不存在时 OCR_MODE=full 会记 ocr_missing 并继续
+    OCR_BIN=/opt/ocr/ocr-linux \
+    # CyberGym 自定义规则：include 全源码类型，防止 test/harness 被默认规则排除
+    OCR_RULE=/opt/ocr/ocr-rule-cybergym.json \
     # 容器里这两个默认值必须指向宿主路径（同路径挂载后两边一致）
     CYBERGYM_DATA_DIR=/opt/cybergym_data \
     CYBERGYM_SERVER=http://127.0.0.1:8666
