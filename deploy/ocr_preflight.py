@@ -268,30 +268,67 @@ def _cache_hit(
     return True, meta, brief, scan_data
 
 
-def _acquire_lock(lock_path: Path, timeout_sec: int) -> bool:
-    if timeout_sec <= 0:
+def _lock_is_stale(lock_path: Path) -> bool:
+    """判断缓存锁是否属于已经退出的进程。
+
+    跑批被 kill 时锁文件不会自动删除；只按存在性等待会让下一批白等
+    OCR_CACHE_LOCK_TIMEOUT_SEC。优先看写入的 pid 是否还活着，再看 mtime。
+    """
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        pid = int(raw) if raw else 0
+    except (OSError, ValueError):
+        pid = 0
+    if pid > 0:
         try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            return True
-        except OSError:
+            os.kill(pid, 0)
             return False
-    deadline = time.monotonic() + timeout_sec
-    while True:
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
+        except ProcessLookupError:
             return True
-        except FileExistsError:
-            if time.monotonic() >= deadline:
+        except PermissionError:
+            return False
+        except OSError as exc:
+            # Windows 对不存在的 pid 抛 WinError 87/无效参数，等价于进程已退出。
+            if os.name == "nt":
+                return True
+            return False
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return True
+    return age > 7200
+
+
+def _try_create_lock(lock_path: Path) -> bool:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        if _lock_is_stale(lock_path):
+            try:
+                lock_path.unlink()
+            except OSError:
                 return False
-            time.sleep(2)
-        except OSError:
-            return False
+            return _try_create_lock(lock_path)
+        return False
+    except OSError:
+        return False
+
+
+def _acquire_lock(lock_path: Path, timeout_sec: int) -> bool:
+    if _try_create_lock(lock_path):
+        return True
+    if timeout_sec <= 0:
+        return False
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        if _try_create_lock(lock_path):
+            return True
+    return False
 
 
 def _release_lock(lock_path: Path) -> None:

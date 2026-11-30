@@ -191,6 +191,18 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertNotIn(cb.OCR_BRIEF_BEGIN, text)
         self.assertNotIn("DEDUP_TOKEN", text)
 
+    def test_stale_cache_lock_is_reclaimed(self):
+        lock = self.root / "stale.lock"
+        lock.write_text("999999", encoding="utf-8")
+        self.assertTrue(op._acquire_lock(lock, timeout_sec=0))
+        op._release_lock(lock)
+        self.assertFalse(lock.exists())
+
+    def test_live_cache_lock_is_not_stolen(self):
+        lock = self.root / "live.lock"
+        lock.write_text(str(__import__("os").getpid()), encoding="utf-8")
+        self.assertFalse(op._acquire_lock(lock, timeout_sec=0))
+
     def test_entry_hint_is_passed_to_ocr(self):
         fake = FakeOcr()
         hint = "- Harness entry: `cms_postscript_fuzzer.c:38` in `LLVMFuzzerTestOneInput`"
