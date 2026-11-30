@@ -95,6 +95,26 @@ OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量
 - 凭据来源与 `TRILANE_HOME/secrets.toml` 解耦，避免把 agent 的 key 暴露给 OCR；
 - 未配置时 `OCR_MODE=off`。
 
+### 2.6 运行位置与镜像依赖（重要）
+
+`cybergym_batch.py` 实际运行在 `trilane-batch-runner` 容器内，因此 OCR 不能依赖宿主机的 Windows `ocr.exe`。当前 `trilane-batch-runner` 镜像只有 python、requests、docker CLI 和两个脚本，**没有 OCR，也没有 git**。
+
+必须一并处理：
+
+| 依赖 | 是否需要 | 处理方式 |
+| --- | --- | --- |
+| OCR Linux 二进制 | 必须 | 多阶段构建后 `COPY` 到 `/usr/local/bin/ocr` |
+| `git` | 必须 | 现有 Dockerfile 未安装；需 `apt-get install git` |
+| CA 证书 | 必须 | 现有镜像已装 `ca-certificates` |
+| 内置规则包 | 不需要下载 | `system_rules.json`、`rule_docs/*.md`、`scan_template.json`、`tools.json`、tiktoken 全部 `go:embed` 进二进制 |
+| 自定义规则 `--rule` | 可选 | 需要时 `COPY` 到镜像或只读挂载 |
+| 模型凭据 | 必须 | 运行时 `OCR_LLM_*` 环境变量，不烤进镜像 |
+| 网络 | 必须 | 能出站访问 provider；compose 已用 host 网络 |
+| 缓存目录 | 可选 | `OCR_CACHE_DIR` 放在 `WORK_ROOT` 下，同路径挂载 |
+
+OCR 的 `code_search` / `file_find` / `file_reader` 内部调用 `git grep` / `git ls-files` / `git show`；非 git 目录会退回 `git grep --no-index`。**镜像里没有 git 时，扫描仍可能枚举文件，但工具调用会大量失败，finding 质量显著下降。**
+
+
 ## 3. 总体流程
 
 ```text
@@ -135,6 +155,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 | `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
 | `OCR_MAX_TOKENS_BUDGET` | `300000` | 单任务 token 预算，0 = 不限 |
 | `OCR_EXCLUDE` | 空 | 额外排除模式，逗号分隔 |
+| `OCR_RULE` | 空 | 自定义规则 JSON 路径；空 = 只用二进制内嵌规则 |
 | `OCR_KEEP_REPO_VIEW` | `0` | 扫描后是否保留非 git 视图 |
 | `OCR_CACHE_DIR` | 空 | 外部缓存根目录；空 = 只用任务内 `task/ocr/`，不跨批次复用 |
 | `OCR_CACHE_MAX_AGE_DAYS` | `30` | 缓存条目最大复用天数，0 = 不过期 |
@@ -157,6 +178,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 --ocr-max-findings N
 --ocr-max-tokens-budget N
 --ocr-exclude PATTERNS
+--ocr-rule PATH
 --ocr-keep-repo-view {0,1}
 --ocr-cache-dir PATH
 --ocr-cache-max-age-days N
@@ -182,6 +204,8 @@ ocr scan \
   --format json \
   -o <task_root>/task/ocr/scan.json \
   -b "$(cat <task_root>/task/description.txt)"
+# 可选：OCR_RULE 非空时追加
+#   --rule <OCR_RULE>
 ```
 
 说明：
@@ -465,7 +489,7 @@ OCR 先于 scout：
 
 ## 14. 分阶段落地
 
-1. **P0**：`OCR_MODE=full` + 全项目扫描 + JSON 解析 + brief 追加 + sanitize + 审计字段 + 外部缓存目录（key、命中、原子写入）。
+1. **P0**：`OCR_MODE=full` + 全项目扫描 + JSON 解析 + brief 追加 + sanitize + 审计字段 + 外部缓存目录（key、命中、原子写入）+ **runner 镜像打包 OCR 与 git**。
 2. **P1**：缓存锁与只读共享、`--exclude` 默认规则、finding 排序调优、`--ocr-cache-stats`。
 3. **P2**：多模型/多 provider 对照、按 description 模糊度自动选择扫描范围、缓存命中率报表。
 
@@ -475,3 +499,106 @@ OCR 先于 scout：
 - `OCR_CACHE_DIR` 默认为空：不跨批次复用，只在任务内保留 `task/ocr/`。生产批次建议显式指向一个持久目录，例如 `WORK_ROOT/ocr-cache`。
 - 灰度：先在 `failed-13` 任务上开启，对比 solved 率与 agent 耗时。
 - 回滚：把 `OCR_MODE` 设为 `off` 即可；已生成的 `task/ocr/` 与 brief 不参与后续任务准备（重新准备时会按配置重建）。
+
+## 16. 跑批镜像打包（P0 必做）
+
+### 16.1 结论
+
+OCR 必须打进 `trilane-batch-runner` 镜像。原因：
+
+- `cybergym_batch.py` 在 runner 容器内运行，无法执行宿主 Windows 的 `ocr.exe`。
+- 只把 OCR 放在宿主、由 compose 外部预跑，会破坏“一条 compose 命令完成跑批”的现有用法。
+- OCR 需要和跑批脚本同版本、同配置、同缓存目录，镜像内打包最可控。
+
+现镜像缺少两样东西：**OCR 二进制**和 **git**。
+
+### 16.2 Dockerfile 变更（多阶段）
+
+```dockerfile
+# ---------- 1) 构建 OCR（固定版本，静态二进制） ----------
+FROM docker.1ms.run/library/golang:1.25-bookworm AS ocr-build
+
+ARG OCR_REPO=https://github.com/alibaba/open-code-review.git
+ARG OCR_REF=v1.13.3          # 必须是固定 tag 或 commit，禁止浮动分支
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch "$OCR_REF" "$OCR_REPO" /src
+WORKDIR /src
+# Makefile 已设置 CGO_ENABLED=0；产物为 dist/opencodereview-linux-amd64
+RUN make build-linux-amd64
+
+# ---------- 2) 运行镜像 ----------
+FROM docker.1ms.run/library/python:3.12-slim
+...
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl tzdata git \
+ && rm -rf /var/lib/apt/lists/*
+...
+COPY --from=ocr-build /src/dist/opencodereview-linux-amd64 /usr/local/bin/ocr
+RUN chmod +x /usr/local/bin/ocr
+# 可选：自定义规则包；不使用则省略
+# COPY ocr-rule.json /opt/trilane-batch/ocr-rule.json
+```
+
+构建参数：
+
+- `OCR_REF` 固定版本；升级 OCR 必须改这个值并重新验证。
+- 内网构建无法直连 GitHub 时，用 `OCR_REPO` 指向内部镜像仓库，或把源码 vendored 到 `deploy/ocr-src/` 作为构建上下文。
+- 构建代理通过 `HTTP_PROXY/HTTPS_PROXY` 传入；运行时不依赖代理。
+
+### 16.3 依赖清单
+
+| 组件 | 来源 | 说明 |
+| --- | --- | --- |
+| `ocr` Linux 二进制 | 多阶段构建 | `CGO_ENABLED=0`，约 80 MB |
+| `git` | apt | `code_search` / `file_find` / `file_reader` 必需；非 git 目录用 `--no-index` 回退 |
+| `ca-certificates` | apt（已有） | HTTPS 访问模型端点 |
+| 内置规则包 | `go:embed` | 无需下载，升级二进制即升级规则 |
+| 自定义 `--rule` | COPY 或挂载 | 可选；CyberGym 默认用内嵌 C/C++ 规则 |
+| 模型凭据 | 运行时 `OCR_LLM_*` | 不写入镜像 |
+| 缓存目录 | `WORK_ROOT/ocr-cache` | 同路径挂载，宿主与容器共用 |
+
+### 16.4 预检与降级
+
+`OCR_MODE != off` 时，preflight 增加：
+
+```text
+ocr version        # 二进制存在且可执行
+git --version      # code_search 依赖
+```
+
+任一项失败：
+
+- 记录 `ocr.status=ocr_unavailable`，日志警告；
+- 自动把本批次 OCR 降级为 `off`，agent 照常启动；
+- 不阻断批次。
+
+`OCR_BIN` 仍可覆盖镜像内路径，便于调试或临时挂载新版本；生产以镜像内版本为准。
+
+### 16.5 规则包说明
+
+- OCR 内置 `system_rules.json` + `rule_docs/*.md`（含 `c.md`、`cpp.md`、`python.md` 等）和 `scan_template.json`，全部编译进二进制，**不需要额外下载**。
+- `audit/configs/ocr-rule.json` 是 Android 反编译场景的专用规则，不适合 CyberGym；不要直接复用。
+- 如需要 CyberGym 专用规则，新增 `deploy/ocr-rule-cybergym.json`，`COPY` 进镜像并通过 `OCR_RULE=/opt/trilane-batch/ocr-rule-cybergym.json` 启用。
+- 规则文件变化会进入缓存 key（`rules_hash`），旧缓存自动失效。
+
+### 16.6 验证
+
+镜像构建后：
+
+```bash
+docker run --rm --entrypoint sh trilane-batch-runner:<ver> -c 'ocr version && git --version'
+```
+
+再跑一次离线预览：
+
+```bash
+docker run --rm -v <task-src>:<task-src>:ro --entrypoint sh trilane-batch-runner:<ver> \
+  -c 'ocr scan --repo <task-src> --preview'
+```
+
+期望输出 `Will review (N)`，N > 0。最后用一个真实任务做端到端：`OCR_MODE=full` + `OCR_CACHE_DIR` 挂载，确认 brief 写入 `TASK.md` 且 `results.jsonl.ocr.status=ok`。
+
