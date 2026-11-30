@@ -155,7 +155,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 | `OCR_TIMEOUT_SEC` | `3600` | 单任务 OCR 墙钟上限 |
 | `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
 | `OCR_MAX_TOKENS` | `0` | 单文件 prompt token 上限；0 = 用 OCR 默认（约 58888），超过 80% 的文件会被预过滤 |
-| `OCR_MAX_TOKENS_BUDGET` | `300000` | 单任务 token 预算，0 = 不限 |
+| `OCR_MAX_TOKENS_BUDGET` | `0` | 单任务 token 预算，0 = 不限；大项目建议显式设置 |
 | `OCR_EXCLUDE` | 空 | 额外排除模式，逗号分隔 |
 | `OCR_RULE` | 空 | 自定义规则 JSON 路径；空 = 只用二进制内嵌规则 |
 | `OCR_KEEP_REPO_VIEW` | `0` | 扫描后是否保留非 git 视图 |

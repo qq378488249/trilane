@@ -5083,7 +5083,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--ocr-max-tokens-budget",
         type=int,
         default=None,
-        help="单任务 OCR token 预算，0 = 不限；默认 300000",
+        help="单任务 OCR token 预算，0 = 不限；默认 0",
     )
     parser.add_argument("--ocr-exclude", default=None, help="额外排除模式，逗号分隔")
     parser.add_argument(

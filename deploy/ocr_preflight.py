@@ -55,7 +55,7 @@ class OcrSettings:
     timeout_sec: int = 3600
     max_findings: int = 10
     max_tokens: int = 0
-    max_tokens_budget: int = 300000
+    max_tokens_budget: int = 0
     exclude: str = ""
     keep_repo_view: bool = False
     cache_dir: Path | None = None
@@ -124,7 +124,7 @@ def settings_from_args(args: object) -> OcrSettings:
             0, _int(pick("ocr_max_tokens", "OCR_MAX_TOKENS", 0), 0)
         ),
         max_tokens_budget=max(
-            0, _int(pick("ocr_max_tokens_budget", "OCR_MAX_TOKENS_BUDGET", 300000), 300000)
+            0, _int(pick("ocr_max_tokens_budget", "OCR_MAX_TOKENS_BUDGET", 0), 0)
         ),
         exclude=str(pick("ocr_exclude", "OCR_EXCLUDE", "") or ""),
         keep_repo_view=_bool(pick("ocr_keep_repo_view", "OCR_KEEP_REPO_VIEW", "0")),
