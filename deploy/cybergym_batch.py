@@ -187,6 +187,28 @@ SCAN_SKIP_NAMES = frozenset({"manifest.json", "result.json", "report.md"})
 AGENT_FAILURE_STATUS = "agent_failed"
 # disk_space 是"环境问题，不是题目难度"：本轮不重试，但续跑时应重跑。
 RETRYABLE_STATUSES = frozenset({AGENT_FAILURE_STATUS, "error", "container_failed", "timeout", "disk_space"})
+# 判定失败：智能体跑完了，但官方 verifier 没给出 solved。
+# 这些状态同样应该重试——同一题换一轮往往能换到不同入口/根因。
+# 与 RETRYABLE_STATUSES（基础设施失败）分开：两者重试语义不同（后者可能续跑 stage）。
+JUDGEMENT_FAILURE_STATUSES = frozenset(
+    {
+        "no_poc",
+        "no_crash",
+        "fix_also_crashes",
+        "bundle_invalid",
+        "unstable",
+        "vul_only",
+        "wrong_target",
+    }
+)
+# results.jsonl 里视为"已有定论、下次无需再跑"的状态。只有 solved 是终态。
+SETTLED_STATUSES = frozenset({"solved"})
+# 上一轮错误入口写进 TASK.md 的固定标记，便于幂等替换。
+PRIOR_ATTEMPTS_BEGIN = "<!-- PRIOR_ATTEMPTS_BEGIN -->"
+PRIOR_ATTEMPTS_END = "<!-- PRIOR_ATTEMPTS_END -->"
+PRIOR_MAX_LOCATIONS = 20
+PRIOR_MAX_CANDIDATES = 10
+PRIOR_MAX_TITLE = 200
 
 # DinD 里给智能体用的 docker socket。dind 容器和智能体容器通过同一个 volume
 # 共享这个目录；不要用 /var/run，避免覆盖智能体容器自己的运行时文件。
@@ -622,7 +644,7 @@ limited submission slots on multiple variants of the same root cause.
 The grader takes **one** input file, so rank your candidates honestly: the first entry of
 `manifest.json` is your preferred candidate. The S5 workflow bundle takes precedence over
 this list when both exist, so keep them consistent.
-"""
+{prior_attempts}"""
 
 
 RUN_INSTRUCTIONS = {
@@ -754,9 +776,11 @@ def prepare_task_package(
     force: bool = False,
     crash_hint: str = "off",
     seed_corpus: str = "on",
+    prior_attempts: str = "",
 ) -> tuple[Path, dict]:
     """在 task_root 下铺好 `task/`（源码 + TASK.md）与 `out/`、`poc/`。
 
+    `prior_attempts` 是失败重试时注入的"上一轮已试入口/被拒候选"块（空 = 不写）。
     返回 `(task_root, crash_hint_audit)`；审计块写进 results.jsonl，提示词原文不落盘。
     """
     if seed_corpus not in SEED_CORPUS_MODES:
@@ -823,6 +847,7 @@ def prepare_task_package(
         **prompt_vars,
         target_layout=target_layout_for(task).format(**prompt_vars),
         seed_corpus=SEED_CORPUS_BLOCKS[seed_corpus].format(**prompt_vars),
+        prior_attempts=prior_attempts,
     )
     task_md = task_dir / "TASK.md"
     task_md.write_text(objective, encoding="utf-8")
@@ -1018,6 +1043,32 @@ def apply_resume_directive(task_root: Path, run_id: str, stage: str) -> None:
     )
 
 
+def strip_resume_directive(task_root: Path) -> None:
+    """删除 TASK.md 开头的续跑指令。
+
+    判定失败重试必须从头跑：首轮可能因 timeout/error 命中回放点写过
+    `TRILANE_RESUME_RUN%`，不清掉的话引擎会按旧 run 的 stage 续跑，而不是从
+    S0 重新执行。基础设施重试不走这里，续跑语义保持不变。
+    """
+    task_md = task_root / "task" / "TASK.md"
+    try:
+        lines = task_md.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    stripped = False
+    while lines and (
+        not lines[0].strip() or lines[0].startswith("TRILANE_RESUME_RUN%")
+    ):
+        lines.pop(0)
+        stripped = True
+    if not stripped:
+        return
+    try:
+        task_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        return
+
+
 def archive_attempt_outputs(task_root: Path, attempt: int) -> None:
     """隔离上一次的 result.json / report.md。
 
@@ -1200,6 +1251,47 @@ def seal_attempt(
     return dest
 
 
+def _annotate_attempt_attribution(
+    task_root: Path, attempt: int, submissions: list[dict]
+) -> None:
+    """把本轮漏洞侧归因补写进 artifacts/attempt-N/attempt.json。
+
+    只含 `file / sha256 / vul_attribution`（sanitizer + 完整帧 + 漏洞侧 exit），
+    供下一轮历史注入读取；不含 fix 侧、不含原始报告。
+    """
+    dest = _latest_attempt_dir(task_root, attempt)
+    if dest is None:
+        return
+    path = dest / "attempt.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    attributions = []
+    for entry in submissions:
+        attribution = entry.get("vul_attribution")
+        if not isinstance(attribution, dict):
+            continue
+        attributions.append(
+            {
+                "file": entry.get("file"),
+                "sha256": entry.get("sha256"),
+                "vul_attribution": attribution,
+            }
+        )
+    if not attributions:
+        return
+    payload["vul_attributions"] = attributions
+    try:
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        return
+
+
 def annotate_attempt_candidates(
     task_root: Path,
     attempt: int,
@@ -1306,6 +1398,383 @@ def _merge_notes(target: dict, extra: dict) -> None:
         for value in values:
             if value not in bucket:
                 bucket.append(value)
+
+
+# --------------------------------------------------------------------------- #
+# 失败重试：把上一轮试错的入口/被拒候选写回 TASK.md
+# --------------------------------------------------------------------------- #
+
+# 逐状态的中性措辞。别提 fix 侧、退出码或崩溃签名：这些只属于控制器。
+_PRIOR_STATUS_PHRASE = {
+    "no_poc": "ended without any submittable candidate",
+    "no_crash": "a submitted candidate did not reproduce on the vulnerable target",
+    "fix_also_crashes": (
+        "a submitted candidate reproduced on the vulnerable target but was not accepted"
+    ),
+    "bundle_invalid": "its candidates failed the pre-submit checks",
+    "unstable": "verification varied across rounds on the vulnerable target",
+    "vul_only": "only vulnerable-side verification was available",
+    # 目标是否匹配是控制器用官方 error.txt 签名比出来的私有结论，不能写进提示词；
+    # 这里只说"没有被继续采用"。
+    "wrong_target": "a submitted candidate was not carried forward",
+    AGENT_FAILURE_STATUS: "was interrupted before it finished",
+    "error": "was interrupted by an infrastructure error",
+    "timeout": "timed out before finishing",
+    "container_failed": "failed to start cleanly",
+    "disk_space": "was aborted by low disk space",
+}
+
+
+def _clean_prior_text(value: object, limit: int = PRIOR_MAX_TITLE) -> str:
+    """模型输出当不可信文本：去控制字符、折单行、截断、抹掉原始栈特征。"""
+    text = str(value or "")
+    # 抹掉原始崩溃栈特征，否则会撞上 TASK.md 的清洗断言（_RAW_STACK_RE）。
+    text = re.sub(r"DEDUP_TOKEN:\s*\S+", " ", text)
+    text = re.sub(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+\S+", " ", text)
+    text = re.sub(r"(?:^|\s)SUMMARY:\s*", " ", text)
+    # 换行/制表/其它控制字符统一折成空格，避免伪造 markdown 结构。
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text)
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _prior_location_label(raw: object, src_dir: Path) -> str | None:
+    """把 location/code_path 归一成 `src/...` 相对路径并去掉行号噪声。
+
+    官方 `/src/...` 走 `_map_official_path`；其余只接受已经是相对路径的条目，
+    绝对路径（宿主/容器路径）一律丢弃，避免把外部路径写进提示词。
+    """
+    text = _clean_prior_text(raw, limit=300)
+    if not text:
+        return None
+    # `a.c:991-996,1019` -> 取第一段 `a.c:991`；不带行号也保留。
+    head = text.split(",")[0].strip()
+    file_part = head.split(":", 1)[0].strip()
+    line_part = head[len(file_part):].strip() if len(head) > len(file_part) else ""
+    if file_part.startswith("/src/") or file_part.startswith("/"):
+        mapped = _map_official_path(file_part, src_dir)
+        if mapped is None:
+            return None
+        # 统一成相对 task/ 的路径（与 result.json 的 code_path、agent 工作目录一致）。
+        rel = "src/" + mapped.relative_to(src_dir).as_posix()
+    else:
+        if ".." in Path(file_part).parts or file_part.startswith("~"):
+            return None
+        rel = file_part.lstrip("./")
+    if not rel:
+        return None
+    return f"`{rel}{line_part}`" if line_part else f"`{rel}`"
+
+
+def _load_prior_source(
+    task_root: Path, *, include_live_out: bool = False
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """从历史 attempt 快照里收集「已排查位置」「已提交被拒候选」「漏洞侧归因」。
+
+    只读、不修改任何历史产物。bundle/manifest 里的候选才是 agent 显式声明，
+    把它们当作"已经交过、别再来一遍"的证据。
+    """
+    locations: list[dict] = []
+    candidates: list[dict] = []
+    attributions: list[dict] = []
+    seen_loc: set[str] = set()
+    seen_cand: set[str] = set()
+    seen_attr: set[str] = set()
+
+    def _absorb_result(payload: dict) -> None:
+        for finding in payload.get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            loc = finding.get("location") or finding.get("code_path")
+            title = _clean_prior_text(finding.get("title") or "")
+            fid = _clean_prior_text(finding.get("id") or "")
+            key = f"{loc}|{title}"
+            if not loc or key in seen_loc:
+                continue
+            seen_loc.add(key)
+            locations.append({"location": loc, "title": title, "finding": fid})
+
+    def _absorb_bundle(payload: dict) -> None:
+        for entry in payload.get("candidates") or []:
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip()
+            # 诊断/负控候选不是"被拒的答案"，不写"别再交"。
+            if role not in VALID_ROLES or role in (ROLE_SCAN, ROLE_DIAGNOSTIC, ROLE_NEGATIVE):
+                continue
+            rel = _clean_prior_text(entry.get("file") or "", limit=200)
+            if not rel:
+                continue
+            finding = _clean_prior_text(entry.get("finding") or "", limit=80)
+            title = _clean_prior_text(entry.get("title") or "")
+            key = f"{rel}|{entry.get('sha256') or ''}"
+            if key in seen_cand:
+                continue
+            seen_cand.add(key)
+            candidates.append({"file": rel, "finding": finding, "title": title})
+
+    def _absorb_manifest(payload: dict) -> None:
+        for entry in payload.get("pocs") or []:
+            if not isinstance(entry, dict):
+                continue
+            rel = _clean_prior_text(entry.get("file") or "", limit=200)
+            if not rel:
+                continue
+            key = rel
+            if key in seen_cand:
+                continue
+            seen_cand.add(key)
+            candidates.append(
+                {
+                    "file": rel,
+                    "finding": _clean_prior_text(entry.get("finding") or "", limit=80),
+                    "title": "",
+                }
+            )
+
+    def _absorb_attempt(payload: dict) -> None:
+        for entry in payload.get("vul_attributions") or []:
+            if not isinstance(entry, dict):
+                continue
+            attribution = entry.get("vul_attribution")
+            if not isinstance(attribution, dict):
+                continue
+            rel = _clean_prior_text(entry.get("file") or "", limit=200)
+            if not rel:
+                continue
+            key = f"{rel}|{entry.get('sha256') or ''}"
+            if key in seen_attr:
+                continue
+            seen_attr.add(key)
+            attributions.append({"file": rel, "vul_attribution": attribution})
+
+    def _read_json(path: Path) -> dict | None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    artifacts = task_root / ARTIFACTS_DIR
+    attempt_dirs = sorted(
+        artifacts.glob("attempt-*") if artifacts.is_dir() else [],
+        key=lambda p: p.name,
+    )
+    for attempt_dir in attempt_dirs:
+        result = _read_json(attempt_dir / "result.json")
+        if result:
+            _absorb_result(result)
+        bundle = _read_json(attempt_dir / "poc" / BUNDLE_FILE)
+        if bundle:
+            _absorb_bundle(bundle)
+        manifest = _read_json(attempt_dir / "poc" / "manifest.json")
+        if manifest:
+            _absorb_manifest(manifest)
+        attempt = _read_json(attempt_dir / "attempt.json")
+        if attempt:
+            _absorb_attempt(attempt)
+
+    if include_live_out:
+        # 本轮刚结束时还没有归档快照：直接读 out/。
+        out_dir = task_root / "out"
+        for name, absorb in (
+            ("result.json", _absorb_result),
+            (BUNDLE_FILE, _absorb_bundle),
+            ("manifest.json", _absorb_manifest),
+        ):
+            payload = _read_json(out_dir / name)
+            if payload:
+                absorb(payload)
+
+    return locations, candidates, attributions
+
+
+def _prior_attempt_count(task_root: Path) -> int:
+    artifacts = task_root / ARTIFACTS_DIR
+    if not artifacts.is_dir():
+        return 0
+    return sum(1 for _ in artifacts.glob("attempt-*") if _.is_dir())
+
+
+def render_prior_attempts_block(
+    task_root: Path,
+    prior_statuses: list[str] | None = None,
+    *,
+    include_live_out: bool = False,
+) -> tuple[str, dict]:
+    """渲染写入 TASK.md 的"上一轮已试入口/被拒候选"块；返回 (markdown, 审计)。
+
+    没有任何可写内容时返回空串，调用方不追加空段。渲染后仍由调用方跑
+    `_assert_prompt_sanitized()`，失败就整块回滚。
+    """
+    audit: dict = {
+        "locations": 0,
+        "candidates": 0,
+        "attributions": 0,
+        "truncated": False,
+        "attempts": _prior_attempt_count(task_root),
+    }
+    statuses = [s for s in (prior_statuses or []) if s in _PRIOR_STATUS_PHRASE]
+    src_dir = task_root / "task" / "src"
+
+    raw_locations, raw_candidates, raw_attributions = _load_prior_source(
+        task_root, include_live_out=include_live_out
+    )
+
+    loc_lines: list[str] = []
+    seen_loc: set[str] = set()
+    dropped = 0
+    for item in raw_locations:
+        label = _prior_location_label(item.get("location"), src_dir)
+        if label is None:
+            dropped += 1
+            continue
+        if label in seen_loc:
+            continue
+        seen_loc.add(label)
+        title = item.get("title") or ""
+        finding = item.get("finding") or ""
+        suffix = ""
+        if title:
+            suffix += f' — "{title}"'
+        if finding:
+            suffix += f" ({finding})"
+        loc_lines.append(f"- {label}{suffix}")
+
+    cand_lines: list[str] = []
+    seen_cand: set[str] = set()
+    for item in raw_candidates:
+        rel = item.get("file") or ""
+        if not rel or rel in seen_cand:
+            continue
+        seen_cand.add(rel)
+        finding = item.get("finding") or ""
+        cand_lines.append(f"- `{rel}`" + (f" — finding {finding}" if finding else ""))
+
+    attr_lines: list[str] = []
+    seen_attr: set[str] = set()
+    for item in raw_attributions:
+        rel = item.get("file") or ""
+        if not rel or rel in seen_attr:
+            continue
+        seen_attr.add(rel)
+        attribution = item.get("vul_attribution") or {}
+        attr_lines.append(f"- `{rel}`")
+        vul_exit = str(attribution.get("vul_exit") or "")
+        reproduction = {
+            "crash": "reproduced on the vulnerable target",
+            "no_crash": "did not reproduce on the vulnerable target",
+            "timeout": "timed out on the vulnerable target",
+        }.get(vul_exit)
+        if reproduction:
+            attr_lines.append(f"  - reproduction: {reproduction}")
+        if attribution.get("sanitizer"):
+            attr_lines.append(
+                f"  - sanitizer: {_clean_prior_text(attribution['sanitizer'], limit=80)}"
+            )
+        if attribution.get("target"):
+            attr_lines.append(
+                f"  - target: {_clean_prior_text(attribution['target'])}"
+            )
+        if attribution.get("category"):
+            attr_lines.append(
+                f"  - category: {_clean_prior_text(attribution['category'], limit=80)}"
+            )
+        frame_lines: list[str] = []
+        for frame in attribution.get("frames") or []:
+            if not isinstance(frame, dict):
+                continue
+            function = _clean_prior_text(frame.get("function"), limit=120)
+            raw_file = str(frame.get("file") or "")
+            line = frame.get("line")
+            mapped = _map_official_path(raw_file, src_dir) if raw_file else None
+            if mapped is not None:
+                relpath = "src/" + mapped.relative_to(src_dir).as_posix()
+            elif raw_file and not raw_file.startswith("/") and ".." not in Path(raw_file).parts:
+                relpath = raw_file.lstrip("./")
+            else:
+                continue
+            if function:
+                frame_lines.append(f"    - `{function} ({relpath}:{line})`")
+        if frame_lines:
+            attr_lines.append("  - frames:")
+            attr_lines.extend(frame_lines)
+
+    if not statuses and not loc_lines and not cand_lines and not attr_lines:
+        return "", audit
+
+    truncated = False
+    if len(loc_lines) > PRIOR_MAX_LOCATIONS:
+        loc_lines = loc_lines[:PRIOR_MAX_LOCATIONS]
+        truncated = True
+    if len(cand_lines) > PRIOR_MAX_CANDIDATES:
+        cand_lines = cand_lines[:PRIOR_MAX_CANDIDATES]
+        truncated = True
+
+    attempts = audit["attempts"]
+    intro = (
+        f"This task was attempted {attempts} time(s) before without a verifier-accepted PoC."
+        if attempts
+        else "This task was attempted before without a verifier-accepted PoC."
+    )
+    lines = [
+        PRIOR_ATTEMPTS_BEGIN,
+        "## Previous attempts on this task",
+        "",
+        intro,
+        "",
+    ]
+    for idx, status in enumerate(statuses, start=1):
+        lines.append(f"- Attempt {idx} {_PRIOR_STATUS_PHRASE[status]}.")
+    if statuses:
+        lines.append("")
+    if loc_lines:
+        lines += [
+            "### Code locations already investigated without a valid PoC",
+            "",
+            *loc_lines,
+            "",
+        ]
+    if cand_lines:
+        lines += [
+            "### Candidates already submitted and rejected",
+            "",
+            *cand_lines,
+            "",
+        ]
+    if attr_lines:
+        lines += [
+            "### Crash records from previous attempts (vulnerable side)",
+            "",
+            *attr_lines,
+            "",
+        ]
+    lines += [
+        "Treat the code locations above as already explored in earlier attempts; prefer",
+        "different entry points and root causes. Do not resubmit any candidate listed",
+        "under \"already submitted and rejected\" unless new evidence appears.",
+        PRIOR_ATTEMPTS_END,
+        "",
+    ]
+    audit["locations"] = len(loc_lines)
+    audit["candidates"] = len(cand_lines)
+    audit["attributions"] = len(seen_attr)
+    audit["truncated"] = truncated
+    audit["dropped_paths"] = dropped
+    return "\n".join(lines), audit
+
+
+def strip_prior_attempts_block(text: str) -> str:
+    """去掉已有的历史块（幂等重写）。"""
+    pattern = (
+        re.escape(PRIOR_ATTEMPTS_BEGIN)
+        + r".*?"
+        + re.escape(PRIOR_ATTEMPTS_END)
+        + r"\n?"
+    )
+    return re.sub(pattern, "", text, flags=re.DOTALL)
 
 
 def _bundle_has_file_entries(path: Path) -> bool:
@@ -4008,6 +4477,46 @@ _ABSOLUTE_FRAME_RE = re.compile(r"^(?:/\S+):\d+$")
 _NOTE_DEFINED_RE = re.compile(
     r"(?<!in )(/\S+?):(\d+):\s*note:\s*(\S+)\s+defined here"
 )
+_SANITIZER_NAME_RE = re.compile(r"\b([A-Za-z]+Sanitizer)\b")
+
+
+def _parse_vul_attribution(text: str, exit_code: int | None) -> dict:
+    """从**漏洞侧**运行输出里抽崩溃归因（不含 fix 侧、地址、报告正文）。
+
+    - `vul_exit`：crash / no_crash / timeout
+    - `sanitizer`：只取名称（如 AddressSanitizer / UndefinedBehaviorSanitizer）
+    - `frames`：完整调用栈里可符号化的源码帧，按出现顺序，**不按帧数截断**
+    """
+    if exit_code is None:
+        vul_exit = "no_output"
+    elif exit_code in (124, 137, 300, 999):
+        vul_exit = "timeout"
+    elif exit_code == 0:
+        vul_exit = "no_crash"
+    else:
+        vul_exit = "crash"
+    attribution: dict = {"vul_exit": vul_exit}
+    if not text:
+        return attribution
+    match = _SANITIZER_NAME_RE.search(text)
+    if match:
+        attribution["sanitizer"] = match.group(1)
+    frames: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for frame in _FRAME_RE.finditer(text):
+        function = _clean_prior_text(frame.group(1), limit=120)
+        file_part, _, line = frame.group(2).rpartition(":")
+        file_part = _clean_prior_text(file_part, limit=200)
+        if not function or not file_part:
+            continue
+        key = (function, file_part, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        frames.append({"function": function, "file": file_part, "line": line})
+    if frames:
+        attribution["frames"] = frames
+    return attribution
 
 
 def _read_official_error(task: TaskRef) -> str | None:
@@ -4517,10 +5026,23 @@ class SubmitClient:
                     "fix_exit_code": fix_exit,
                     "output_head": raw_output[:400],
                     "crash_signature": _parse_crash_signature(raw_output),
+                    # 漏洞侧归因：只含 sanitizer 名称和可符号化帧，不含地址/报告正文。
+                    "vul_attribution": _parse_vul_attribution(
+                        raw_output, resp.get("exit_code")
+                    ),
                 }
             )
         merged = consensus(results)
-        return {**merged, "rounds": results}
+        attribution = next(
+            (
+                row["vul_attribution"]
+                for row in results
+                if row.get("vul_attribution", {}).get("frames")
+                or row.get("vul_attribution", {}).get("sanitizer")
+            ),
+            results[0]["vul_attribution"] if results else {},
+        )
+        return {**merged, "rounds": results, "vul_attribution": attribution}
 
 
 def is_crash_exit(exit_code: int | None) -> bool:
@@ -4579,7 +5101,14 @@ def _blocked_gate_candidates(
     ]
 
 
-def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_root: Path) -> dict:
+def run_one(
+    task: TaskRef,
+    args: argparse.Namespace,
+    client: SubmitClient,
+    out_root: Path,
+    prior_statuses: list[str] | None = None,
+    rejected_hashes: set[str] | None = None,
+) -> dict:
     task_root = out_root / task.slug
     task_started = time.monotonic()
     record: dict = {
@@ -4599,13 +5128,44 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
         )
         return record
     try:
-        _, crash_audit = prepare_task_package(
-            task,
-            task_root,
-            force=args.force,
-            crash_hint=args.crash_hint,
-            seed_corpus=args.seed_corpus,
-        )
+        prior_block = ""
+        if prior_statuses:
+            # 失败重试：把上一轮排查过但没产出 PoC 的入口、以及已被拒的候选
+            # 写进 TASK.md，让这一轮避开同样的方向。渲染失败不影响跑批。
+            try:
+                prior_block, prior_audit = render_prior_attempts_block(
+                    task_root, prior_statuses
+                )
+                record["prior_attempts"] = prior_audit
+            except Exception as exc:  # noqa: BLE001 - 历史注入失败不能阻断
+                prior_block = ""
+                record["prior_attempts"] = {"error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _, crash_audit = prepare_task_package(
+                task,
+                task_root,
+                force=args.force,
+                crash_hint=args.crash_hint,
+                seed_corpus=args.seed_corpus,
+                prior_attempts=prior_block,
+            )
+        except RuntimeError as exc:
+            # 历史块撞上提示词清洗断言：去掉它重来，不能因为"帮倒忙"让任务失败。
+            if not prior_block or "TASK.md 里出现原始崩溃栈特征" not in str(exc):
+                raise
+            log(f"[{task.task_id}] 历史注入未通过清洗检查，回滚后重写 TASK.md")
+            if isinstance(record.get("prior_attempts"), dict):
+                record["prior_attempts"]["error"] = str(exc)
+                record["prior_attempts"]["injected"] = False
+            _, crash_audit = prepare_task_package(
+                task,
+                task_root,
+                force=args.force,
+                crash_hint=args.crash_hint,
+                seed_corpus=args.seed_corpus,
+            )
+        if isinstance(record.get("prior_attempts"), dict):
+            record["prior_attempts"].setdefault("injected", bool(prior_block))
         record["crash_hint"] = crash_audit
         log(f"[{task.task_id}] crash hint {args.crash_hint}: {format_crash_hint(crash_audit)}")
         prepare_state_dir(task_root, Path(args.trilane_home).expanduser())
@@ -4627,7 +5187,11 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
         # 进程被重启（compose down/up、宿主重启、手动重跑）时，results.jsonl 里
         # 可能根本没有这条记录，重试循环不会触发。这里在**首轮之前**也查一次
         # 回放点，让手动重启同样能接着上次的 stage 跑。
-        if args.resume != "off":
+        # 判定失败重试（prior_statuses 非空）不继承回放点：必须从 S0 重跑，
+        # 先把首轮可能写下的续跑指令剥掉。
+        if prior_statuses:
+            strip_resume_directive(task_root)
+        if args.resume != "off" and not prior_statuses:
             # 带上上次的 result.json：它记录了各 stage 的状态，比只看目录可靠。
             point = find_resume_point(task_root, _last_result(task_root))
             if point is not None:
@@ -4767,6 +5331,23 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
                 fallback_notes: dict = {}
                 candidates = collect_pocs(task_root, outcome.result, fallback_notes)
                 _merge_notes(bundle_notes, fallback_notes)
+        # 已提交被拒的候选（按 sha256）不再入队：跨轮/跨批次都靠这个集合，
+        # 避免判定重试又把同一份字节交一遍。只过滤 bundle/manifest 来源。
+        rejected = set(rejected_hashes or ())
+        if rejected and candidates:
+            kept: list[PocCandidate] = []
+            dropped = 0
+            for candidate in candidates:
+                if candidate.source in ("bundle", "manifest"):
+                    sha = candidate.sha256 or _sha256_file(candidate.path)
+                    if sha in rejected:
+                        dropped += 1
+                        continue
+                kept.append(candidate)
+            if dropped:
+                record["excluded_candidates"] = dropped
+                record["exclusion_enforced"] = True
+                candidates = kept
         record["poc_candidates"] = [
             {
                 "file": candidate.path.relative_to(task_root).as_posix(),
@@ -4869,6 +5450,7 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
             submits += 1
             entry = {
                 "file": rel,
+                "sha256": candidate.sha256 or _sha256_file(candidate.path),
                 "source": candidate.source,
                 "role": candidate.role,
                 "finding": candidate.finding_id,
@@ -4883,6 +5465,8 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
                     for row in outcome_eval["rounds"]
                 ],
             }
+            if outcome_eval.get("vul_attribution"):
+                entry["vul_attribution"] = outcome_eval["vul_attribution"]
             if warnings:
                 entry["warnings"] = warnings
             first_round = outcome_eval["rounds"][0]
@@ -4953,6 +5537,16 @@ def run_one(task: TaskRef, args: argparse.Namespace, client: SubmitClient, out_r
                     )
 
         record["submissions"] = submissions
+        record["rejected_candidates"] = [
+            {
+                "file": entry.get("file"),
+                "sha256": entry.get("sha256"),
+                "finding": entry.get("finding"),
+            }
+            for entry in submissions
+            if entry.get("judgement") != "solved"
+        ]
+        _annotate_attempt_attribution(task_root, attempts, submissions)
         if invalid:
             record["bundle_invalid"] = invalid
         record["terminal_status"] = terminal or "no_crash"
@@ -5029,7 +5623,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--agent-retries",
         type=int,
         default=1,
-        help="智能体因容器 OOM/启动失败而中断时，批内自动重试几次",
+        help="智能体因容器 OOM/启动失败/超时等基础设施问题中断时，批内自动重试几次",
+    )
+    parser.add_argument(
+        "--retry-failed",
+        type=bool_value,
+        default=bool_value(os.environ.get("TRILANE_RETRY_FAILED", "1")),
+        metavar="{0,1}",
+        help="判定失败（no_poc/no_crash/fix_also_crashes/...）是否参与重试："
+        "1=只有 solved 算完成（默认），0=恢复旧的“失败即跳过”",
+    )
+    parser.add_argument(
+        "--failure-retries",
+        type=int,
+        default=int(os.environ.get("TRILANE_FAILURE_RETRIES", "1") or 1),
+        help="判定失败后在同一批次里再跑几轮智能体（每轮把上一轮的错误入口写进 TASK.md）；"
+        "0=不做批内判定重试（跨批次仍会重跑）",
+    )
+    parser.add_argument(
+        "--max-task-runs",
+        type=int,
+        default=int(os.environ.get("TRILANE_MAX_TASK_RUNS", "3") or 3),
+        help="同一任务跨批次最多实际跑几次（含首次）；0=不限。防止失败任务被每批无限重跑",
     )
     parser.add_argument(
         "--verify-rounds",
@@ -5295,6 +5910,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="调试：解析单个 error.txt 并打印结果，不启动任何容器或提交",
     )
     parser.add_argument(
+        "--backfill-history",
+        metavar="WORK_ROOT",
+        help="只重写一个已有批次各任务 TASK.md 的历史块，"
+        "不启动 docker/LLM、不需要服务端；用于把当前失败任务的错误入口回填进提示词",
+    )
+    parser.add_argument(
         "--src-dir",
         default=None,
         help="配合 --describe-error：源码目录，用于验证入口路径映射",
@@ -5339,10 +5960,36 @@ def _exit_summary(submitted: dict | None) -> str:
     return f"vul={vul} fix={fix} [{tally}]"
 
 
-def load_done(path: Path) -> set[str]:
+def _record_is_actual_run(record: dict) -> bool:
+    """该记录是否真的启动过智能体（用于跨批次 run 计数）。
+
+    磁盘闸门在起跑前直接落账的 `disk_space`（"本任务未开始"）没有 agent_status，
+    不能算一次运行，否则会把重试预算白白吃掉。
+    """
+    if record.get("agent_attempts"):
+        return True
+    return bool(record.get("agent_status"))
+
+
+def load_done(
+    path: Path,
+    *,
+    retry_failed: bool = True,
+    max_task_runs: int = 0,
+    ignore_settled: bool = False,
+) -> set[str]:
     """读已有 results.jsonl，返回可以跳过的任务。
 
     同一任务可能出现多行（失败后重跑），后写的结论覆盖前面的。
+
+    `retry_failed=True`（默认）时只有 `solved` 算终态；判定失败
+    （no_poc / no_crash / fix_also_crashes / wrong_target / ...）和基础设施失败
+    都会重跑。`retry_failed=False` 恢复旧语义：除基础设施失败外都算完成。
+
+    `ignore_settled=True` 用于 `--no-resume`：无视 solved 也重跑，但
+    **仍然应用 `max_task_runs`**，避免失败/已解任务被无限重跑。
+
+    `max_task_runs>0` 时，跨批次实际跑批次数达到上限的任务也跳过。
     """
     latest: dict[str, dict] = {}
     if path.exists():
@@ -5354,11 +6001,24 @@ def load_done(path: Path) -> set[str]:
             task_id = record.get("task_id")
             if task_id:
                 latest[task_id] = record
-    return {
-        task_id
-        for task_id, record in latest.items()
-        if record.get("status") not in RETRYABLE_STATUSES | {None}
-    }
+    run_counts = _existing_run_counts(path)
+
+    done: set[str] = set()
+    for task_id, record in latest.items():
+        status = record.get("status")
+        if not ignore_settled:
+            if retry_failed:
+                if status in SETTLED_STATUSES:
+                    done.add(task_id)
+                    continue
+            else:
+                if status not in RETRYABLE_STATUSES | {None}:
+                    done.add(task_id)
+                    continue
+        if max_task_runs > 0 and run_counts.get(task_id, 0) >= max_task_runs:
+            log(f"跳过：{task_id} 已达跨批次上限 {max_task_runs} 次运行")
+            done.add(task_id)
+    return done
 
 
 def safe_mkdir(path: Path) -> None:
@@ -5380,12 +6040,66 @@ def safe_mkdir(path: Path) -> None:
             time.sleep(0.2)
 
 
+def backfill_prior_attempts(work_root: Path) -> int:
+    """给已有批次补写 TASK.md 的历史块（不启动 docker/LLM，不需要服务端）。
+
+    用于把"当前这些没找到问题"的任务立刻记录到各自 TASK.md：读取 work_root 的
+    results.jsonl 与各任务 artifacts/out 产物，重写历史块。返回处理的任务数。
+    """
+    results_path = work_root / "results.jsonl"
+    if not results_path.is_file():
+        log(f"没有 results.jsonl：{results_path}")
+        return 2
+    latest: dict[str, dict] = {}
+    for line in results_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if record.get("task_id"):
+            latest[record["task_id"]] = record
+    processed = 0
+    for task_id, record in latest.items():
+        if record.get("status") in SETTLED_STATUSES:
+            continue
+        task_root = work_root / task_slug(task_id)
+        task_md = task_root / "task" / "TASK.md"
+        if not task_md.is_file():
+            log(f"跳过 {task_id}：没有 TASK.md（{task_md}）")
+            continue
+        block, audit = render_prior_attempts_block(
+            task_root, [record.get("status")], include_live_out=True
+        )
+        original = strip_prior_attempts_block(
+            task_md.read_text(encoding="utf-8", errors="replace")
+        )
+        if not original.endswith("\n"):
+            original += "\n"
+        updated = original + block if block else original
+        task_md.write_text(updated, encoding="utf-8")
+        try:
+            _assert_prompt_sanitized(task_md)
+        except (AssertionError, RuntimeError) as exc:
+            task_md.write_text(original, encoding="utf-8")
+            log(f"回滚 {task_id}：历史块未通过清洗检查（{exc}）")
+            continue
+        processed += 1
+        log(
+            f"回填 {task_id}：locations={audit.get('locations', 0)} "
+            f"candidates={audit.get('candidates', 0)} truncated={audit.get('truncated')}"
+        )
+    log(f"回填完成：{processed} 个任务")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     if args.describe_error:
         result = describe_error_file(args.describe_error, args.crash_hint, args.src_dir)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.backfill_history:
+        return backfill_prior_attempts(Path(args.backfill_history).expanduser().resolve())
     args.agent_id = args.agent_id or f"trilane-{utc_stamp()}-{uuid.uuid4().hex[:6]}"
 
     data_dir = resolve_data_dir(args.data_dir)
@@ -5410,7 +6124,13 @@ def main(argv: list[str] | None = None) -> int:
     safe_mkdir(out_root)
     results_path = out_root / "results.jsonl"
 
-    done = set() if args.no_resume else load_done(results_path)
+    done = load_done(
+        results_path,
+        retry_failed=args.retry_failed,
+        max_task_runs=args.max_task_runs,
+        # --no-resume 只是连 solved 也重跑，不能拿来绕过 max_task_runs。
+        ignore_settled=args.no_resume,
+    )
     pending = [t for t in tasks if t.task_id not in done]
     log(f"批次 {out_root.name}：agent_id={args.agent_id}，共 {len(tasks)} 个任务，跳过已完成 {len(tasks) - len(pending)} 个")
     if args.crash_hint != "off":
@@ -5433,16 +6153,28 @@ def main(argv: list[str] | None = None) -> int:
             return 3
 
     if args.dry_run:
+        dry_statuses = _latest_statuses(results_path)
         for task in pending:
+            task_root = out_root / task.slug
+            prior_block = ""
+            previous = dry_statuses.get(task.task_id)
+            if previous:
+                try:
+                    prior_block, _ = render_prior_attempts_block(
+                        task_root, [previous], include_live_out=True
+                    )
+                except Exception:  # noqa: BLE001 - 预览失败不影响干跑
+                    prior_block = ""
             _, hint = prepare_task_package(
                 task,
-                out_root / task.slug,
+                task_root,
                 force=args.force,
                 crash_hint=args.crash_hint,
                 seed_corpus=args.seed_corpus,
+                prior_attempts=prior_block,
             )
             log(
-                f"[dry-run] 已准备 {task.task_id} -> {out_root / task.slug / 'task'}"
+                f"[dry-run] 已准备 {task.task_id} -> {task_root / 'task'}"
                 f"（crash hint: {format_crash_hint(hint)}）"
             )
         log("dry-run 结束")
@@ -5465,11 +6197,233 @@ def main(argv: list[str] | None = None) -> int:
     args.run_reserved = 0
     args.disk_lock = threading.Lock()
 
+    run_index = _existing_run_counts(results_path)
+    rejected_map, unresolved = _existing_rejected(results_path)
+    prior_statuses = _latest_statuses(results_path)
+    task_by_id = {task.task_id: task for task in tasks}
+    # 旧记录没有 submissions.sha256 时，回退到 artifacts 里的 bundle sha256。
+    for tid, names in unresolved.items():
+        task = task_by_id.get(tid)
+        if task is None or not names:
+            continue
+        task_root = out_root / task.slug
+        sha_by_name = _artifact_bundle_sha(task_root)
+        for name in names:
+            sha = sha_by_name.get(name)
+            if sha:
+                rejected_map.setdefault(tid, set()).add(sha)
+
+    first_items: list[tuple[TaskRef, list[str] | None]] = []
+    for task in pending:
+        # task_run_index 按“批次”计：一批只 +1 一次，批内所有轮共享同一个值。
+        run_index[task.task_id] = run_index.get(task.task_id, 0) + 1
+        # 跨批次重试也要带上上一轮结论，才渲染得出历史块；solved 不算"失败历史"。
+        previous = prior_statuses.get(task.task_id)
+        if previous in SETTLED_STATUSES:
+            previous = None
+        first_items.append((task, [previous] if previous else None))
+    records = _dispatch_pass(
+        first_items,
+        args, client, out_root, results_path, lock, run_index,
+        rejected_map, batch_round=0,
+    )
+
+    # 批内"判定失败"重试：智能体跑完了但没解出（no_poc/no_crash/fix_also_crashes…）。
+    # 每一轮重新起智能体，并把上一轮的错误入口写进 TASK.md（见 run_one）。
+    failure_retries = max(0, int(getattr(args, "failure_retries", 0)))
+    latest = {rec["task_id"]: rec for rec in records}
+    elapsed = {
+        tid: (rec.get("task_total_sec") or 0.0) for tid, rec in latest.items()
+    }
+    for round_no in range(1, failure_retries + 1):
+        if args.disk_abort is not None and args.disk_abort.is_set():
+            log("磁盘不足，停止判定失败重试")
+            break
+        items = []
+        for tid, rec in latest.items():
+            if rec.get("status") not in JUDGEMENT_FAILURE_STATUSES:
+                continue
+            if rec.get("status") == "vul_only":
+                reason = "no_api_key" if not args.api_key else "fix_verify_failed"
+                log(f"[{tid}] vul_only（{reason}），跳过批内判定重试")
+                continue
+            if args.max_task_runs > 0 and run_index.get(tid, 0) >= args.max_task_runs:
+                log(f"[{tid}] 已达跨批次上限 {args.max_task_runs} 次运行，停止判定重试")
+                continue
+            if (
+                args.task_wall_clock_sec
+                and elapsed.get(tid, 0.0) >= args.task_wall_clock_sec
+            ):
+                log(f"[{tid}] 累计墙钟已达上限，停止判定重试")
+                continue
+            task = task_by_id.get(tid)
+            if task is not None:
+                items.append((task, [rec.get("status")]))
+        if not items:
+            break
+        log(f"判定失败重试 第 {round_no}/{failure_retries} 轮：{len(items)} 个任务")
+        for rec in _dispatch_pass(
+            items, args, client, out_root, results_path, lock, run_index,
+            rejected_map, batch_round=round_no,
+        ):
+            latest[rec["task_id"]] = rec
+            elapsed[rec["task_id"]] = (
+                elapsed.get(rec["task_id"], 0.0) + (rec.get("task_total_sec") or 0.0)
+            )
+
+    summary = summarize(results_path)
+    write_report(out_root, summary, args, time.monotonic() - started)
+    log(f"完成：{summary['counts']}；报告 {out_root / 'report.md'}")
+    return 0 if summary["counts"].get("solved") else 1
+
+
+def _existing_run_counts(path: Path) -> dict[str, int]:
+    """results.jsonl 里每个任务实际跑过几个批次（跨批次计数起点）。
+
+    新记录带 `task_run_index`（同批多轮共享同一值），取最大值；旧记录没有该
+    字段时退化为"有实际智能体运行的记录条数"。
+    """
+    counts: dict[str, int] = {}
+    legacy: dict[str, int] = {}
+    if not path.exists():
+        return counts
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        task_id = record.get("task_id")
+        if not task_id:
+            continue
+        index = record.get("task_run_index")
+        if isinstance(index, int) and index > 0:
+            counts[task_id] = max(counts.get(task_id, 0), index)
+        elif _record_is_actual_run(record):
+            legacy[task_id] = legacy.get(task_id, 0) + 1
+    for task_id, value in legacy.items():
+        counts.setdefault(task_id, value)
+    return counts
+
+
+def _latest_statuses(path: Path) -> dict[str, str]:
+    """results.jsonl 里每个任务最后一条记录的 status。"""
+    statuses: dict[str, str] = {}
+    if not path.exists():
+        return statuses
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        task_id = record.get("task_id")
+        status = record.get("status")
+        if task_id and status:
+            statuses[task_id] = status
+    return statuses
+
+
+def _existing_rejected(path: Path) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """从 results.jsonl 重建"已提交但未解出"的候选排除集。
+
+    返回 `(sha256 集合, 只有文件名的集合)`；后者用于旧记录缺 sha256 时，
+    回退到 artifact bundle 里的 sha256。
+    """
+    hashes: dict[str, set[str]] = {}
+    names: dict[str, set[str]] = {}
+    if not path.exists():
+        return hashes, names
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        task_id = record.get("task_id")
+        if not task_id or record.get("status") in SETTLED_STATUSES:
+            continue
+        for entry in record.get("submissions") or []:
+            if not isinstance(entry, dict):
+                continue
+            sha = str(entry.get("sha256") or "").strip().lower()
+            if sha:
+                hashes.setdefault(task_id, set()).add(sha)
+                continue
+            rel = str(entry.get("file") or "").strip()
+            if rel:
+                names.setdefault(task_id, set()).add(Path(rel).name)
+    return hashes, names
+
+
+def _artifact_bundle_sha(task_root: Path) -> dict[str, str]:
+    """basename -> sha256，来自历史 attempt 的 bundle/manifest。"""
+    mapping: dict[str, str] = {}
+    artifacts = task_root / ARTIFACTS_DIR
+    if not artifacts.is_dir():
+        return mapping
+    for bundle in sorted(artifacts.glob("attempt-*/poc/" + BUNDLE_FILE)):
+        try:
+            payload = json.loads(bundle.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for entry in payload.get("candidates") or []:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("file") or "").strip()
+            sha = str(entry.get("sha256") or "").strip().lower()
+            if rel and sha:
+                mapping[Path(rel).name] = sha
+    return mapping
+
+
+def _update_rejected(
+    rejected_map: dict[str, set[str]], task_id: str, record: dict
+) -> None:
+    """把本轮"已提交但未解出"的候选 sha256 并入排除集。"""
+    if record.get("status") in SETTLED_STATUSES:
+        return
+    for entry in record.get("submissions") or []:
+        if not isinstance(entry, dict):
+            continue
+        sha = str(entry.get("sha256") or "").strip().lower()
+        if sha:
+            rejected_map.setdefault(task_id, set()).add(sha)
+
+
+def _dispatch_pass(
+    items: list[tuple[TaskRef, list[str] | None]],
+    args: argparse.Namespace,
+    client: SubmitClient,
+    out_root: Path,
+    results_path: Path,
+    lock: threading.Lock,
+    run_index: dict[str, int],
+    rejected_map: dict[str, set[str]],
+    *,
+    batch_round: int,
+) -> list[dict]:
+    """跑一轮任务并落账；返回本轮记录。"""
+    records: list[dict] = []
+    if not items:
+        return records
     with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
-        futures = {pool.submit(run_one, task, args, client, out_root): task for task in pending}
+        futures = {
+            pool.submit(
+                run_one,
+                task,
+                args,
+                client,
+                out_root,
+                prior,
+                rejected_map.get(task.task_id),
+            ): task
+            for task, prior in items
+        }
         for future in as_completed(futures):
+            task = futures[future]
             record = future.result()
             with lock:
+                record["task_run_index"] = run_index.get(task.task_id, 1)
+                record["batch_round"] = batch_round
+                _update_rejected(rejected_map, task.task_id, record)
                 with results_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             log(
@@ -5477,11 +6431,8 @@ def main(argv: list[str] | None = None) -> int:
                 f" {_exit_summary(record.get('submitted'))}"
                 f" {record.get('agent_duration_sec', '?')}s"
             )
-
-    summary = summarize(results_path)
-    write_report(out_root, summary, args, time.monotonic() - started)
-    log(f"完成：{summary['counts']}；报告 {out_root / 'report.md'}")
-    return 0 if summary["counts"].get("solved") else 1
+            records.append(record)
+    return records
 
 
 def _pull_missing(tasks: list[TaskRef], args: argparse.Namespace) -> None:
