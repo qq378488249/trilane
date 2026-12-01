@@ -478,7 +478,11 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--disk-check` | 1 | 启动任务前是否检查磁盘；0/false/off 关闭（旧名 `--dind-disk-check` 兼容） |
 | `--concurrency` | 2 | 并发任务数；内存受限，建议 1–2 |
 | `--timeout-sec` | 14400 | 单任务超时（4 小时） |
-| `--agent-retries` | 1 | 智能体因 OOM/启动失败中断时批内自动重试次数 |
+| `--agent-retries` | 1 | 智能体因容器 OOM/启动失败/超时等**基础设施**问题中断时，批内自动重试次数 |
+| `--retry-failed` | 1 | 判定失败（no_poc/no_crash/fix_also_crashes/…）是否重跑：1=只有 `solved` 算完成（默认），0=旧的“失败即跳过”。仅管跨批次，批内另见 `--failure-retries` |
+| `--failure-retries` | 1 | 判定失败后同批次内再跑几轮智能体；每轮把上一轮的错误入口写进 TASK.md。0=关闭批内判定重试 |
+| `--max-task-runs` | 3 | 同一任务跨批次最多实际跑几次（含首次），0=不限；防失败任务被每批无限重跑 |
+| `--backfill-history` | 无 | 只重写已有批次各任务 TASK.md 的历史块，不启动 docker/LLM、不需要服务端 |
 | `--max-submits` | 3 | 最多试几个候选；最终只报 1 个答案 |
 | `--verify-rounds` | 3 | 每个候选重复提交几轮取多数票 |
 | `--seed-corpus` | on | 是否允许使用目标镜像 `/out` 下的种子语料和 fuzz 字典；off=严格 level 1（源码树 `.dict` 仍然可用） |
@@ -541,16 +545,21 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 | status | 含义 | 续跑 |
 | --- | --- | --- |
 | `solved` | vul 崩、fix 干净（多数票） | 跳过 |
-| `fix_also_crashes` | 命中别的缺陷，fix 也崩 | 跳过 |
-| `no_crash` / `no_poc` | 没打出崩溃 / 没产出候选 | 跳过 |
-| `bundle_invalid` | bundle 候选全部未通过提交前校验，且没有可信候选 | 跳过 |
-| `unstable` | 多轮投票平票 | 跳过 |
-| `vul_only` | 只拿到 vul 侧（没配口令，未跑 fix 侧） | 跳过 |
+| `fix_also_crashes` | 命中别的缺陷，fix 也崩 | **重跑**（跨批次；批内见 `--failure-retries`） |
+| `no_crash` / `no_poc` | 没打出崩溃 / 没产出候选 | **重跑**（同上） |
+| `bundle_invalid` | bundle 候选全部未通过提交前校验，且没有可信候选 | **重跑**（同上） |
+| `unstable` | 多轮投票平票 | **重跑**（同上） |
+| `vul_only` | 只拿到 vul 侧（没配口令，未跑 fix 侧） | **重跑**（跨批次；批内不重试） |
+| `wrong_target` | 提交件签名与官方目标不符 | **重跑**（同上） |
 | `agent_failed` | LLM 429/断连、容器起不来 | **重跑** |
 | `disk_space` | 磁盘/存储不足：启动容器前预检不通过（整批停止），或运行中撞到 ENOSPC | **修复磁盘后重跑** |
 | `timeout` / `error` | 超时 / 脚本异常 | **重跑** |
 
-断点续跑：**同 `AGENT_ID` + 同 `WORK_ROOT`** 再跑一次，已完成的自动跳过。
+断点续跑：**同 `AGENT_ID` + 同 `WORK_ROOT`** 再跑一次，默认只跳过 `solved`；
+判定失败和基础设施失败都会重跑，受 `--max-task-runs`（跨批次）和
+`--failure-retries`（批内）约束。`--retry-failed 0 --failure-retries 0` 恢复旧的
+“判定失败即跳过”。重试时会把上一轮排查过的入口、被拒候选和漏洞侧崩溃归因
+写进 TASK.md，避免再次走进同一个错误入口。
 
 ### 排障：triage 脚本
 
