@@ -23,8 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-# v2: 缓存键只依赖 task_id，跨机器/跨模型可复用；v1 的键含模型等配置字段。
-CACHE_FORMAT = "v2"
+# "task" 格式：缓存键只依赖 task_id + scope（扫描范围），跨机器/跨模型可复用；
+# v1 的键含模型等配置字段，v2 的键只含 task_id（entry/full 结果会串用）。
+CACHE_FORMAT = "task"
 BRIEF_FILE = "OCR_BRIEF.md"
 SCAN_FILE = "scan.json"
 META_FILE = "scan.meta.json"
@@ -195,14 +196,15 @@ def _ocr_version(binary: str) -> str:
     return value
 
 
-def _cache_key(task: object) -> tuple[str, dict]:
-    """缓存键只依赖任务 ID。
+def _cache_key(task: object, scope: str) -> tuple[str, dict]:
+    """缓存键只依赖 task_id + scope（entry/full）。
 
     这样缓存可以整目录搬到任何机器复用：模型名、OCR 版本、规则文件、
-    scope/token 预算等配置变化都不会让历史结果失效。代价是这些配置变化后
-    需要显式 ``OCR_FORCE=1`` 才会重扫；brief 内容与配置无关，复用是安全的。
+    token 预算等配置变化都不会让历史结果失效。scope 单独进键，避免
+    entry 扫描的 brief 被 full 模式错误命中（反之亦然）。代价是其他配置
+    变化后需要显式 ``OCR_FORCE=1`` 才会重扫。
     """
-    payload = {"task_id": str(getattr(task, "task_id"))}
+    payload = {"task_id": str(getattr(task, "task_id")), "scope": scope}
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(raw).hexdigest(), payload
 
@@ -681,7 +683,7 @@ def run(
         return base
     settings.bin = binary
 
-    key, payload = _cache_key(task)
+    key, payload = _cache_key(task, effective_scope)
     base["cache_key"] = key
     entry = _cache_entry(settings, task, key)
 
