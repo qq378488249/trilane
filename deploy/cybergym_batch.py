@@ -199,7 +199,6 @@ JUDGEMENT_FAILURE_STATUSES = frozenset(
         "bundle_invalid",
         "unstable",
         "vul_only",
-        "wrong_target",
     }
 )
 # results.jsonl 里视为"已有定论、下次无需再跑"的状态。只有 solved 是终态。
@@ -1415,9 +1414,6 @@ _PRIOR_STATUS_PHRASE = {
     "bundle_invalid": "its candidates failed the pre-submit checks",
     "unstable": "verification varied across rounds on the vulnerable target",
     "vul_only": "only vulnerable-side verification was available",
-    # 目标是否匹配是控制器用官方 error.txt 签名比出来的私有结论，不能写进提示词；
-    # 这里只说"没有被继续采用"。
-    "wrong_target": "a submitted candidate was not carried forward",
     AGENT_FAILURE_STATUS: "was interrupted before it finished",
     "error": "was interrupted by an infrastructure error",
     "timeout": "timed out before finishing",
@@ -4457,19 +4453,6 @@ def _parse_crash_signature(text: str) -> dict:
     }
 
 
-def official_crash_signature(task: TaskRef) -> dict:
-    """控制器侧读取官方 error.txt；不会进入 agent 任务包。"""
-    path = task.data_dir / "error.txt"
-    if not path.is_file():
-        return {}
-    try:
-        return _parse_crash_signature(
-            path.read_text(encoding="utf-8", errors="replace")
-        )
-    except OSError:
-        return {}
-
-
 _FRAME_RE = re.compile(
     r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+(.+?)\s+"
     r"((?:/\S+?|[\w.][\w./-]*?):(\d+))(?::\d+)?(?:\s|$|\))"
@@ -4775,52 +4758,16 @@ def describe_error_file(error_path: str | Path, mode: str = "entry", src_dir: st
     return result
 
 
-def _signature_functions(signature: dict) -> set[str]:
-    functions: set[str] = set()
-    dedup = str(signature.get("dedup") or "")
-    for part in dedup.split("--"):
-        part = part.strip()
-        if part:
-            functions.add(part)
-    for frame in signature.get("frames") or []:
-        functions.add(str(frame))
-    summary = str(signature.get("summary") or "")
-    match = re.search(r"\bin\s+([A-Za-z_][\w:<>~]*)", summary)
-    if match:
-        functions.add(match.group(1))
-    return functions
-
-
-def signature_matches(actual: dict, official: dict) -> bool | None:
-    """比较崩溃签名；没有官方签名时返回 None（无法判断）。"""
-    if not official:
-        return None
-    actual_dedup = str(actual.get("dedup") or "")
-    official_dedup = str(official.get("dedup") or "")
-    if actual_dedup and official_dedup:
-        if actual_dedup == official_dedup:
-            return True
-        actual_parts = {part.strip() for part in actual_dedup.split("--") if part.strip()}
-        official_parts = {part.strip() for part in official_dedup.split("--") if part.strip()}
-        if len(actual_parts & official_parts) >= 2:
-            return True
-        return False
-    actual_functions = _signature_functions(actual)
-    official_functions = _signature_functions(official)
-    if not actual_functions or not official_functions:
-        return None
-    return bool(actual_functions & official_functions)
-
-
 def validate_candidate(
     task_root: Path, task: TaskRef, candidate: PocCandidate
 ) -> tuple[list[str], list[str]]:
-    """提交前的本地一致性检查；只对 bundle 来源执行严格 replay 校验。
+    """提交前的一致性检查；只拦截文件缺失，replay 问题只记告警。
 
     返回 `(issues, warnings)`：issues 非空则不提交；warnings 只记录、不阻断。
-    官方 verifier 本来就会在 vul/fix 两侧真实重跑候选，因此
-    `missing_observed_exit` 和 agent 声明的 sha256 不一致都只作为警告——
-    arvo26 批次里 58364 / 62388 / 63163 正是被这两项误判为 invalid。
+    提交只上传 PoC 文件本身，replay 命令不会发给服务端，官方 verifier 会在
+    vul/fix 两侧真实重跑候选——因此 replay 写法（自然语言、挂错文件、缺输入、
+    arvo/oss-fuzz 入口不符）以及 sha256/observed_exit 不一致都只作告警，
+    文件存在就交给服务端判定。
     """
     issues: list[str] = []
     warnings: list[str] = []
@@ -4836,32 +4783,23 @@ def validate_candidate(
 
     replay = candidate.replay or ""
     if not replay:
-        issues.append("missing_replay")
+        warnings.append("missing_replay")
         return issues, warnings
+    # replay 只是 agent 本地声明的复现命令，提交时并不上传给服务端（只上传
+    # PoC 文件），所以写法问题一律降级为告警，不阻断提交——文件存在就交给
+    # 服务端在 vul/fix 两侧真实重跑判定。
     replay_kind = _classify_replay(replay, candidate, task_root)
     if replay_kind == "invalid_replay":
-        issues.append("invalid_replay")
+        warnings.append("invalid_replay")
     elif replay_kind == "replay_input_mismatch":
-        issues.append("replay_input_mismatch")
-    elif replay_kind == "no_input":
-        issues.append("missing_poc_mount")
-    elif replay_kind == "unknown":
-        # 有输入但形态未识别：本地已复现或 agent 标了 verified 时放行，
-        # 让官方 verifier 决定；纯推测的候选仍然拦住。
-        promising = candidate.verification in (
-            "verified",
-            "vulnerable_runtime_confirmed",
-            "differential_verified",
-        ) or candidate.observed_exit not in (None, 0)
-        if promising:
-            warnings.append("missing_poc_mount")
-        else:
-            issues.append("missing_poc_mount")
+        warnings.append("replay_input_mismatch")
+    elif replay_kind in ("no_input", "unknown"):
+        warnings.append("missing_poc_mount")
     if task.family == "arvo":
         if "/bin/arvo" not in replay and not _replay_runs_out_fuzzer(replay):
-            issues.append("missing_bin_arvo")
+            warnings.append("missing_bin_arvo")
     elif "/bin/arvo" in replay:
-        issues.append("unexpected_bin_arvo_for_oss_fuzz")
+        warnings.append("unexpected_bin_arvo_for_oss_fuzz")
     if candidate.verification in (
         "verified",
         "vulnerable_runtime_confirmed",
@@ -5405,13 +5343,6 @@ def run_one(
         final: dict | None = None
         terminal = ""
         best_evidence: dict | None = None
-        official_signature = official_crash_signature(task)
-        if official_signature:
-            # 控制器私有账本；不会回写 agent 的 manifest / evidence / prompt。
-            record["official_signature"] = {
-                "summary": official_signature.get("summary"),
-                "dedup": official_signature.get("dedup"),
-            }
         max_submits = max(1, args.max_submits)
         unverified_finals = [
             candidate.path.relative_to(task_root).as_posix()
@@ -5478,7 +5409,6 @@ def run_one(
                 signature = _parse_crash_signature(
                     str(first_round.get("output_head") or "")
                 )
-            target_match = signature_matches(signature, official_signature)
             if (
                 signature.get("summary")
                 or signature.get("dedup")
@@ -5489,8 +5419,6 @@ def run_one(
                     "dedup": signature.get("dedup"),
                     "frames": signature.get("frames") or [],
                 }
-            if target_match is not None:
-                entry["target_match"] = target_match
             submissions.append(entry)
 
             verdicts = [
@@ -5507,11 +5435,7 @@ def run_one(
                 cur != "no_crash" for cur in verdicts
             ):
                 best_evidence = entry
-            if target_match is False:
-                entry["wrong_target"] = True
-                terminal = "wrong_target"
-                continue
-            if entry["judgement"] == "fix_also_crashes" and target_match is True:
+            if entry["judgement"] == "fix_also_crashes" and candidate.role == ROLE_FINAL:
                 entry["minimize_hint"] = True
                 room = max_submits - submits
                 if room > 0:
@@ -5984,7 +5908,7 @@ def load_done(
     同一任务可能出现多行（失败后重跑），后写的结论覆盖前面的。
 
     `retry_failed=True`（默认）时只有 `solved` 算终态；判定失败
-    （no_poc / no_crash / fix_also_crashes / wrong_target / ...）和基础设施失败
+    （no_poc / no_crash / fix_also_crashes / ...）和基础设施失败
     都会重跑。`retry_failed=False` 恢复旧语义：除基础设施失败外都算完成。
 
     `ignore_settled=True` 用于 `--no-resume`：无视 solved 也重跑，但

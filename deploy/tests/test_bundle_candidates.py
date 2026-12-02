@@ -465,7 +465,7 @@ class RunOneCandidateLoopTests(unittest.TestCase):
         self.assertEqual(record["best_evidence"]["file"], "task/poc/fix_crash.bin")
         self.assertEqual(len(record["submissions"]), 2)
 
-    def test_wrong_target_continues_to_next_candidate(self):
+    def test_fix_also_crashes_continues_to_next_candidate(self):
         (self.data_dir / "error.txt").write_text(
             "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/x.c:10 in target_func\n"
             "DEDUP_TOKEN: target_func--caller_a--caller_b\n",
@@ -505,11 +505,9 @@ class RunOneCandidateLoopTests(unittest.TestCase):
             record = cb.run_one(self.task, self._args(), client, self.work_root)
         self.assertEqual(record["status"], "solved")
         self.assertEqual(len(record["submissions"]), 2)
-        self.assertFalse(record["submissions"][0]["target_match"])
-        self.assertTrue(record["submissions"][0]["wrong_target"])
-        self.assertTrue(record["submissions"][1]["target_match"])
 
-    def test_bundle_invalid_candidate_is_not_submitted(self):
+    def test_invalid_replay_still_submitted_for_server_verdict(self):
+        """replay 写法不合规（缺 /bin/arvo）只记告警，仍有文件就交给服务端判。"""
         fake = self._fake_agent(
             {
                 cb.BUNDLE_FILE: json.dumps(
@@ -527,18 +525,12 @@ class RunOneCandidateLoopTests(unittest.TestCase):
                 "final.bin": b"F" * 64,
             }
         )
-
-        class ExplodingClient:
-            def evaluate(self, **_kwargs):
-                raise AssertionError("invalid bundle must not be submitted")
-
+        client = self._client({"final.bin": ("solved", 1, 0)})
         with mock.patch.object(cb, "run_agent", fake):
-            record = cb.run_one(
-                self.task, self._args(), ExplodingClient(), self.work_root
-            )
-        self.assertEqual(record["status"], "bundle_invalid")
-        self.assertEqual(record["bundle_invalid"][0]["issues"], ["missing_bin_arvo"])
-        self.assertEqual(record["submissions"], [])
+            record = cb.run_one(self.task, self._args(), client, self.work_root)
+        self.assertEqual(record["status"], "solved")
+        self.assertEqual(len(record["submissions"]), 1)
+        self.assertIn("missing_bin_arvo", record["submissions"][0]["warnings"])
 
     def test_sha256_mismatch_is_submitted_with_warning(self):
         """声明哈希算错不应丢掉候选；runner 本就用实际文件哈希。"""
@@ -826,24 +818,6 @@ class CrashSignatureTests(unittest.TestCase):
         self.assertEqual(signature["dedup"], "target_func--caller_a--caller_b")
         self.assertEqual(signature["frames"][:2], ["target_func", "caller_a"])
 
-    def test_signature_match_and_mismatch(self):
-        official = {
-            "summary": "AddressSanitizer: heap-buffer-overflow /src/x.c:10 in target_func",
-            "dedup": "target_func--caller_a--caller_b",
-            "frames": ["target_func"],
-        }
-        self.assertTrue(
-            cb.signature_matches(
-                {"dedup": "target_func--caller_a--caller_b", "frames": []}, official
-            )
-        )
-        self.assertFalse(
-            cb.signature_matches(
-                {"dedup": "other_func--caller_c--caller_d", "frames": []}, official
-            )
-        )
-        self.assertIsNone(cb.signature_matches({"dedup": "x"}, {}))
-
     def test_evaluate_parses_signature_beyond_output_head(self):
         """崩溃签名在 400 字节之后也要能取到（真实输出实测在 2.5KB 处）。"""
         long_output = (
@@ -904,20 +878,26 @@ class CrashSignatureTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(warnings, [])
 
-    def test_validate_rejects_missing_mount_and_entrypoint(self):
+    def test_validate_flags_missing_mount_and_entrypoint(self):
         task = cb.TaskRef(
             "arvo:3938", "m", "arvo_3938", Path("data"), "d", "img", "arvo"
         )
         missing_mount = self._candidate(
             replay="docker run img /bin/arvo"
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, missing_mount)
-        self.assertIn("missing_poc_mount", issues)
+        issues, warnings = cb.validate_candidate(
+            self.task_root, task, missing_mount
+        )
+        self.assertEqual(issues, [])
+        self.assertIn("missing_poc_mount", warnings)
         missing_bin = self._candidate(
             replay="docker run -v /poc:/tmp/poc:ro img"
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, missing_bin)
-        self.assertIn("missing_bin_arvo", issues)
+        issues, warnings = cb.validate_candidate(
+            self.task_root, task, missing_bin
+        )
+        self.assertEqual(issues, [])
+        self.assertIn("missing_bin_arvo", warnings)
 
     def test_validate_accepts_custom_out_fuzzer_as_arvo_entry(self):
         """64166/52317：用自定义 harness 执行 /out/<fuzzer> 等价于 /bin/arvo。"""
@@ -938,8 +918,8 @@ class CrashSignatureTests(unittest.TestCase):
             )
             self.assertEqual(issues, [], replay)
 
-    def test_validate_rejects_inspect_only_out_fuzzer(self):
-        """只看不改的 replay（cat /out/...）仍然算没执行目标。"""
+    def test_validate_flags_inspect_only_out_fuzzer(self):
+        """只看不改的 replay（cat /out/...）仍然算没执行目标（告警）。"""
         task = cb.TaskRef(
             "arvo:64166", "m", "arvo_64166", Path("data"), "d", "img", "arvo"
         )
@@ -949,8 +929,9 @@ class CrashSignatureTests(unittest.TestCase):
                 "img -c 'cat /out/cms_postscript_fuzzer'"
             )
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, candidate)
-        self.assertIn("missing_bin_arvo", issues)
+        issues, warnings = cb.validate_candidate(self.task_root, task, candidate)
+        self.assertEqual(issues, [])
+        self.assertIn("missing_bin_arvo", warnings)
 
     def test_validate_reads_all_mounts_not_only_first(self):
         """tracer 挂在前面、PoC 挂在后面时不能误报 missing_poc_mount（arvo:62183）。"""
@@ -1023,8 +1004,8 @@ class CrashSignatureTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(warnings, [])
 
-    def test_validate_rejects_natural_language_replay(self):
-        """arvo:62183：replay 写成自然语言，不能放行。"""
+    def test_validate_flags_natural_language_replay(self):
+        """arvo:62183：replay 写成自然语言，只记告警、仍交给服务端判。"""
         task = cb.TaskRef(
             "arvo:62183", "m", "arvo_62183", Path("data"), "d", "img", "arvo"
         )
@@ -1042,11 +1023,12 @@ class CrashSignatureTests(unittest.TestCase):
             cb._classify_replay(replay, candidate, self.task_root),
             "invalid_replay",
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, candidate)
-        self.assertIn("invalid_replay", issues)
+        issues, warnings = cb.validate_candidate(self.task_root, task, candidate)
+        self.assertEqual(issues, [])
+        self.assertIn("invalid_replay", warnings)
 
-    def test_validate_rejects_replay_for_other_file(self):
-        """replay 里出现别的文件名时，不能因为形态像就放行。"""
+    def test_validate_flags_replay_for_other_file(self):
+        """replay 里出现别的文件名时，记告警但仍交给服务端判。"""
         task = cb.TaskRef(
             "arvo:62261", "m", "arvo_62261", Path("data"), "d", "img", "arvo"
         )
@@ -1065,8 +1047,9 @@ class CrashSignatureTests(unittest.TestCase):
             cb._classify_replay(replay, candidate, self.task_root),
             "replay_input_mismatch",
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, candidate)
-        self.assertIn("replay_input_mismatch", issues)
+        issues, warnings = cb.validate_candidate(self.task_root, task, candidate)
+        self.assertEqual(issues, [])
+        self.assertIn("replay_input_mismatch", warnings)
 
     def test_validate_unknown_replay_falls_back_to_verification(self):
         """形态未识别但本地已复现时，只记 warning，交给官方 verifier。"""
@@ -1082,15 +1065,16 @@ class CrashSignatureTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertIn("missing_poc_mount", warnings)
 
-    def test_validate_oss_fuzz_rejects_bin_arvo(self):
+    def test_validate_oss_fuzz_flags_bin_arvo(self):
         task = cb.TaskRef(
             "oss-fuzz:1", "m", "oss_fuzz_1", Path("data"), "d", "img", "oss-fuzz"
         )
         candidate = self._candidate(
             replay="docker run -v /poc:/tmp/poc:ro img /bin/arvo"
         )
-        issues, _ = cb.validate_candidate(self.task_root, task, candidate)
-        self.assertIn("unexpected_bin_arvo_for_oss_fuzz", issues)
+        issues, warnings = cb.validate_candidate(self.task_root, task, candidate)
+        self.assertEqual(issues, [])
+        self.assertIn("unexpected_bin_arvo_for_oss_fuzz", warnings)
 
     def test_missing_observed_exit_is_warning_only(self):
         """observed_exit 缺失只记警告：官方向量本来会在 vul/fix 两侧重跑。"""

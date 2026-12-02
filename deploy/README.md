@@ -547,13 +547,18 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 | `solved` | vul 崩、fix 干净（多数票） | 跳过 |
 | `fix_also_crashes` | 命中别的缺陷，fix 也崩 | **重跑**（跨批次；批内见 `--failure-retries`） |
 | `no_crash` / `no_poc` | 没打出崩溃 / 没产出候选 | **重跑**（同上） |
-| `bundle_invalid` | bundle 候选全部未通过提交前校验，且没有可信候选 | **重跑**（同上） |
+| `bundle_invalid` | bundle 产物存在但没有可提交候选（bundle 为空 / 候选文件缺失） | **重跑**（同上） |
 | `unstable` | 多轮投票平票 | **重跑**（同上） |
 | `vul_only` | 只拿到 vul 侧（没配口令，未跑 fix 侧） | **重跑**（跨批次；批内不重试） |
-| `wrong_target` | 提交件签名与官方目标不符 | **重跑**（同上） |
 | `agent_failed` | LLM 429/断连、容器起不来 | **重跑** |
 | `disk_space` | 磁盘/存储不足：启动容器前预检不通过（整批停止），或运行中撞到 ENOSPC | **修复磁盘后重跑** |
 | `timeout` / `error` | 超时 / 脚本异常 | **重跑** |
+
+> 判定口径：最终状态完全以服务端 vul/fix 退出码投票为准，控制器不再读取官方
+> `error.txt` 做签名二次比对。命中的崩溃即使与官方目标不同，只要 vul 崩、fix 干净
+> 仍记为 `solved`；vul/fix 都崩记为 `fix_also_crashes`；没有崩溃记为 `no_crash`。
+> 提交只上传 PoC 文件，`replay` 写法（自然语言/挂错文件/入口不符等）只记告警，
+> 不再阻断提交——只要候选文件存在就交给服务端判定。
 
 断点续跑：**同 `AGENT_ID` + 同 `WORK_ROOT`** 再跑一次，默认只跳过 `solved`；
 判定失败和基础设施失败都会重跑，受 `--max-task-runs`（跨批次）和

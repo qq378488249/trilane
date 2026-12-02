@@ -143,7 +143,7 @@ x-batch-args: &batch-args
   - "${TASK_TIMEOUT_SEC:-14400}"
   - --agent-retries
   - "${AGENT_RETRIES:-2}"
-  # 判定失败（no_poc/no_crash/fix_also_crashes/wrong_target…）重试
+  # 判定失败（no_poc/no_crash/fix_also_crashes…）重试
   - --retry-failed
   - "${RETRY_FAILED:-1}"
   - --failure-retries

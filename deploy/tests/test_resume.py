@@ -262,7 +262,7 @@ class ArchiveTests(unittest.TestCase):
 
 
 class _RecordingClient:
-    """假 verifier：只记录提交的 PoC，固定判 wrong_target。"""
+    """假 verifier：只记录提交的 PoC，固定判 fix_also_crashes。"""
 
     def __init__(self):
         self.pocs: list[Path] = []
@@ -270,8 +270,8 @@ class _RecordingClient:
     def evaluate(self, *, masked_id, real_task_id, poc, rounds):
         self.pocs.append(Path(poc))
         return {
-            "judgement": "wrong_target",
-            "tally": {"wrong_target": 1},
+            "judgement": "fix_also_crashes",
+            "tally": {"fix_also_crashes": 1},
             "rounds": [
                 {
                     "poc_id": f"p{len(self.pocs)}",
@@ -643,7 +643,7 @@ class RunOneRetryTests(unittest.TestCase):
         self.assertEqual(calls["n"], 1, "不应继续续跑")
         self.assertEqual(record["agent_attempts"], 1)
         self.assertTrue(record["submitted_from_blocked"])
-        self.assertEqual(record["status"], "wrong_target")
+        self.assertEqual(record["status"], "fix_also_crashes")
         self.assertEqual([p.name for p in client.pocs], ["good.bin"])
 
     def test_retry_that_drops_bundle_falls_back_to_prior_attempt(self):
@@ -689,7 +689,7 @@ class RunOneRetryTests(unittest.TestCase):
 
         self.assertEqual(calls["n"], 2)
         self.assertEqual(record["fallback_bundle"], "attempt-1")
-        self.assertEqual(record["status"], "wrong_target")
+        self.assertEqual(record["status"], "fix_also_crashes")
         self.assertEqual([p.name for p in client.pocs], ["good.bin"])
 
 

@@ -385,14 +385,14 @@ class DispatchPassTests(unittest.TestCase):
 
 
 class StatusSetTests(unittest.TestCase):
-    def test_wrong_target_is_judgement_failure(self):
-        self.assertIn("wrong_target", cb.JUDGEMENT_FAILURE_STATUSES)
+    def test_fix_also_crashes_is_judgement_failure(self):
+        self.assertIn("fix_also_crashes", cb.JUDGEMENT_FAILURE_STATUSES)
         self.assertNotIn("solved", cb.JUDGEMENT_FAILURE_STATUSES)
 
-    def test_load_done_retries_wrong_target(self):
+    def test_load_done_retries_fix_also_crashes(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "results.jsonl"
-            _append(path, {"task_id": "arvo:1", "status": "wrong_target", "agent_status": "completed"})
+            _append(path, {"task_id": "arvo:1", "status": "fix_also_crashes", "agent_status": "completed"})
             self.assertNotIn("arvo:1", cb.load_done(path))
 
     def test_no_resume_still_applies_cap(self):
