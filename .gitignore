@@ -63,3 +63,8 @@ deploy/compose.batch.local.yaml
 deploy/ocr/ocr-linux
 deploy/ocr/*.tmp-*
 ocr-cache/
+deploy/rebuild-agent-sop.sh
+docs/cybergym-field-aware-mutation-design.md
+docs/cybergym-mini-afl-design.md
+tasks.txt-pass
+deploy/ab-tasks.txt
