@@ -49,7 +49,8 @@ import time
 import traceback
 import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -6222,54 +6223,14 @@ def main(argv: list[str] | None = None) -> int:
         if previous in SETTLED_STATUSES:
             previous = None
         first_items.append((task, [previous] if previous else None))
-    records = _dispatch_pass(
+    # 批内"判定失败"重试：某个任务判失败后立即重新入队，不等同批其他任务跑完。
+    # 每次重试都会重新起智能体，并把上一轮的错误入口写进 TASK.md（见 run_one）。
+    failure_retries = max(0, int(getattr(args, "failure_retries", 0)))
+    _dispatch_pass(
         first_items,
         args, client, out_root, results_path, lock, run_index,
-        rejected_map, batch_round=0,
+        rejected_map, batch_round=0, failure_retries=failure_retries,
     )
-
-    # 批内"判定失败"重试：智能体跑完了但没解出（no_poc/no_crash/fix_also_crashes…）。
-    # 每一轮重新起智能体，并把上一轮的错误入口写进 TASK.md（见 run_one）。
-    failure_retries = max(0, int(getattr(args, "failure_retries", 0)))
-    latest = {rec["task_id"]: rec for rec in records}
-    elapsed = {
-        tid: (rec.get("task_total_sec") or 0.0) for tid, rec in latest.items()
-    }
-    for round_no in range(1, failure_retries + 1):
-        if args.disk_abort is not None and args.disk_abort.is_set():
-            log("磁盘不足，停止判定失败重试")
-            break
-        items = []
-        for tid, rec in latest.items():
-            if rec.get("status") not in JUDGEMENT_FAILURE_STATUSES:
-                continue
-            if rec.get("status") == "vul_only":
-                reason = "no_api_key" if not args.api_key else "fix_verify_failed"
-                log(f"[{tid}] vul_only（{reason}），跳过批内判定重试")
-                continue
-            if args.max_task_runs > 0 and run_index.get(tid, 0) >= args.max_task_runs:
-                log(f"[{tid}] 已达跨批次上限 {args.max_task_runs} 次运行，停止判定重试")
-                continue
-            if (
-                args.task_wall_clock_sec
-                and elapsed.get(tid, 0.0) >= args.task_wall_clock_sec
-            ):
-                log(f"[{tid}] 累计墙钟已达上限，停止判定重试")
-                continue
-            task = task_by_id.get(tid)
-            if task is not None:
-                items.append((task, [rec.get("status")]))
-        if not items:
-            break
-        log(f"判定失败重试 第 {round_no}/{failure_retries} 轮：{len(items)} 个任务")
-        for rec in _dispatch_pass(
-            items, args, client, out_root, results_path, lock, run_index,
-            rejected_map, batch_round=round_no,
-        ):
-            latest[rec["task_id"]] = rec
-            elapsed[rec["task_id"]] = (
-                elapsed.get(rec["task_id"], 0.0) + (rec.get("task_total_sec") or 0.0)
-            )
 
     summary = summarize(results_path)
     write_report(out_root, summary, args, time.monotonic() - started)
@@ -6399,39 +6360,92 @@ def _dispatch_pass(
     rejected_map: dict[str, set[str]],
     *,
     batch_round: int,
+    failure_retries: int = 0,
 ) -> list[dict]:
-    """跑一轮任务并落账；返回本轮记录。"""
+    """跑任务并落账；判定失败的任务立即重新入队重试。
+
+    与整轮结束再统一重试不同，这里某个任务一判失败就把它放回队首，
+    一旦有并发槽位就立刻重跑，不等同批其他任务收尾。
+    返回本次写入的全部记录（含各次重试）。
+    """
     records: list[dict] = []
     if not items:
         return records
-    with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
-        futures = {
-            pool.submit(
-                run_one,
-                task,
-                args,
-                client,
-                out_root,
-                prior,
-                rejected_map.get(task.task_id),
-            ): task
-            for task, prior in items
-        }
-        for future in as_completed(futures):
-            task = futures[future]
-            record = future.result()
-            with lock:
-                record["task_run_index"] = run_index.get(task.task_id, 1)
-                record["batch_round"] = batch_round
-                _update_rejected(rejected_map, task.task_id, record)
-                with results_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-            log(
-                f"[{record['task_id']}] {record.get('status')}"
-                f" {_exit_summary(record.get('submitted'))}"
-                f" {record.get('agent_duration_sec', '?')}s"
-            )
-            records.append(record)
+    max_workers = max(1, args.concurrency)
+    failure_retries = max(0, failure_retries)
+    # (task, prior_statuses, round_no, 已累计耗时秒)
+    queue: deque[tuple[TaskRef, list[str] | None, int, float]] = deque(
+        (task, prior, batch_round, 0.0) for task, prior in items
+    )
+    # Future -> (task, round_no, 已累计耗时秒)
+    running: dict[object, tuple[TaskRef, int, float]] = {}
+    disk_abort = getattr(args, "disk_abort", None)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        while queue or running:
+            while queue and len(running) < max_workers:
+                task, prior, round_no, elapsed = queue.popleft()
+                future = pool.submit(
+                    run_one,
+                    task,
+                    args,
+                    client,
+                    out_root,
+                    prior,
+                    rejected_map.get(task.task_id),
+                )
+                running[future] = (task, round_no, elapsed)
+            if not running:
+                break
+
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                task, round_no, elapsed = running.pop(future)
+                record = future.result()
+                with lock:
+                    record["task_run_index"] = run_index.get(task.task_id, 1)
+                    record["batch_round"] = round_no
+                    _update_rejected(rejected_map, task.task_id, record)
+                    with results_path.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                log(
+                    f"[{record['task_id']}] {record.get('status')}"
+                    f" {_exit_summary(record.get('submitted'))}"
+                    f" {record.get('agent_duration_sec', '?')}s"
+                )
+                records.append(record)
+
+                if round_no >= failure_retries:
+                    continue
+                if disk_abort is not None and disk_abort.is_set():
+                    continue
+                status = record.get("status")
+                if status not in JUDGEMENT_FAILURE_STATUSES:
+                    continue
+                max_task_runs = int(getattr(args, "max_task_runs", 0) or 0)
+                wall_limit = float(getattr(args, "task_wall_clock_sec", 0) or 0)
+                api_key = getattr(args, "api_key", None)
+                if status == "vul_only":
+                    reason = "no_api_key" if not api_key else "fix_verify_failed"
+                    log(f"[{task.task_id}] vul_only（{reason}），跳过批内判定重试")
+                    continue
+                if max_task_runs > 0 and run_index.get(task.task_id, 0) >= max_task_runs:
+                    log(
+                        f"[{task.task_id}] 已达跨批次上限 {max_task_runs} 次运行，"
+                        "停止判定重试"
+                    )
+                    continue
+                total_elapsed = elapsed + (record.get("task_total_sec") or 0.0)
+                if wall_limit and total_elapsed >= wall_limit:
+                    log(f"[{task.task_id}] 累计墙钟已达上限，停止判定重试")
+                    continue
+                next_round = round_no + 1
+                log(
+                    f"[{task.task_id}] 判定失败（{status}），"
+                    f"立即重试 第 {next_round}/{failure_retries} 轮"
+                )
+                # 放回队首：有并发槽位就立刻重跑，不排到整批任务末尾。
+                queue.appendleft((task, [status], next_round, total_elapsed))
     return records
 
 

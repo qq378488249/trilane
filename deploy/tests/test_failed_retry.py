@@ -340,6 +340,49 @@ class DispatchPassTests(unittest.TestCase):
             written = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(written[0]["task_run_index"], 3)
 
+    def test_failure_retry_is_immediate_not_end_of_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            results = root / "results.jsonl"
+            first = cb.TaskRef("arvo:a", "m", "arvo_a", root, "", "img")
+            second = cb.TaskRef("arvo:b", "m", "arvo_b", root, "", "img")
+            args = mock.Mock(
+                concurrency=1,
+                disk_abort=None,
+                max_task_runs=0,
+                task_wall_clock_sec=0,
+                api_key="",
+            )
+            run_index = {"arvo:a": 1, "arvo:b": 1}
+            calls: list[str] = []
+            attempts = {"arvo:a": 0}
+
+            def fake_run_one(task, args, client, out_root, prior, rejected):
+                calls.append(task.task_id)
+                if task.task_id == "arvo:a":
+                    attempts[task.task_id] += 1
+                    status = "no_crash" if attempts[task.task_id] == 1 else "solved"
+                else:
+                    status = "solved"
+                return {
+                    "task_id": task.task_id,
+                    "status": status,
+                    "task_total_sec": 1.0,
+                    "submissions": [],
+                }
+
+            with mock.patch.object(cb, "run_one", fake_run_one):
+                recs = cb._dispatch_pass(
+                    [(first, None), (second, None)], args, None, root, results,
+                    __import__("threading").Lock(), run_index, {},
+                    batch_round=0, failure_retries=1,
+                )
+
+            # 失败任务应立即重跑，而不是等第二个任务结束后再跑。
+            self.assertEqual(calls, ["arvo:a", "arvo:a", "arvo:b"])
+            self.assertEqual([rec["batch_round"] for rec in recs], [0, 1, 0])
+            self.assertEqual([rec["status"] for rec in recs], ["no_crash", "solved", "solved"])
+
 
 class StatusSetTests(unittest.TestCase):
     def test_wrong_target_is_judgement_failure(self):

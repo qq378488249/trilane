@@ -480,7 +480,7 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--timeout-sec` | 14400 | 单任务超时（4 小时） |
 | `--agent-retries` | 1 | 智能体因容器 OOM/启动失败/超时等**基础设施**问题中断时，批内自动重试次数 |
 | `--retry-failed` | 1 | 判定失败（no_poc/no_crash/fix_also_crashes/…）是否重跑：1=只有 `solved` 算完成（默认），0=旧的“失败即跳过”。仅管跨批次，批内另见 `--failure-retries` |
-| `--failure-retries` | 1 | 判定失败后同批次内再跑几轮智能体；每轮把上一轮的错误入口写进 TASK.md。0=关闭批内判定重试 |
+| `--failure-retries` | 1 | 判定失败后立即重新起智能体重试的次数；不等同批其他任务收尾。每次把上一轮错误入口写进 TASK.md。0=关闭批内判定重试 |
 | `--max-task-runs` | 3 | 同一任务跨批次最多实际跑几次（含首次），0=不限；防失败任务被每批无限重跑 |
 | `--backfill-history` | 无 | 只重写已有批次各任务 TASK.md 的历史块，不启动 docker/LLM、不需要服务端 |
 | `--max-submits` | 3 | 最多试几个候选；最终只报 1 个答案 |
@@ -557,7 +557,8 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 
 断点续跑：**同 `AGENT_ID` + 同 `WORK_ROOT`** 再跑一次，默认只跳过 `solved`；
 判定失败和基础设施失败都会重跑，受 `--max-task-runs`（跨批次）和
-`--failure-retries`（批内）约束。`--retry-failed 0 --failure-retries 0` 恢复旧的
+`--failure-retries`（批内）约束。批内判定失败后该任务会**立即**重新排到队首重跑，
+不等同批其他任务收尾。`--retry-failed 0 --failure-retries 0` 恢复旧的
 “判定失败即跳过”。重试时会把上一轮排查过的入口、被拒候选和漏洞侧崩溃归因
 写进 TASK.md，避免再次走进同一个错误入口。
 
