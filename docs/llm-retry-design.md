@@ -30,7 +30,7 @@
 - `is_retryable()`（`trilane-rs/protocol/src/error.rs:178`）把 `ServerOverloaded`、`RetryLimit`、`InvalidRequest` 等一律判为不可重试，裸 503 走到 `UnexpectedStatus` 才可重试，而带 `error.code=server_is_overloaded` 的 503 直接失败。
 - GUI lane 层按字符串匹配，**裸 503（`unexpected status 503 ...`）和 401 都不在列表里**，所以 workflow 里表现为 lane failed 而不是重试。
 - 401 在没有 auth manager（纯 API key provider）时退化为 `UnexpectedStatus`，会被流层重试 5 次；有 auth manager 时又只刷新一次。行为不一致。
-- 退避没有上限：`stream_max_retries` 调到 100 时，第 100 次间隔是 200ms × 2^99，实际会溢出/等于永久挂起。
+- 退避单次封顶 30s：`stream_max_retries` 调大后，第 9 次起每次间隔固定 30s，不会指数爆炸；但重试次数本身无硬上限。
 - lane 重试次数和间隔是硬编码常量，容器里无法调整。
 - lane 层两个调用点语义不同却共用一套判定：`main_agent_loop.inc.rs:223` 喂的是模型错误文本，`main_workflow_runtime.inc.rs:456` 喂的是 app-server RPC 失败（`thread start failed` / `turn start failed`）。
 - lane 的 `attempts` 在每次启动前自增（`main_types.inc.rs:289`），第一次失败时已是 1，导致 `workflow_lane_retry_delay` 的 `0` 分支不可达、`_ => 90` 在 max=3 时也不可达。
@@ -62,8 +62,8 @@
 
 | 层 | 配置方式 | 默认 | 取值范围 |
 |---|---|---|---|
-| HTTP 请求层 | `config.toml` → `[model_providers.<id>] request_max_retries`（已存在，`model-provider-info/src/lib.rs:291`） | 4 → **8** | 0–100 |
-| 流 / turn 层 | 同上 `stream_max_retries`（已存在，`model-provider-info/src/lib.rs:298`） | 5 → **10** | 0–100 |
+| HTTP 请求层 | `config.toml` → `[model_providers.<id>] request_max_retries`（已存在，`model-provider-info/src/lib.rs:287`） | 4 → **8** | `0`（禁用）– 无硬上限（受 `config.toml` i64 限制） |
+| 流 / turn 层 | 同上 `stream_max_retries`（已存在，`model-provider-info/src/lib.rs:296`） | 5 → **10** | `0`（禁用）– 无硬上限（受 `config.toml` i64 限制） |
 | GUI lane 层 | 新增环境变量 `TRILANE_LANE_MAX_ATTEMPTS`（沿用 `workflow_lane_idle_timeout()` 的读取模式，`main_status.inc.rs:18`） | 3 → **8** | 1–20 |
 | headless / 容器 | 同上环境变量（`docker run -e TRILANE_LANE_MAX_ATTEMPTS=8`） | 同 lane | 1–20 |
 
@@ -89,7 +89,7 @@ delay = min(base × 2^(attempt-1) × random(0.9, 1.1), max_delay)
 
 ### 3.4 单次间隔上限
 
-**现状：代码里没有任何时间上限。** 退避公式无封顶，`stream_max_retries` 配到 100 时第 100 次的间隔是 200ms × 2^99，实际等于永久挂起。
+**现状：单次退避封顶 30s，但没有总时间上限。** 退避为 `200ms × 2^(n-1)`，第 9 次起固定 30s；重试次数无硬上限，配得过大时累计等待仍可能很长。
 
 本次只加**单次间隔上限 30s**，不引入总时间预算：
 
