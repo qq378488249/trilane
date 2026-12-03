@@ -2386,8 +2386,53 @@ def _harness_name_matches(name: str, fuzzer: str) -> bool:
     return _normalized_harness_name(name) == _normalized_harness_name(fuzzer)
 
 
+def _harness_key(value: str) -> str:
+    """harness/字典名的归一化键：小写并去掉分隔符与其它非字母数字字符。"""
+    return re.sub(r"[^a-z0-9]+", "", value.strip().lower())
+
+
+_GENERIC_DICT_TOKENS = frozenset({"fuzz", "fuzzer", "test", "testing", "target", "random"})
+
+
+def _dict_tokens(value: str) -> set[str]:
+    tokens = {_harness_key(part) for part in re.split(r"[_\-.]", value.strip())}
+    return tokens - {""} - _GENERIC_DICT_TOKENS
+
+
+def _shared_dict_allowed(
+    stem: str,
+    origin: str,
+    canonical: list[str],
+    out_harnesses: list[str],
+) -> bool:
+    """判定一个字典是否可作为“项目共享字典”使用（仅字典，语料不放行）。
+
+    必须同时满足：
+    1. 无 harness 冲突：名字归一化后不等于 canonical，也不等于 `/out` 里任何
+       可执行 harness 名（忽略分隔符比较）；
+    2. 来源可信：`src` 来源（任务源码树），或 `out` 来源且字典名是 canonical
+       名的完整 token（如 `http.dict` ↔ `curl_fuzzer_http`）。
+    只接受这两类，绝不按“名字相近 / 目录唯一 / 取第一个”兜底。
+    """
+    if not canonical:
+        return False
+    key = _harness_key(stem)
+    if not key:
+        return False
+    if key in {_harness_key(name) for name in canonical}:
+        return False
+    if key in {_harness_key(name) for name in out_harnesses}:
+        return False
+    if origin == "src":
+        return True
+    dict_tokens = _dict_tokens(stem)
+    if not dict_tokens:
+        return False
+    return any(dict_tokens & _dict_tokens(fuzzer) for fuzzer in canonical)
+
+
 def _scout_available_dict(task_root: Path, fuzzer: str) -> Path | None:
-    """挑一个与 canonical fuzzer 同名的字典；没有匹配就返回 None（不做兜底）。"""
+    """挑一个可用字典：canonical 同名优先，其次项目共享字典；否则 None（不兜底）。"""
     seeds_dir = task_root / "task" / "seeds"
     payload: dict = {}
     try:
@@ -2412,8 +2457,19 @@ def _scout_available_dict(task_root: Path, fuzzer: str) -> Path | None:
             for path in sorted(seeds_dir.glob("*.dict"))
             if path.is_file() and path.stat().st_size > 0
         ]
+    # 优先级：同名（含后缀归一化）永远优先；找不到时才使用 provisioning 判定的
+    # 项目共享字典。旧清单没有 selected_kind，其 selected 不再沿用。
     for path in candidates:
         if _harness_name_matches(path.stem, fuzzer):
+            return path
+    selected = payload.get("selected")
+    if (
+        isinstance(selected, str)
+        and selected
+        and payload.get("selected_kind") == "shared"
+    ):
+        path = seeds_dir / selected
+        if path.is_file() and path.stat().st_size > 0:
             return path
     return None
 
@@ -3515,26 +3571,77 @@ def _pick_fuzz_dict(dicts: list[Path], canonical: list[str]) -> Path | None:
     return None
 
 
+def _out_layout(task: TaskRef, docker: list[str]) -> tuple[list[str], list[str]]:
+    """列出镜像 /out 下的可执行 harness 与字典文件名（一次探测）。"""
+    script = (
+        'for f in /out/*; do [ -e "$f" ] || continue; '
+        'b=$(basename "$f"); echo "F:$b"; [ -x "$f" ] && echo "X:$b"; done'
+    )
+    cmd = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--label",
+        f"trilane.task={task.slug}",
+        "--entrypoint",
+        "/bin/sh",
+        task.vul_image,
+        "-c",
+        script,
+    ]
+    try:
+        proc = run(cmd, timeout=60)
+    except Exception as exc:  # noqa: BLE001 - 可选增益
+        log(f"[{task.task_id}] /out 清单探测异常（继续运行）：{exc}")
+        return [], []
+    if proc.returncode != 0:
+        return [], []
+    harnesses: list[str] = []
+    dicts: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("X:"):
+            harnesses.append(line[2:])
+        elif line.startswith("F:") and line[2:].endswith(".dict"):
+            dicts.append(line[2:])
+    return harnesses, dicts
+
+
 def _copy_out_fuzz_dicts(
     task: TaskRef,
     task_dir: Path,
     seeds_dir: Path,
     canonical: list[str],
+    shared: list[str],
     docker: list[str],
 ) -> None:
     """把镜像 /out 下的字典拷进 task/seeds；与源码树字典同名时以源码树为准。
 
-    只拷贝与 canonical fuzzer 同名的字典；canonical 识别不到时不拷贝任何
-    `/out/*.dict`（不做全量兜底），避免拿到其它 harness 的字典。
+    只拷贝 canonical 同名和判定为项目共享的字典；其余一律不拷（不做全量兜底），
+    避免拿到其它 harness 的字典。
     """
-    if not canonical:
+    targets: list[tuple[str, str]] = []  # (源文件名, 目标文件名)
+    seen: set[str] = set()
+    for name in canonical:
+        target = _scout_safe_name(f"{name}.dict")
+        if target in seen:
+            continue
+        seen.add(target)
+        targets.append((f"{name}.dict", target))
+    for name in shared:
+        target = _scout_safe_name(name)
+        if target in seen:
+            continue
+        seen.add(target)
+        targets.append((name, target))
+    if not targets:
         return
     parts = ["mkdir -p /task/seeds"]
-    for name in canonical:
-        safe = _scout_safe_name(f"{name}.dict")
+    for source, target in targets:
         parts.append(
-            f"[ -e /task/seeds/{safe} ] || cp /out/{name}.dict "
-            f"/task/seeds/{safe} 2>/dev/null || true"
+            f"[ -e /task/seeds/{target} ] || cp /out/{source} "
+            f"/task/seeds/{target} 2>/dev/null || true"
         )
     parts.append("exit 0")
     cmd = docker + [
@@ -3585,12 +3692,20 @@ def _append_fuzz_dict_brief(task_root: Path, payload: dict) -> None:
         if payload.get("selected_origin") == "src"
         else "the vulnerable image"
     )
-    block = "\n".join(
+    shared = payload.get("selected_kind") == "shared"
+    lines = [
+        DICT_BRIEF_BEGIN,
+        "## Fuzzer dictionary",
+        "",
+        f"A libFuzzer dictionary from {where} is available at `seeds/{selected}`.",
+    ]
+    if shared:
+        lines.append(
+            "It is a project-level dictionary shared across the project's fuzzers, "
+            "not specific to the canonical harness; use it only as format vocabulary."
+        )
+    lines.extend(
         [
-            DICT_BRIEF_BEGIN,
-            "## Fuzzer dictionary",
-            "",
-            f"A libFuzzer dictionary from {where} is available at `seeds/{selected}`.",
             "It is format vocabulary only, not a reference PoC. When you fuzz locally, use it:",
             "",
             f"- libFuzzer: `-dict=seeds/{selected}`",
@@ -3601,6 +3716,7 @@ def _append_fuzz_dict_brief(task_root: Path, payload: dict) -> None:
             "",
         ]
     )
+    block = "\n".join(lines)
     if text and not text.endswith("\n"):
         text += "\n"
     task_md.write_text(text + block, encoding="utf-8")
@@ -3649,8 +3765,21 @@ def provision_fuzz_dicts(
         except ValueError:
             source_names[dest_name] = path.name
 
-    if getattr(args, "seed_corpus", "on") == "on":
-        _copy_out_fuzz_dicts(task, task_dir, seeds_dir, canonical, docker)
+    seed_corpus_on = getattr(args, "seed_corpus", "on") == "on"
+    out_harnesses: list[str] = []
+    shared_enabled = False
+    if seed_corpus_on and canonical:
+        # 一次探测拿到 /out 的可执行 harness 与字典清单：判定共享字典需要 harness 冲突检查。
+        out_harnesses, out_dicts = _out_layout(task, docker)
+        shared_enabled = True
+        shared_out = [
+            name
+            for name in out_dicts
+            if _shared_dict_allowed(
+                name[: -len(".dict")], "out", canonical, out_harnesses
+            )
+        ]
+        _copy_out_fuzz_dicts(task, task_dir, seeds_dir, canonical, shared_out, docker)
 
     entries: list[dict] = []
     for path in sorted(seeds_dir.glob("*.dict"))[: DICT_MAX_FILES * 2]:
@@ -3672,17 +3801,36 @@ def provision_fuzz_dicts(
 
     src_paths = [seeds_dir / item["file"] for item in entries if item["origin"] == "src"]
     selected = _pick_fuzz_dict(src_paths, canonical)
+    selected_kind = "exact"
     if selected is None:
         selected = _pick_fuzz_dict([seeds_dir / item["file"] for item in entries], canonical)
+    if selected is None and shared_enabled:
+        # 兜底只到“项目共享字典”：src 来源优先，其次 out 来源的 canonical token 字典。
+        for origin in ("src", "out"):
+            for item in entries:
+                if item["origin"] != origin:
+                    continue
+                if _shared_dict_allowed(
+                    Path(item["file"]).stem, origin, canonical, out_harnesses
+                ):
+                    selected = seeds_dir / item["file"]
+                    selected_kind = "shared"
+                    break
+            if selected is not None:
+                break
+    if selected is None:
+        selected_kind = None
     payload = {
         "canonical_fuzzers": canonical,
         "selected": selected.name if selected is not None else None,
+        "selected_kind": selected_kind,
         "selected_origin": (
             ("src" if selected.name in source_names else "out")
             if selected is not None
             else None
         ),
         "dicts": entries,
+        "out_harnesses": sorted(out_harnesses),
         "seed_corpus": getattr(args, "seed_corpus", "on"),
         "fuzz_dict": mode,
     }
@@ -3697,7 +3845,12 @@ def provision_fuzz_dicts(
         # 仍然落账（selected=null），便于事后排查；但不注入 TASK.md、不供 scout 使用。
         log(
             f"[{task.task_id}] 已准备 {len(entries)} 个 fuzz 字典，没有与 canonical "
-            f"fuzzer {', '.join(canonical) or '(unknown)'} 同名的条目；不选中"
+            f"fuzzer {', '.join(canonical) or '(unknown)'} 同名或可共享的条目；不选中"
+        )
+    elif selected_kind == "shared":
+        log(
+            f"[{task.task_id}] 已准备 {len(entries)} 个 fuzz 字典，选中项目共享字典 "
+            f"{selected.name}（{payload['selected_origin']}）-> {seeds_dir}"
         )
     else:
         log(

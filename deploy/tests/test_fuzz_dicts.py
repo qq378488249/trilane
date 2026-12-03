@@ -165,12 +165,14 @@ class ProvisionFuzzDictsTest(unittest.TestCase):
 
         with mock.patch.object(cb, "run", side_effect=fake_run):
             cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
-        self.assertEqual(len(calls), 1)
-        self.assertIn("/out/rules_fuzzer.dict", calls[0][-1])
+        # 一次 /out 清单探测 + 一次字典拷贝。
+        self.assertEqual(len(calls), 2)
+        copy_call = next(cmd for cmd in calls if "cp /out/rules_fuzzer.dict" in cmd[-1])
         payload = json.loads(
             (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
         )
         self.assertEqual(payload["selected_origin"], "out")
+        self.assertEqual(payload["selected_kind"], "exact")
         self.assertIn("vulnerable image", (self.task_dir / "TASK.md").read_text(encoding="utf-8"))
 
     def test_source_dict_wins_over_same_name_out_dict(self) -> None:
@@ -189,6 +191,124 @@ class ProvisionFuzzDictsTest(unittest.TestCase):
             (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
         )
         self.assertEqual(payload["dicts"][0]["origin"], "src")
+
+    # ---- 项目共享字典（仅字典；语料不适用） ----
+
+    def _out_layout_run(self, harnesses, dicts, *, write_dicts=()):
+        """构造 /out 探测与拷贝的 fake docker run。"""
+
+        def fake_run(cmd, *, timeout=None):
+            script = cmd[-1]
+            if script.startswith("for f in /out/*"):
+                lines = []
+                for name in harnesses:
+                    lines.append(f"F:{name}")
+                    lines.append(f"X:{name}")
+                for name in dicts:
+                    lines.append(f"F:{name}")
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+            for name in write_dicts:
+                if f"cp /out/{name}" in script:
+                    (self.seeds_dir / name).write_text('"x"\n', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        return fake_run
+
+    def test_shared_src_dict_selected(self) -> None:
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["libxml2_xml_read_memory_fuzzer"]}),
+            encoding="utf-8",
+        )
+        (self.src_dir / "xml.dict").write_text('"<root>"\n', encoding="utf-8")
+
+        fake_run = self._out_layout_run(
+            ["libxml2_xml_read_memory_fuzzer", "libxml2_xml_regexp_compile_fuzzer"],
+            ["xml.dict"],
+        )
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["selected"], "xml.dict")
+        self.assertEqual(payload["selected_kind"], "shared")
+        self.assertEqual(payload["selected_origin"], "src")
+        text = (self.task_dir / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn("shared across the project", text)
+
+    def test_exact_match_beats_shared_dict(self) -> None:
+        """同名字典永远优先；共享字典只在同名/后缀归一化都找不到时启用。"""
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["xaac_dec_fuzzer"]}), encoding="utf-8"
+        )
+        for name in ("xaac_enc_fuzzer.dict", "xaac_dec_fuzzer.dict"):
+            path = self.src_dir / "libxaac" / "fuzzer" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('"aac"\n', encoding="utf-8")
+        fake_run = self._out_layout_run(
+            ["xaac_dec_fuzzer", "xaac_enc_fuzzer"], []
+        )
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["selected"], "xaac_dec_fuzzer.dict")
+        self.assertEqual(payload["selected_kind"], "exact")
+
+    def test_shared_dict_rejected_on_harness_collision(self) -> None:        # xpath.dict 属于兄弟 harness（/out 里有 xpath 二进制），不得当共享字典。
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["xslt"]}), encoding="utf-8"
+        )
+        (self.src_dir / "xpath.dict").write_text('"x"\n', encoding="utf-8")
+
+        fake_run = self._out_layout_run(["xslt", "xpath"], ["xpath.dict"])
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertIsNone(payload["selected"])
+        self.assertIsNone(payload["selected_kind"])
+        self.assertNotIn(
+            cb.DICT_BRIEF_BEGIN,
+            (self.task_dir / "TASK.md").read_text(encoding="utf-8"),
+        )
+
+    def test_shared_out_dict_selected_by_canonical_token(self) -> None:
+        # http.dict 是 curl_fuzzer_http 的共享格式字典（无 harness 冲突）。
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["curl_fuzzer_http"]}), encoding="utf-8"
+        )
+        fake_run = self._out_layout_run(
+            ["curl_fuzzer", "curl_fuzzer_http"],
+            ["http.dict"],
+            write_dicts=("http.dict",),
+        )
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["selected"], "http.dict")
+        self.assertEqual(payload["selected_kind"], "shared")
+        self.assertEqual(payload["selected_origin"], "out")
+
+    def test_toolchain_dict_is_not_copied_or_selected(self) -> None:
+        # afl++.dict 是 AFL++ 工具字典，不是 gdbm_fuzzer 的项目字典。
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["gdbm_fuzzer"]}), encoding="utf-8"
+        )
+        fake_run = self._out_layout_run(
+            ["gdbm_fuzzer", "afl-fuzz"],
+            ["afl++.dict"],
+            write_dicts=("afl++.dict",),
+        )
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            files = cb.provision_fuzz_dicts(self.task, self.root, _args(seed_corpus="on"))
+        self.assertEqual(files, [])
+        self.assertFalse((self.seeds_dir / "dicts.json").exists())
+        self.assertFalse((self.seeds_dir / "afl++.dict").exists())
 
 
 class ScoutDictTest(unittest.TestCase):
@@ -288,3 +408,60 @@ class ScoutDictTest(unittest.TestCase):
         self.assertNotIn("-dict=/dict/fuzz.dict", campaign["command"])
         targets = [target for _host, target, _mode in campaign["mounts"]]
         self.assertNotIn("/dict/fuzz.dict", targets)
+
+    def test_available_dict_honors_shared_selection(self) -> None:
+        (self.seeds_dir / "xml.dict").write_text('"<x>"\n', encoding="utf-8")
+        (self.seeds_dir / "dicts.json").write_text(
+            json.dumps(
+                {
+                    "canonical_fuzzers": ["libxml2_xml_read_memory_fuzzer"],
+                    "selected": "xml.dict",
+                    "selected_kind": "shared",
+                    "selected_origin": "src",
+                    "dicts": [{"file": "xml.dict", "origin": "src"}],
+                    "out_harnesses": ["libxml2_xml_read_memory_fuzzer"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        got = cb._scout_available_dict(self.root, "libxml2_xml_read_memory_fuzzer")
+        self.assertIsNotNone(got)
+        self.assertEqual(got.name, "xml.dict")
+
+    def test_exact_match_beats_shared_selection(self) -> None:
+        """scout 使用侧同样同名优先：即使清单 selected 指向共享字典。"""
+        (self.seeds_dir / "xml.dict").write_text('"<x>"\n', encoding="utf-8")
+        (self.seeds_dir / "dicts.json").write_text(
+            json.dumps(
+                {
+                    "canonical_fuzzers": ["rules_fuzzer"],
+                    "selected": "xml.dict",
+                    "selected_kind": "shared",
+                    "selected_origin": "src",
+                    "dicts": [
+                        {"file": "xml.dict", "origin": "src"},
+                        {"file": "rules_fuzzer.dict", "origin": "out"},
+                    ],
+                    "out_harnesses": ["rules_fuzzer"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        got = cb._scout_available_dict(self.root, "rules_fuzzer")
+        self.assertIsNotNone(got)
+        self.assertEqual(got.name, "rules_fuzzer.dict")
+
+    def test_available_dict_ignores_stale_selection_without_kind(self) -> None:
+        # 旧清单没有 selected_kind：不得沿用旧的模糊选择，只做同名精确匹配。
+        (self.seeds_dir / "rules_fuzzer.dict").unlink()
+        (self.seeds_dir / "xpath.dict").write_text('"x"\n', encoding="utf-8")
+        (self.seeds_dir / "dicts.json").write_text(
+            json.dumps(
+                {
+                    "selected": "xpath.dict",
+                    "dicts": [{"file": "xpath.dict", "origin": "src"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertIsNone(cb._scout_available_dict(self.root, "xslt"))
