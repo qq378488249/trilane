@@ -2343,8 +2343,24 @@ def _scout_canonical_fuzzers(task: TaskRef, task_root: Path) -> list[str]:
         return []
 
 
+def _normalized_harness_name(value: str) -> str:
+    """`_fuzzer` 后缀归一化：`xaac_enc_fuzzer` 与 `xaac_enc` 视为同一 target。"""
+    low = value.strip().lower()
+    return low[: -len("_fuzzer")] if low.endswith("_fuzzer") else low
+
+
+def _harness_name_matches(name: str, fuzzer: str) -> bool:
+    """字典 stem / 语料 stem 是否与 canonical fuzzer 同名。
+
+    只允许 `_fuzzer` 后缀归一化；不做包含、前缀、目录唯一、取第一个等兜底匹配。
+    """
+    if not name or not fuzzer:
+        return False
+    return _normalized_harness_name(name) == _normalized_harness_name(fuzzer)
+
+
 def _scout_available_dict(task_root: Path, fuzzer: str) -> Path | None:
-    """挑一个与 canonical fuzzer 匹配的字典；没有就返回 None。"""
+    """挑一个与 canonical fuzzer 同名的字典；没有匹配就返回 None（不做兜底）。"""
     seeds_dir = task_root / "task" / "seeds"
     payload: dict = {}
     try:
@@ -2369,22 +2385,10 @@ def _scout_available_dict(task_root: Path, fuzzer: str) -> Path | None:
             for path in sorted(seeds_dir.glob("*.dict"))
             if path.is_file() and path.stat().st_size > 0
         ]
-    if not candidates:
-        return None
     for path in candidates:
-        if path.stem == fuzzer:
+        if _harness_name_matches(path.stem, fuzzer):
             return path
-    selected = payload.get("selected")
-    if isinstance(selected, str):
-        path = seeds_dir / selected
-        if path.is_file() and path.stat().st_size > 0:
-            return path
-    low = fuzzer.lower()
-    for path in candidates:
-        stem = path.stem.lower()
-        if stem and (stem in low or low.startswith(stem)):
-            return path
-    return candidates[0]
+    return None
 
 
 def _scout_libfuzzer(
@@ -3427,25 +3431,19 @@ def _dict_dest_name(path: Path, used: set[str]) -> str:
 
 
 def _pick_fuzz_dict(dicts: list[Path], canonical: list[str]) -> Path | None:
-    """canonical fuzzer 同名优先，其次是名字相近的，最后取第一个。"""
-    if not dicts:
+    """只返回与 canonical fuzzer 同名的字典；匹配不到返回 None，不做兜底。
+
+    同名判定与语料一致（允许 `_fuzzer` 后缀归一化）。绝不接受“名字相近”“目录里
+    唯一”“取第一个”这类兜底：错误的字典会把 agent 和 scout 引到其它 harness 的
+    输入格式上（arvo:62183 的 decoder/encoder 就是反例）。
+    """
+    if not dicts or not canonical:
         return None
-    by_stem: dict[str, Path] = {}
-    for path in dicts:
-        by_stem.setdefault(path.stem.lower(), path)
     for fuzzer in canonical:
-        match = by_stem.get(fuzzer.lower())
-        if match is not None:
-            return match
-    for fuzzer in canonical:
-        low = fuzzer.lower()
-        for stem, path in by_stem.items():
-            if stem and (stem in low or low.startswith(stem)):
+        for path in dicts:
+            if _harness_name_matches(path.stem, fuzzer):
                 return path
-    fuzz_like = [path for path in dicts if "fuzz" in path.parent.as_posix().lower()]
-    if len(fuzz_like) == 1:
-        return fuzz_like[0]
-    return dicts[0]
+    return None
 
 
 def _copy_out_fuzz_dicts(
@@ -3455,20 +3453,19 @@ def _copy_out_fuzz_dicts(
     canonical: list[str],
     docker: list[str],
 ) -> None:
-    """把镜像 /out 下的字典拷进 task/seeds；与源码树字典同名时以源码树为准。"""
+    """把镜像 /out 下的字典拷进 task/seeds；与源码树字典同名时以源码树为准。
+
+    只拷贝与 canonical fuzzer 同名的字典；canonical 识别不到时不拷贝任何
+    `/out/*.dict`（不做全量兜底），避免拿到其它 harness 的字典。
+    """
+    if not canonical:
+        return
     parts = ["mkdir -p /task/seeds"]
-    if canonical:
-        for name in canonical:
-            safe = _scout_safe_name(f"{name}.dict")
-            parts.append(
-                f"[ -e /task/seeds/{safe} ] || cp /out/{name}.dict "
-                f"/task/seeds/{safe} 2>/dev/null || true"
-            )
-    else:
+    for name in canonical:
+        safe = _scout_safe_name(f"{name}.dict")
         parts.append(
-            'for f in /out/*.dict; do [ -e "$f" ] || continue; '
-            'b=$(basename "$f"); [ -e "/task/seeds/$b" ] || '
-            'cp "$f" "/task/seeds/$b" 2>/dev/null || true; done'
+            f"[ -e /task/seeds/{safe} ] || cp /out/{name}.dict "
+            f"/task/seeds/{safe} 2>/dev/null || true"
         )
     parts.append("exit 0")
     cmd = docker + [
@@ -3608,13 +3605,14 @@ def provision_fuzz_dicts(
     selected = _pick_fuzz_dict(src_paths, canonical)
     if selected is None:
         selected = _pick_fuzz_dict([seeds_dir / item["file"] for item in entries], canonical)
-    if selected is None:
-        return []
-    selected_origin = "src" if selected.name in source_names else "out"
     payload = {
         "canonical_fuzzers": canonical,
-        "selected": selected.name,
-        "selected_origin": selected_origin,
+        "selected": selected.name if selected is not None else None,
+        "selected_origin": (
+            ("src" if selected.name in source_names else "out")
+            if selected is not None
+            else None
+        ),
         "dicts": entries,
         "seed_corpus": getattr(args, "seed_corpus", "on"),
         "fuzz_dict": mode,
@@ -3626,10 +3624,17 @@ def provision_fuzz_dicts(
     except OSError as exc:
         log(f"[{task.task_id}] 写入字典清单失败（继续运行）：{exc}")
     _append_fuzz_dict_brief(task_root, payload)
-    log(
-        f"[{task.task_id}] 已准备 {len(entries)} 个 fuzz 字典，选中 {selected.name}"
-        f"（{selected_origin}）-> {seeds_dir}"
-    )
+    if selected is None:
+        # 仍然落账（selected=null），便于事后排查；但不注入 TASK.md、不供 scout 使用。
+        log(
+            f"[{task.task_id}] 已准备 {len(entries)} 个 fuzz 字典，没有与 canonical "
+            f"fuzzer {', '.join(canonical) or '(unknown)'} 同名的条目；不选中"
+        )
+    else:
+        log(
+            f"[{task.task_id}] 已准备 {len(entries)} 个 fuzz 字典，选中 {selected.name}"
+            f"（{payload['selected_origin']}）-> {seeds_dir}"
+        )
     return [item["file"] for item in entries]
 
 

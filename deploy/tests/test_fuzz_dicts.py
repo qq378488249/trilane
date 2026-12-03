@@ -92,7 +92,7 @@ class ProvisionFuzzDictsTest(unittest.TestCase):
         self.assertEqual(payload["selected"], "xaac_dec_fuzzer.dict")
 
     def test_prompt_block_is_idempotent(self) -> None:
-        dict_path = self.src_dir / "xml.dict"
+        dict_path = self.src_dir / "rules_fuzzer.dict"
         dict_path.write_text('"<root>"\n', encoding="utf-8")
 
         cb.provision_fuzz_dicts(self.task, self.root, _args())
@@ -100,6 +100,35 @@ class ProvisionFuzzDictsTest(unittest.TestCase):
         text = (self.task_dir / "TASK.md").read_text(encoding="utf-8")
         self.assertEqual(text.count(cb.DICT_BRIEF_BEGIN), 1)
         self.assertEqual(text.count(cb.DICT_BRIEF_END), 1)
+
+    def test_mismatched_dict_is_not_selected(self) -> None:
+        """只有别的 harness 的字典时不得兜底选中（62183 的 encoder/decoder 反例）。"""
+        (self.src_dir / "xaac_dec_fuzzer.dict").write_text('"aac"\n', encoding="utf-8")
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["xaac_enc_fuzzer"]}), encoding="utf-8"
+        )
+
+        cb.provision_fuzz_dicts(self.task, self.root, _args())
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertIsNone(payload["selected"])
+        self.assertIsNone(payload["selected_origin"])
+        self.assertEqual([item["file"] for item in payload["dicts"]], ["xaac_dec_fuzzer.dict"])
+        text = (self.task_dir / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.DICT_BRIEF_BEGIN, text)
+
+    def test_fuzzer_suffix_is_normalized_for_selection(self) -> None:
+        (self.src_dir / "rules.dict").write_text('"rule"\n', encoding="utf-8")
+        (self.seeds_dir / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["rules_fuzzer"]}), encoding="utf-8"
+        )
+
+        cb.provision_fuzz_dicts(self.task, self.root, _args())
+        payload = json.loads(
+            (self.seeds_dir / "dicts.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["selected"], "rules.dict")
 
     def test_no_dict_means_no_prompt_block(self) -> None:
         with mock.patch.object(cb, "run") as run:
@@ -236,6 +265,25 @@ class ScoutDictTest(unittest.TestCase):
 
     def test_campaign_skips_dict_when_probe_has_no_dict_flag(self) -> None:
         calls = self._run_campaign("max_total_time=60\n")
+        campaign = calls[-1]
+        self.assertNotIn("-dict=/dict/fuzz.dict", campaign["command"])
+        targets = [target for _host, target, _mode in campaign["mounts"]]
+        self.assertNotIn("/dict/fuzz.dict", targets)
+
+    def test_campaign_skips_dict_when_no_name_match(self) -> None:
+        """没有与 canonical fuzzer 同名的字典时不挂 -dict，不做兜底。"""
+        (self.seeds_dir / "rules_fuzzer.dict").unlink()
+        (self.seeds_dir / "other_fuzzer.dict").write_text('"x"\n', encoding="utf-8")
+        (self.seeds_dir / "dicts.json").write_text(
+            json.dumps(
+                {"selected": "other_fuzzer.dict", "dicts": [{"file": "other_fuzzer.dict"}]}
+            ),
+            encoding="utf-8",
+        )
+        calls = self._run_campaign(
+            " max_total_time              0  If positive, indicates the maximal total time.\n"
+            " dict                        0  Experimental. Use the dictionary file.\n"
+        )
         campaign = calls[-1]
         self.assertNotIn("-dict=/dict/fuzz.dict", campaign["command"])
         targets = [target for _host, target, _mode in campaign["mounts"]]
