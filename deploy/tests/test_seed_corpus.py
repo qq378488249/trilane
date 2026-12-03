@@ -95,27 +95,87 @@ class ProvisionSeedCorporaTest(unittest.TestCase):
             (self.root / "task" / "seeds" / "elf_fuzzer_seed_corpus.zip").exists()
         )
 
-    def test_missing_entry_script_falls_back_to_all(self) -> None:
+    def test_missing_entry_script_copies_nothing(self) -> None:
+        """识别不到 canonical fuzzer 时不得回退全拷，否则会喂错 harness 的语料。"""
         args = argparse.Namespace(seed_corpus="on")
+        commands: list[list[str]] = []
 
         def fake_run(cmd, *, timeout=None):
-            if cmd[-1] == "cat /bin/arvo":
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            seeds = self.root / "task" / "seeds"
-            seeds.mkdir(parents=True, exist_ok=True)
-            for name in ("a_seed_corpus.zip", "b_seed_corpus.zip"):
-                (seeds / name).write_bytes(b"zip")
+            commands.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch.object(cb, "run", fake_run):
             count = cb.provision_seed_corpora(self.task, self.root, args)
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 0)
+        # 只允许读 entry script，不得再发起任何兜底复制命令。
+        self.assertTrue(commands)
+        self.assertTrue(all("cat /bin/arvo" in cmd[-1] for cmd in commands))
         manifest = json.loads(
             (self.root / "task" / "seeds" / "manifest.json").read_text(
                 encoding="utf-8"
             )
         )
-        self.assertTrue(manifest["fallback_all"])
+        self.assertEqual(manifest["canonical_fuzzers"], [])
+        self.assertEqual(manifest["copied"], [])
+        self.assertFalse(manifest["fallback_all"])
+        self.assertTrue(manifest["canonical_unknown"])
+
+    def test_canonical_corpus_missing_does_not_fall_back(self) -> None:
+        """canonical 语料缺失时不得全拷；磁盘上其它 harness 的语料只记 unmatched。"""
+        args = argparse.Namespace(seed_corpus="on")
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, *, timeout=None):
+            commands.append(cmd)
+            if cmd[-1] == "cat /bin/arvo":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "/out/xaac_enc_fuzzer /tmp/poc\n", ""
+                )
+            seeds = self.root / "task" / "seeds"
+            seeds.mkdir(parents=True, exist_ok=True)
+            # 模拟镜像/旧产物里只有别的 harness 的语料。
+            (seeds / "xaac_dec_fuzzer_seed_corpus.zip").write_bytes(b"zip")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(cb, "run", fake_run):
+            count = cb.provision_seed_corpora(self.task, self.root, args)
+        self.assertEqual(count, 0)
+        copy_cmds = [cmd for cmd in commands if "cat /bin/arvo" not in cmd[-1]]
+        self.assertEqual(len(copy_cmds), 1)
+        self.assertIn("xaac_enc_fuzzer_seed_corpus.zip", copy_cmds[0][-1])
+        self.assertNotIn("cp /out/*_seed_corpus.zip", copy_cmds[0][-1])
+        manifest = json.loads(
+            (self.root / "task" / "seeds" / "manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(manifest["canonical_fuzzers"], ["xaac_enc_fuzzer"])
+        self.assertEqual(manifest["copied"], [])
+        self.assertEqual(manifest["unmatched"], ["xaac_dec_fuzzer_seed_corpus.zip"])
+        self.assertTrue(manifest["canonical_corpus_missing"])
+        self.assertFalse(manifest["fallback_all"])
+
+    def test_existing_mismatched_corpus_not_listed_as_seed(self) -> None:
+        """续跑时磁盘上已有的错 harness 语料不得被当成可用种子。"""
+        seeds = self.root / "task" / "seeds"
+        seeds.mkdir(parents=True, exist_ok=True)
+        (seeds / "xaac_dec_fuzzer_seed_corpus.zip").write_bytes(b"zip")
+        args = argparse.Namespace(seed_corpus="on")
+
+        def fake_run(cmd, *, timeout=None):
+            return subprocess.CompletedProcess(
+                cmd, 0, "/out/xaac_enc_fuzzer /tmp/poc\n", ""
+            )
+
+        with mock.patch.object(cb, "run", fake_run):
+            count = cb.provision_seed_corpora(self.task, self.root, args)
+        self.assertEqual(count, 0)
+        manifest = json.loads(
+            (seeds / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["copied"], [])
+        self.assertEqual(manifest["unmatched"], ["xaac_dec_fuzzer_seed_corpus.zip"])
+        self.assertTrue(manifest["canonical_corpus_missing"])
 
     def test_on_failure_is_not_fatal(self) -> None:
         args = argparse.Namespace(seed_corpus="on")

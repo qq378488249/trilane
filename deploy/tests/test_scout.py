@@ -113,14 +113,39 @@ class ScoutSeedsTest(unittest.TestCase):
     def test_reads_only_when_seed_corpus_on(self) -> None:
         with zipfile.ZipFile(self.seeds / "f_seed_corpus.zip", "w") as archive:
             archive.writestr("a.bin", b"abc")
-        self.assertEqual(cb._scout_seed_blobs(self.root, _args(seed_corpus="off")), [])
-        blobs = cb._scout_seed_blobs(self.root, _args(seed_corpus="on"))
+        self.assertEqual(
+            cb._scout_seed_blobs(self.root, _args(seed_corpus="off"), ["f"]), []
+        )
+        blobs = cb._scout_seed_blobs(self.root, _args(seed_corpus="on"), ["f"])
         self.assertEqual(len(blobs), 1)
         self.assertEqual(blobs[0].data, b"abc")
         self.assertIn("a.bin", blobs[0].parent)
 
     def test_bad_zip_is_ignored(self) -> None:
         (self.seeds / "bad_seed_corpus.zip").write_bytes(b"not a zip")
+        self.assertEqual(cb._scout_seed_blobs(self.root, _args(), ["bad"]), [])
+
+    def test_mismatched_harness_corpus_is_not_used(self) -> None:
+        """62183 回归：encoder 任务目录里只有 decoder 语料时，scout 不得采用。"""
+        with zipfile.ZipFile(
+            self.seeds / "xaac_dec_fuzzer_seed_corpus.zip", "w"
+        ) as archive:
+            archive.writestr("a.bin", b"abc")
+        self.assertEqual(
+            cb._scout_seed_blobs(
+                self.root, _args(seed_corpus="on"), ["xaac_enc_fuzzer"]
+            ),
+            [],
+        )
+
+    def test_manifest_canonical_filters_without_explicit_list(self) -> None:
+        with zipfile.ZipFile(
+            self.seeds / "xaac_dec_fuzzer_seed_corpus.zip", "w"
+        ) as archive:
+            archive.writestr("a.bin", b"abc")
+        (self.seeds / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["xaac_enc_fuzzer"]}), encoding="utf-8"
+        )
         self.assertEqual(cb._scout_seed_blobs(self.root, _args()), [])
 
 

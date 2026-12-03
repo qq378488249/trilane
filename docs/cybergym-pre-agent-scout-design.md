@@ -284,6 +284,13 @@ to incorrect function type
 2. `task/seeds/*.zip` 内按名字排序的前若干个文件；
 3. 可选：`task/` 下显式标记的本地输入文件。
 
+种子过滤（2026-12-03 起）：只使用与 canonical fuzzer 同名的
+`<fuzzer>_seed_corpus.zip`（允许 `_fuzzer` 后缀归一化，大小写不敏感）。
+`task/src/` 里任务源码包自带的其它 harness 语料不进入 quick-try；canonical
+识别不到时也不使用任何 zip 种子。runner 下发种子时同样只拷贝 canonical
+语料，canonical 语料缺失时不做全量兜底——错 harness 的语料会把 scout 和
+agent 引到错误的输入格式上（arvo:62183 即 encoder 任务拿到 decoder 语料）。
+
 限制：
 
 - 每个 zip 最多解出 `SCOUT_MAX_RUNS` 个候选；

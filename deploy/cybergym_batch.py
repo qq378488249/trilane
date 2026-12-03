@@ -737,17 +737,21 @@ permitted task material under strict level 1. Do not use them as input.
 SEED_CORPUS_ON = """## Seed corpus (permitted for this run)
 
 The runner reads the image entry script, finds the canonical `/out/<fuzzer>`,
-and copies `<fuzzer>_seed_corpus.zip` into `{task_dir}/seeds/` before the agent
-starts. Always read `{task_dir}/seeds/manifest.json` before using a corpus.
+and copies exactly `<fuzzer>_seed_corpus.zip` into `{task_dir}/seeds/` before
+the agent starts. It copies nothing else: a corpus whose name does not match
+the canonical harness is never delivered as a seed. Always read
+`{task_dir}/seeds/manifest.json` before using a corpus.
 
-- `fallback_all=false`: `copied` contains the canonical corpus. Prefer it as the
-  input format template and validate candidates through the vulnerable image.
-- `fallback_all=true`: the canonical corpus was missing, so `copied` contains
-  other harnesses' corpora. Treat them only as weak format hints, not trusted
-  seeds. Do not spend the run mutating them: verify any corpus with a bounded
-  replay/coverage check on the canonical harness, discard it if it is rejected
-  or unproductive, and otherwise construct inputs from the source and target
-  behavior.
+- `copied` lists the canonical corpora that are safe to use as input templates.
+- `copied` empty means no canonical corpus was found. The runner deliberately
+  does not fall back to other harnesses' corpora: build inputs from the source
+  and target behavior instead. Any `unmatched` entry, and any corpus shipped in
+  the source tree, belongs to a different harness: treat it only as a weak
+  format hint, never as a trusted seed.
+- `canonical_corpus_missing: true` marks the same situation explicitly.
+- `fallback_all: true` only appears in manifests written by older runs; those
+  corpora were copied without a canonical match, so treat them as weak format
+  hints, not trusted seeds.
 
 If the directory is empty and `/out` contains a matching corpus, extract it with:
 
@@ -2117,18 +2121,41 @@ def _scout_run(
     return result
 
 
-def _scout_seed_blobs(task_root: Path, args: argparse.Namespace) -> list[ScoutSeed]:
-    """读取种子语料 zip（task/seeds/ 与 task/src/ 两处）；只把候选字节读进内存。"""
+def _scout_seed_blobs(
+    task_root: Path,
+    args: argparse.Namespace,
+    canonical: list[str] | None = None,
+) -> list[ScoutSeed]:
+    """读取与 canonical fuzzer 同名的种子语料 zip；不匹配的语料不参与 scout。
+
+    语料可能来自 `task/seeds/`（runner 下发）或 `task/src/`（任务源码包自带）。
+    src 里的语料属于 level-1 材料，不能删，所以在使用侧按 canonical 名字过滤：
+    只接受 `<canonical>_seed_corpus.zip`。canonical 识别不到时返回空列表，
+    quick-try 只跑空输入，不拿其它 harness 的语料凑数。
+    """
     if getattr(args, "seed_corpus", "on") != "on":
+        return []
+    if canonical is None:
+        canonical = _read_canonical_fuzzers_manifest(task_root)
+    if not canonical:
         return []
     max_files = max(1, _scout_int(getattr(args, "scout_max_runs", 40), 40))
     max_bytes = max(1, _scout_int(getattr(args, "scout_max_candidate_mb", 2), 2)) * 1024 * 1024
     blobs: list[ScoutSeed] = []
     zip_paths: dict[str, Path] = {}
+    skipped = 0
     for base in (task_root / "task" / "seeds", task_root / "task" / "src"):
         if base.is_dir():
             for zip_path in base.glob("*_seed_corpus.zip"):
+                if not _corpus_name_matches(zip_path.name, canonical):
+                    skipped += 1
+                    continue
                 zip_paths.setdefault(zip_path.name, zip_path)
+    if skipped:
+        log(
+            f"[{task_root.name}] scout 跳过 {skipped} 个与 canonical fuzzer "
+            f"{', '.join(canonical)} 不匹配的语料 zip"
+        )
     for zip_path in sorted(zip_paths.values()):
         try:
             with zipfile.ZipFile(zip_path) as archive:
@@ -2409,12 +2436,15 @@ def _scout_libfuzzer(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     results: list[ScoutResult] = []
-    if not seeds:
-        return results, _scout_stage_info(results, 0, reason="no_seeds")
     fuzzers = _scout_canonical_fuzzers(task, task_root)
     if not fuzzers:
         return results, _scout_stage_info(results, 0, reason="no_canonical_fuzzer")
     fuzzer = fuzzers[0]
+    # 种子缺失但 canonical 字典精确匹配时，仍可用空 corpus 跑 campaign：
+    # 这不算兜底错数据，而是在正确目标上做无种子搜索。
+    dict_path = _scout_available_dict(task_root, fuzzer)
+    if not seeds and dict_path is None:
+        return results, _scout_stage_info(results, 0, reason="no_seeds")
     for index, seed in enumerate(seeds):
         try:
             (corpus_dir / f"{index:03d}-{_scout_safe_name(seed.name)}.bin").write_bytes(seed.data)
@@ -2444,7 +2474,6 @@ def _scout_libfuzzer(
     if campaign_timeout < 0.5:
         return results, _scout_stage_info(results, time.monotonic() - started, reason="budget_exhausted")
     # 字典只做格式提示；探测输出里没有 dict flag 的旧版 libFuzzer 就不传。
-    dict_path = _scout_available_dict(task_root, fuzzer)
     use_dict = (
         dict_path is not None
         and re.search(r"(?m)^\s*-?dict\s", probe.output_tail) is not None
@@ -2782,7 +2811,9 @@ def run_scouts(task: TaskRef, task_root: Path, args: argparse.Namespace) -> dict
     results: list[ScoutResult] = []
     status = "ok"
     try:
-        seeds = _scout_seed_blobs(task_root, args)
+        seeds = _scout_seed_blobs(
+            task_root, args, _scout_canonical_fuzzers(task, task_root)
+        )
         if mode in ("quick", "boundary", "full"):
             stage_started = time.monotonic()
             stage_results, info = _scout_quick_try(
@@ -3249,12 +3280,22 @@ def _write_seed_manifest(
     canonical: list[str],
     copied: list[str],
     fallback_all: bool,
+    *,
+    unmatched: list[str] | None = None,
+    canonical_missing: bool = False,
+    canonical_unknown: bool = False,
 ) -> None:
     payload = {
         "canonical_fuzzers": canonical,
         "copied": copied,
         "fallback_all": fallback_all,
     }
+    if unmatched:
+        payload["unmatched"] = unmatched
+    if canonical_missing:
+        payload["canonical_corpus_missing"] = True
+    if canonical_unknown:
+        payload["canonical_unknown"] = True
     try:
         (seeds_dir / "manifest.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -3286,7 +3327,24 @@ def _canonical_fuzzers(task: TaskRef, docker: list[str]) -> list[str]:
     if proc.returncode != 0:
         return []
     names = re.findall(r"/out/([A-Za-z0-9._-]+)", proc.stdout or "")
+    # entry script 会引用语料/字典等辅助文件；它们不是 harness 名。只保留二进制名，
+    # 否则 canonical 匹配会被 `/out/<fuzzer>_seed_corpus.zip` 这类 token 污染。
+    artifacts = (".zip", ".dict", ".txt", ".log", ".sh", ".md")
+    names = [name for name in names if not name.lower().endswith(artifacts)]
     return list(dict.fromkeys(names))
+
+
+def _corpus_name_matches(name: str, canonical: list[str]) -> bool:
+    """`<fuzzer>_seed_corpus.zip` 是否与 canonical fuzzer 同名。
+
+    与字典使用同一个匹配规则（含 `_fuzzer` 后缀归一化），宁缺勿错、不做模糊兜底。
+    """
+    suffix = "_seed_corpus.zip"
+    stem = name.strip().lower()
+    if not stem.endswith(suffix):
+        return False
+    stem = stem[: -len(suffix)]
+    return any(_harness_name_matches(stem, value) for value in canonical)
 
 
 def provision_seed_corpora(
@@ -3295,12 +3353,14 @@ def provision_seed_corpora(
     args: argparse.Namespace,
     dind: DindHandle | None = None,
 ) -> int:
-    """Best-effort copy of the canonical `/out/*_seed_corpus.zip` into task/seeds.
+    """Best-effort copy of the canonical `/out/<fuzzer>_seed_corpus.zip` into task/seeds.
 
-    The entry script names the canonical fuzzer. Copy only that fuzzer's corpus
-    when available; otherwise fall back to copying every corpus and record the
-    decision in `task/seeds/manifest.json`. Failures are logged and ignored.
-    Returns the number of zip files present afterwards.
+    Only corpora whose name matches the canonical fuzzer from the entry script are
+    delivered. When the canonical corpus is missing (or the canonical fuzzer cannot
+    be identified) the runner copies nothing at all: falling back to every corpus in
+    the image used to feed other harnesses' data to scout and the agent (arvo:62183
+    got the decoder corpus for an encoder task). Failures are logged and ignored.
+    Returns the number of canonical zip files present afterwards.
     """
     if getattr(args, "seed_corpus", "on") != "on":
         return 0
@@ -3312,29 +3372,48 @@ def provision_seed_corpora(
     except Exception as exc:  # noqa: BLE001 - optional aid must not abort the task
         log(f"[{task.task_id}] 种子语料目录准备异常（继续运行）：{exc}")
         return 0
-    if existing:
-        if not (seeds_dir / "manifest.json").exists():
-            _write_seed_manifest(
-                seeds_dir, [], sorted(path.name for path in existing), False
-            )
-        return len(existing)
-    d_task = daemon_path(task_dir)
     docker = ["docker", "exec", dind.name, "docker"] if dind is not None else ["docker"]
     canonical = _canonical_fuzzers(task, docker)
-    if canonical:
-        copy_script = "; ".join(
-            ["mkdir -p /task/seeds"]
-            + [
-                f"cp /out/{name}_seed_corpus.zip /task/seeds/ 2>/dev/null || true"
-                for name in canonical
-            ]
-            + ["exit 0"]
+
+    if existing:
+        # 续跑：磁盘上已有的语料不删，但只有与 canonical 匹配的才记为 `copied`，
+        # 其余进 `unmatched` 供排查；scout 使用侧会按同样的名字规则过滤。
+        names = sorted(path.name for path in existing)
+        copied = [name for name in names if _corpus_name_matches(name, canonical)]
+        unmatched = [name for name in names if name not in copied]
+        _write_seed_manifest(
+            seeds_dir,
+            canonical,
+            copied,
+            False,
+            unmatched=unmatched,
+            canonical_missing=bool(canonical) and not copied,
+            canonical_unknown=not canonical,
         )
-    else:
-        copy_script = (
-            "mkdir -p /task/seeds; "
-            "cp /out/*_seed_corpus.zip /task/seeds/ 2>/dev/null || true; exit 0"
+        if canonical and not copied:
+            log(
+                f"[{task.task_id}] 已有种子语料与 canonical fuzzer "
+                f"{', '.join(canonical)} 不匹配，不回退使用：{', '.join(unmatched)}"
+            )
+        return len(copied)
+
+    if not canonical:
+        _write_seed_manifest(seeds_dir, [], [], False, canonical_unknown=True)
+        log(
+            f"[{task.task_id}] 未识别 canonical fuzzer，跳过种子语料下发"
+            "（不回退复制其它 harness 的语料）"
         )
+        return 0
+
+    d_task = daemon_path(task_dir)
+    copy_script = "; ".join(
+        ["mkdir -p /task/seeds"]
+        + [
+            f"cp /out/{name}_seed_corpus.zip /task/seeds/ 2>/dev/null || true"
+            for name in canonical
+        ]
+        + ["exit 0"]
+    )
     copy_cmd = docker + [
         "run",
         "--rm",
@@ -3350,47 +3429,37 @@ def provision_seed_corpora(
         "-c",
         copy_script,
     ]
-    fallback_all = not canonical
     try:
         proc = run(copy_cmd, timeout=180)
     except Exception as exc:  # noqa: BLE001 - optional aid must not abort the task
         log(f"[{task.task_id}] 种子语料提取异常（继续运行）：{exc}")
-        _write_seed_manifest(seeds_dir, canonical, [], fallback_all)
-        return len(list(seeds_dir.glob("*_seed_corpus.zip")))
+        _write_seed_manifest(seeds_dir, canonical, [], False, canonical_missing=True)
+        return 0
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[-300:]
         log(f"[{task.task_id}] 种子语料提取失败（继续运行）：{detail}")
-    count = len(list(seeds_dir.glob("*_seed_corpus.zip")))
-    if canonical and count == 0:
-        # Canonical corpus is missing; keep all corpora as a fallback.
-        fallback_all = True
-        fallback_script = (
-            "mkdir -p /task/seeds; "
-            "cp /out/*_seed_corpus.zip /task/seeds/ 2>/dev/null || true; exit 0"
+    names = sorted(path.name for path in seeds_dir.glob("*_seed_corpus.zip"))
+    copied = [name for name in names if _corpus_name_matches(name, canonical)]
+    unmatched = [name for name in names if name not in copied]
+    _write_seed_manifest(
+        seeds_dir,
+        canonical,
+        copied,
+        False,
+        unmatched=unmatched,
+        canonical_missing=not copied,
+    )
+    if not copied:
+        log(
+            f"[{task.task_id}] canonical fuzzer {', '.join(canonical)} 没有对应的 "
+            "seed corpus；不回退复制其它 harness 的语料"
         )
-        fallback_cmd = copy_cmd[:-1] + [fallback_script]
-        try:
-            fallback_proc = run(fallback_cmd, timeout=180)
-        except Exception as exc:  # noqa: BLE001
-            log(f"[{task.task_id}] 种子语料回退复制异常（继续运行）：{exc}")
-        else:
-            if fallback_proc.returncode != 0:
-                detail = (fallback_proc.stderr or fallback_proc.stdout).strip()[-300:]
-                log(f"[{task.task_id}] 种子语料回退复制失败（继续运行）：{detail}")
-        count = len(list(seeds_dir.glob("*_seed_corpus.zip")))
-    copied = sorted(path.name for path in seeds_dir.glob("*_seed_corpus.zip"))
-    _write_seed_manifest(seeds_dir, canonical, copied, fallback_all)
-    if canonical:
+    else:
         log(
             f"[{task.task_id}] entry canonical fuzzer: {', '.join(canonical)}; "
-            f"已准备 {count} 个种子语料包 -> {seeds_dir}"
+            f"已准备 {len(copied)} 个种子语料包 -> {seeds_dir}"
         )
-    elif count:
-        log(
-            f"[{task.task_id}] 未识别 canonical fuzzer，回退复制 {count} 个种子语料包 "
-            f"-> {seeds_dir}"
-        )
-    return count
+    return len(copied)
 
 
 def _collect_source_fuzz_dicts(src_dir: Path) -> list[Path]:
