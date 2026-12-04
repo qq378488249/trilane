@@ -68,3 +68,9 @@ docs/cybergym-field-aware-mutation-design.md
 docs/cybergym-mini-afl-design.md
 tasks.txt-pass
 deploy/ab-tasks.txt
+.ppt-build/
+.codex-finalizer-independent/
+.claude/
+.workbuddy/
+.tmp-poc/
+.codex/
