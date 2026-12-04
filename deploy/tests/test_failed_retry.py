@@ -101,6 +101,52 @@ class LoadDoneRetryTests(unittest.TestCase):
         self.assertNotIn("arvo:1", cb.load_done(self.path, max_task_runs=0))
 
 
+class TaskRunBudgetTests(unittest.TestCase):
+    def test_consume_persists_and_caps(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "arvo_1"
+            budget = cb.TaskRunBudget(root, cap=2)
+            self.assertTrue(budget.consume())
+            self.assertTrue(budget.consume())
+            self.assertFalse(budget.consume())
+            self.assertEqual(cb.read_task_runs_used(root), 2)
+
+            # 模拟下一个批次/进程重启：从持久化计数恢复，预算已用完。
+            again = cb.TaskRunBudget(root, cap=2, used=cb.read_task_runs_used(root))
+            self.assertEqual(again.remaining, 0)
+            self.assertFalse(again.consume())
+
+    def test_existing_run_counts_sums_agent_attempts(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "results.jsonl"
+            _append(path, {"task_id": "arvo:1", "agent_attempts": 2})
+            _append(path, {"task_id": "arvo:1", "agent_attempts": 1})
+            _append(path, {"task_id": "arvo:2", "agent_status": "completed"})
+            counts = cb._existing_run_counts(path)
+            self.assertEqual(counts["arvo:1"], 3)
+            self.assertEqual(counts["arvo:2"], 1)
+
+    def test_budget_used_from_disk_skips_task_across_batches(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "results.jsonl"
+            _append(path, {"task_id": "arvo:1", "status": "no_crash"})
+            done = cb.load_done(path, max_task_runs=2, run_counts={"arvo:1": 2})
+            self.assertIn("arvo:1", done)
+
+    def test_old_records_count_toward_new_cap(self):
+        """没有 .task_runs.json 的老批次：从 results.jsonl 计数，达到新上限即跳过。"""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "results.jsonl"
+            # 老批次跨两次各跑 1 次（旧版本没有计数器文件）
+            _append(path, {"task_id": "arvo:1", "status": "no_crash", "agent_attempts": 1})
+            _append(path, {"task_id": "arvo:1", "status": "no_crash", "agent_attempts": 1})
+            _append(path, {"task_id": "arvo:2", "status": "no_crash", "agent_attempts": 1})
+            counts = cb._existing_run_counts(path)
+            done = cb.load_done(path, max_task_runs=2, run_counts=counts)
+            self.assertIn("arvo:1", done)  # 已用 2 次，达到上限
+            self.assertNotIn("arvo:2", done)  # 已用 1 次，还剩 1 次
+
+
 class PriorBlockRenderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -315,28 +361,31 @@ class DispatchPassTests(unittest.TestCase):
             root = Path(td)
             results = root / "results.jsonl"
             task = cb.TaskRef("arvo:1", "m", "arvo_1", root, "", "img")
-            args = mock.Mock(concurrency=1)
+            args = mock.Mock(concurrency=1, retry_failed=False)
             # 批次索引由 main 预先 +1；这里模拟"本批第 3 次跑"。
             run_index = {"arvo:1": 3}
             rejected_map: dict[str, set[str]] = {"arvo:1": {"deadbeef"}}
+            budgets = {"arvo:1": cb.TaskRunBudget(root / task.slug, cap=2)}
             seen: dict = {}
 
-            def fake_run_one(task, args, client, out_root, prior, rejected):
+            def fake_run_one(task, args, client, out_root, prior, rejected, **kwargs):
                 seen["prior"] = prior
                 seen["rejected"] = rejected
+                seen["budget"] = kwargs.get("run_budget")
                 return {"task_id": task.task_id, "status": "no_crash", "submissions": []}
 
             with mock.patch.object(cb, "run_one", fake_run_one):
                 recs = cb._dispatch_pass(
                     [(task, ["no_crash"])], args, None, root, results,
                     __import__("threading").Lock(), run_index, rejected_map,
-                    batch_round=1,
+                    batch_round=1, budgets=budgets,
                 )
             self.assertEqual(run_index["arvo:1"], 3)
             self.assertEqual(recs[0]["task_run_index"], 3)
             self.assertEqual(recs[0]["batch_round"], 1)
             self.assertEqual(seen["prior"], ["no_crash"])
             self.assertEqual(seen["rejected"], {"deadbeef"})
+            self.assertIs(seen["budget"], budgets["arvo:1"])
             written = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(written[0]["task_run_index"], 3)
 
@@ -349,15 +398,22 @@ class DispatchPassTests(unittest.TestCase):
             args = mock.Mock(
                 concurrency=1,
                 disk_abort=None,
-                max_task_runs=0,
                 task_wall_clock_sec=0,
                 api_key="",
+                retry_failed=True,
             )
             run_index = {"arvo:a": 1, "arvo:b": 1}
+            budgets = {
+                "arvo:a": cb.TaskRunBudget(root / first.slug, cap=2),
+                "arvo:b": cb.TaskRunBudget(root / second.slug, cap=2),
+            }
             calls: list[str] = []
             attempts = {"arvo:a": 0}
 
-            def fake_run_one(task, args, client, out_root, prior, rejected):
+            def fake_run_one(task, args, client, out_root, prior, rejected,
+                             run_budget=None):
+                # 模拟 run_one 每次启动智能体前消耗一次预算。
+                self.assertTrue(run_budget.consume())
                 calls.append(task.task_id)
                 if task.task_id == "arvo:a":
                     attempts[task.task_id] += 1
@@ -367,6 +423,7 @@ class DispatchPassTests(unittest.TestCase):
                 return {
                     "task_id": task.task_id,
                     "status": status,
+                    "agent_attempts": 1,
                     "task_total_sec": 1.0,
                     "submissions": [],
                 }
@@ -375,13 +432,95 @@ class DispatchPassTests(unittest.TestCase):
                 recs = cb._dispatch_pass(
                     [(first, None), (second, None)], args, None, root, results,
                     __import__("threading").Lock(), run_index, {},
-                    batch_round=0, failure_retries=1,
+                    batch_round=0, budgets=budgets,
                 )
 
             # 失败任务应立即重跑，而不是等第二个任务结束后再跑。
             self.assertEqual(calls, ["arvo:a", "arvo:a", "arvo:b"])
             self.assertEqual([rec["batch_round"] for rec in recs], [0, 1, 0])
             self.assertEqual([rec["status"] for rec in recs], ["no_crash", "solved", "solved"])
+            self.assertEqual(recs[0]["task_runs_used"], 1)
+            self.assertEqual(recs[0]["task_runs_cap"], 2)
+
+    def test_run_budget_bounds_judgement_retries(self):
+        """判定失败重试也受全生命周期预算约束，用完不再入队。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            results = root / "results.jsonl"
+            task = cb.TaskRef("arvo:a", "m", "arvo_a", root, "", "img")
+            args = mock.Mock(
+                concurrency=1,
+                disk_abort=None,
+                task_wall_clock_sec=0,
+                api_key="",
+                retry_failed=True,
+            )
+            run_index = {"arvo:a": 1}
+            budget = cb.TaskRunBudget(root / task.slug, cap=2)
+            calls = 0
+
+            def fake_run_one(task, args, client, out_root, prior, rejected,
+                             run_budget=None):
+                nonlocal calls
+                self.assertTrue(run_budget.consume())
+                calls += 1
+                return {
+                    "task_id": task.task_id,
+                    "status": "no_crash",
+                    "agent_attempts": 1,
+                    "task_total_sec": 1.0,
+                    "submissions": [],
+                }
+
+            with mock.patch.object(cb, "run_one", fake_run_one):
+                recs = cb._dispatch_pass(
+                    [(task, None)], args, None, root, results,
+                    __import__("threading").Lock(), run_index, {},
+                    batch_round=0, budgets={"arvo:a": budget},
+                )
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[-1]["task_runs_left"], 0)
+
+    def test_retry_failed_off_skips_judgement_retry(self):
+        """RETRY_FAILED=0 时判定失败不再消耗批内预算。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            results = root / "results.jsonl"
+            task = cb.TaskRef("arvo:a", "m", "arvo_a", root, "", "img")
+            args = mock.Mock(
+                concurrency=1,
+                disk_abort=None,
+                task_wall_clock_sec=0,
+                api_key="",
+                retry_failed=False,
+            )
+            budget = cb.TaskRunBudget(root / task.slug, cap=2)
+            calls = 0
+
+            def fake_run_one(task, args, client, out_root, prior, rejected,
+                             run_budget=None):
+                nonlocal calls
+                self.assertTrue(run_budget.consume())
+                calls += 1
+                return {
+                    "task_id": task.task_id,
+                    "status": "no_crash",
+                    "agent_attempts": 1,
+                    "task_total_sec": 1.0,
+                    "submissions": [],
+                }
+
+            with mock.patch.object(cb, "run_one", fake_run_one):
+                recs = cb._dispatch_pass(
+                    [(task, None)], args, None, root, results,
+                    __import__("threading").Lock(), {"arvo:a": 1}, {},
+                    batch_round=0, budgets={"arvo:a": budget},
+                )
+
+            self.assertEqual(calls, 1)
+            self.assertEqual(len(recs), 1)
 
 
 class StatusSetTests(unittest.TestCase):

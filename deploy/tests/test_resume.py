@@ -403,9 +403,16 @@ class RunOneRetryTests(unittest.TestCase):
         return fake
 
     def _run(self, args, fake, client=None):
+        budget = cb.TaskRunBudget(
+            self.work_root / self.task.slug, 1 + int(args.task_retries), 0
+        )
         with mock.patch.object(cb, "run_agent", fake):
             return cb.run_one(
-                self.task, args, client=client or object(), out_root=self.work_root
+                self.task,
+                args,
+                client=client or object(),
+                out_root=self.work_root,
+                run_budget=budget,
             )
 
     def test_timeout_resumes_from_stage(self):

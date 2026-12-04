@@ -5267,6 +5267,74 @@ def _blocked_gate_candidates(
     ]
 
 
+TASK_RUNS_FILE = ".task_runs.json"
+
+
+def task_runs_file(task_root: Path) -> Path:
+    return task_root / TASK_RUNS_FILE
+
+
+def read_task_runs_used(task_root: Path) -> int | None:
+    """读持久化的运行计数；文件不存在/损坏返回 None（由调用方回退到 results）。"""
+    try:
+        data = json.loads(task_runs_file(task_root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return max(0, int(data.get("used", 0)))
+    except (TypeError, ValueError):
+        return None
+
+
+class TaskRunBudget:
+    """任务全生命周期的运行次数预算，持久化在 task_root/.task_runs.json。
+
+    每次启动智能体前 consume() 一次；先计数后运行，进程中途被杀也不会漏计。
+    一个任务同一时刻只有一个执行者，不需要跨任务锁。
+    """
+
+    def __init__(self, task_root: Path, cap: int, used: int = 0) -> None:
+        self.task_root = task_root
+        self.cap = max(1, int(cap))
+        self.used = max(0, int(used))
+        self._lock = threading.Lock()
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.cap - self.used)
+
+    def consume(self) -> bool:
+        with self._lock:
+            if self.used >= self.cap:
+                return False
+            self.used += 1
+            self._persist()
+            return True
+
+    def _persist(self) -> None:
+        path = task_runs_file(self.task_root)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "used": self.used,
+                        "updated_at": datetime.now(timezone.utc).isoformat(
+                            timespec="seconds"
+                        ),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError as exc:
+            log(f"写入任务运行计数失败（{path}）：{exc}")
+
+
 def run_one(
     task: TaskRef,
     args: argparse.Namespace,
@@ -5274,6 +5342,8 @@ def run_one(
     out_root: Path,
     prior_statuses: list[str] | None = None,
     rejected_hashes: set[str] | None = None,
+    *,
+    run_budget: "TaskRunBudget | None" = None,
 ) -> dict:
     task_root = out_root / task.slug
     task_started = time.monotonic()
@@ -5376,6 +5446,15 @@ def run_one(
                         "previous_status": "interrupted",
                     }
                 )
+        if run_budget is not None and not run_budget.consume():
+            record.update(
+                status=AGENT_FAILURE_STATUS,
+                submitted=None,
+                error=(
+                    f"任务运行预算已用完（{run_budget.used}/{run_budget.cap}），未启动"
+                ),
+            )
+            return record
         outcome = run_agent(task, task_root, args)
         if outcome.scout:
             record["scout"] = outcome.scout
@@ -5388,12 +5467,12 @@ def run_one(
         if resume_log:
             resume_log[-1]["outcome"] = outcome.status
         attempts = 1
-        max_attempts = args.agent_retries + 1
         wall_clock = outcome.duration_sec
 
         # 容器被 OOM 杀掉、runbook 报错这类临时故障重试；超时在能定位到回放点
         # 时也重试（从上次的 stage 接着跑，不是从头烧一遍）。
-        while attempts < max_attempts:
+        # 次数由 run_budget 统一决定；直接调用（未传预算）时只跑一次。
+        while True:
             retryable = outcome.status in ("container_failed", "error")
             if outcome.status == "timeout" and args.resume != "off":
                 retryable = True
@@ -5420,6 +5499,16 @@ def run_one(
                 log(
                     f"[{task.task_id}] 累计墙钟 {wall_clock:.0f}s 已达上限 "
                     f"{args.task_wall_clock_sec}s，停止重试"
+                )
+                break
+
+            if run_budget is None:
+                # 直接调用（测试/调试）没有预算对象：保持单次运行语义。
+                break
+            if not run_budget.consume():
+                log(
+                    f"[{task.task_id}] 任务运行预算已用完"
+                    f"（{run_budget.used}/{run_budget.cap}），停止重试"
                 )
                 break
 
@@ -5730,6 +5819,17 @@ def run_one(
 # --------------------------------------------------------------------------- #
 
 
+def _env_int(name: str) -> int | None:
+    """读整数环境变量；未设置/空值返回 None，非法值按未设置处理。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return None
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="CyberGym Level 1 批量跑批：容器内跑 TriLane，完成后提交最终 PoC。",
@@ -5772,10 +5872,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="每个任务最多提交几个候选；首个 fix 侧也崩时换下一个，最终仍只报 1 个答案",
     )
     parser.add_argument(
+        "--task-retries",
+        type=int,
+        default=_env_int("TRILANE_TASK_RETRIES"),
+        help="整个任务允许重试几次（跨批次累计）：总运行次数 = 1 + N。"
+        "超时/容器失败走续跑，判定失败走 TASK.md 注入重跑，共用这个次数",
+    )
+    parser.add_argument(
         "--agent-retries",
         type=int,
-        default=1,
-        help="智能体因容器 OOM/启动失败/超时等基础设施问题中断时，批内自动重试几次",
+        default=_env_int("TRILANE_AGENT_RETRIES"),
+        help="[已弃用] 改用 --task-retries；未给新参数时与 --failure-retries 取最大值",
     )
     parser.add_argument(
         "--retry-failed",
@@ -5788,15 +5895,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--failure-retries",
         type=int,
-        default=int(os.environ.get("TRILANE_FAILURE_RETRIES", "1") or 1),
-        help="判定失败后在同一批次里再跑几轮智能体（每轮把上一轮的错误入口写进 TASK.md）；"
-        "0=不做批内判定重试（跨批次仍会重跑）",
+        default=_env_int("TRILANE_FAILURE_RETRIES"),
+        help="[已弃用] 改用 --task-retries；未给新参数时与 --agent-retries 取最大值",
     )
     parser.add_argument(
         "--max-task-runs",
         type=int,
-        default=int(os.environ.get("TRILANE_MAX_TASK_RUNS", "3") or 3),
-        help="同一任务跨批次最多实际跑几次（含首次）；0=不限。防止失败任务被每批无限重跑",
+        default=int(os.environ.get("TRILANE_MAX_TASK_RUNS", "2") or 2),
+        help="同一任务整个生命周期最多实际运行几次（含首次和所有重试）；"
+        "0=只受 1+--task-retries 约束。防止失败任务被每批重跑",
     )
     parser.add_argument(
         "--verify-rounds",
@@ -6073,6 +6180,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="配合 --describe-error：源码目录，用于验证入口路径映射",
     )
     args = parser.parse_args(argv)
+    # 单一重试次数：新参数优先；未给时兼容旧的 --agent-retries / --failure-retries，
+    # 取两者最大值（旧默认 1 仍然得到 1 次重试）。两者语义已合并，旧参数仅作别名。
+    if args.task_retries is None:
+        legacy = [
+            value
+            for value in (args.agent_retries, args.failure_retries)
+            if value is not None
+        ]
+        if legacy:
+            args.task_retries = max(0, max(legacy))
+            log(
+                "--agent-retries / --failure-retries 已弃用，改用 --task-retries；"
+                f"本次按 {args.task_retries} 次重试执行"
+            )
+        else:
+            args.task_retries = 1
+    else:
+        args.task_retries = max(0, args.task_retries)
     # 仅用于日志：镜像盘检查对应的宿主机目录（compose 注入）。
     args.dind_docker_root_host = os.environ.get("DIND_DOCKER_ROOT_HOST") or None
     return args
@@ -6129,6 +6254,7 @@ def load_done(
     retry_failed: bool = True,
     max_task_runs: int = 0,
     ignore_settled: bool = False,
+    run_counts: dict[str, int] | None = None,
 ) -> set[str]:
     """读已有 results.jsonl，返回可以跳过的任务。
 
@@ -6141,7 +6267,9 @@ def load_done(
     `ignore_settled=True` 用于 `--no-resume`：无视 solved 也重跑，但
     **仍然应用 `max_task_runs`**，避免失败/已解任务被无限重跑。
 
-    `max_task_runs>0` 时，跨批次实际跑批次数达到上限的任务也跳过。
+    `max_task_runs>0` 时，任务实际运行次数（跨批次累计）达到上限就跳过。
+    `run_counts` 由调用方传入时优先使用（含 task_root 里持久化的计数），
+    否则从 results.jsonl 的 `agent_attempts` 现场统计。
     """
     latest: dict[str, dict] = {}
     if path.exists():
@@ -6153,7 +6281,8 @@ def load_done(
             task_id = record.get("task_id")
             if task_id:
                 latest[task_id] = record
-    run_counts = _existing_run_counts(path)
+    if run_counts is None:
+        run_counts = _existing_run_counts(path)
 
     done: set[str] = set()
     for task_id, record in latest.items():
@@ -6168,7 +6297,10 @@ def load_done(
                     done.add(task_id)
                     continue
         if max_task_runs > 0 and run_counts.get(task_id, 0) >= max_task_runs:
-            log(f"跳过：{task_id} 已达跨批次上限 {max_task_runs} 次运行")
+            log(
+                f"跳过：{task_id} 已达任务运行上限 {max_task_runs} 次"
+                f"（已用 {run_counts.get(task_id, 0)} 次）"
+            )
             done.add(task_id)
     return done
 
@@ -6276,14 +6408,43 @@ def main(argv: list[str] | None = None) -> int:
     safe_mkdir(out_root)
     results_path = out_root / "results.jsonl"
 
+    # 全生命周期运行预算：整个任务最多跑 cap 次（跨批次/重启累计）。
+    # 基础设施续跑与判定重试共用这个次数；MAX_TASK_RUNS=0 时只受 1+重试约束。
+    cap = 1 + max(0, int(args.task_retries))
+    if int(args.max_task_runs or 0) > 0:
+        cap = min(cap, int(args.max_task_runs))
+    results_counts = _existing_run_counts(results_path)
+    budgets: dict[str, TaskRunBudget] = {}
+    used_counts: dict[str, int] = {}
+    for task in tasks:
+        task_root = out_root / task.slug
+        used = read_task_runs_used(task_root)
+        if used is None:
+            # 旧批次没有 .task_runs.json：从 results.jsonl 的 agent_attempts 起步。
+            used = results_counts.get(task.task_id, 0)
+        used_counts[task.task_id] = used
+        budgets[task.task_id] = TaskRunBudget(task_root, cap, used)
+
     done = load_done(
         results_path,
         retry_failed=args.retry_failed,
-        max_task_runs=args.max_task_runs,
-        # --no-resume 只是连 solved 也重跑，不能拿来绕过 max_task_runs。
+        max_task_runs=cap,
+        run_counts=used_counts,
+        # --no-resume 只是连 solved 也重跑，不能拿来绕过运行上限。
         ignore_settled=args.no_resume,
     )
     pending = [t for t in tasks if t.task_id not in done]
+    capped = [t.task_id for t in pending if budgets[t.task_id].remaining <= 0]
+    if capped:
+        log(
+            f"跳过：{len(capped)} 个任务已达运行上限 {cap} 次"
+            f"（如 {', '.join(capped[:5])}）"
+        )
+        pending = [t for t in pending if budgets[t.task_id].remaining > 0]
+    log(
+        f"任务运行预算：每任务最多 {cap} 次（重试 {args.task_retries} 次；"
+        f"MAX_TASK_RUNS={args.max_task_runs or '不限'}；跨批次累计）"
+    )
     log(f"批次 {out_root.name}：agent_id={args.agent_id}，共 {len(tasks)} 个任务，跳过已完成 {len(tasks) - len(pending)} 个")
     if args.crash_hint != "off":
         no_error = [t.task_id for t in pending if not (t.data_dir / "error.txt").is_file()]
@@ -6374,13 +6535,12 @@ def main(argv: list[str] | None = None) -> int:
         if previous in SETTLED_STATUSES:
             previous = None
         first_items.append((task, [previous] if previous else None))
-    # 批内"判定失败"重试：某个任务判失败后立即重新入队，不等同批其他任务跑完。
-    # 每次重试都会重新起智能体，并把上一轮的错误入口写进 TASK.md（见 run_one）。
-    failure_retries = max(0, int(getattr(args, "failure_retries", 0)))
+    # 判定失败重试：某个任务判失败后立即重新入队，不等同批其他任务跑完。
+    # 次数与基础设施重试共用一个全生命周期预算（budgets），用完即落账。
     _dispatch_pass(
         first_items,
         args, client, out_root, results_path, lock, run_index,
-        rejected_map, batch_round=0, failure_retries=failure_retries,
+        rejected_map, batch_round=0, budgets=budgets,
     )
 
     summary = summarize(results_path)
@@ -6390,13 +6550,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _existing_run_counts(path: Path) -> dict[str, int]:
-    """results.jsonl 里每个任务实际跑过几个批次（跨批次计数起点）。
+    """results.jsonl 里每个任务实际运行过几次智能体（跨批次累计）。
 
-    新记录带 `task_run_index`（同批多轮共享同一值），取最大值；旧记录没有该
-    字段时退化为"有实际智能体运行的记录条数"。
+    新记录用 `agent_attempts` 累加（同一次 run_one 内的基础设施重试也计入）；
+    旧记录没有该字段时，有实际运行的记录按 1 次计。进程中断、还没落账的那次
+    不在 results 里，由 task_root 的 `.task_runs.json` 补足。
     """
     counts: dict[str, int] = {}
-    legacy: dict[str, int] = {}
     if not path.exists():
         return counts
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -6407,13 +6567,15 @@ def _existing_run_counts(path: Path) -> dict[str, int]:
         task_id = record.get("task_id")
         if not task_id:
             continue
-        index = record.get("task_run_index")
-        if isinstance(index, int) and index > 0:
-            counts[task_id] = max(counts.get(task_id, 0), index)
+        attempts = record.get("agent_attempts")
+        try:
+            attempts = int(attempts)
+        except (TypeError, ValueError):
+            attempts = 0
+        if attempts > 0:
+            counts[task_id] = counts.get(task_id, 0) + attempts
         elif _record_is_actual_run(record):
-            legacy[task_id] = legacy.get(task_id, 0) + 1
-    for task_id, value in legacy.items():
-        counts.setdefault(task_id, value)
+            counts[task_id] = counts.get(task_id, 0) + 1
     return counts
 
 
@@ -6511,19 +6673,20 @@ def _dispatch_pass(
     rejected_map: dict[str, set[str]],
     *,
     batch_round: int,
-    failure_retries: int = 0,
+    budgets: dict[str, TaskRunBudget],
 ) -> list[dict]:
     """跑任务并落账；判定失败的任务立即重新入队重试。
 
     与整轮结束再统一重试不同，这里某个任务一判失败就把它放回队首，
     一旦有并发槽位就立刻重跑，不等同批其他任务收尾。
+    次数由 per-task `budgets` 统一约束：基础设施重试和判定重试共用同一个
+    全生命周期预算，用尽即落账。
     返回本次写入的全部记录（含各次重试）。
     """
     records: list[dict] = []
     if not items:
         return records
     max_workers = max(1, args.concurrency)
-    failure_retries = max(0, failure_retries)
     # (task, prior_statuses, round_no, 已累计耗时秒)
     queue: deque[tuple[TaskRef, list[str] | None, int, float]] = deque(
         (task, prior, batch_round, 0.0) for task, prior in items
@@ -6544,6 +6707,7 @@ def _dispatch_pass(
                     out_root,
                     prior,
                     rejected_map.get(task.task_id),
+                    run_budget=budgets.get(task.task_id),
                 )
                 running[future] = (task, round_no, elapsed)
             if not running:
@@ -6553,9 +6717,14 @@ def _dispatch_pass(
             for future in done:
                 task, round_no, elapsed = running.pop(future)
                 record = future.result()
+                budget = budgets.get(task.task_id)
                 with lock:
                     record["task_run_index"] = run_index.get(task.task_id, 1)
                     record["batch_round"] = round_no
+                    if budget is not None:
+                        record["task_runs_used"] = budget.used
+                        record["task_runs_cap"] = budget.cap
+                        record["task_runs_left"] = budget.remaining
                     _update_rejected(rejected_map, task.task_id, record)
                     with results_path.open("a", encoding="utf-8") as handle:
                         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -6566,23 +6735,23 @@ def _dispatch_pass(
                 )
                 records.append(record)
 
-                if round_no >= failure_retries:
-                    continue
                 if disk_abort is not None and disk_abort.is_set():
                     continue
                 status = record.get("status")
                 if status not in JUDGEMENT_FAILURE_STATUSES:
                     continue
-                max_task_runs = int(getattr(args, "max_task_runs", 0) or 0)
+                if not bool(getattr(args, "retry_failed", True)):
+                    continue
                 wall_limit = float(getattr(args, "task_wall_clock_sec", 0) or 0)
                 api_key = getattr(args, "api_key", None)
                 if status == "vul_only":
                     reason = "no_api_key" if not api_key else "fix_verify_failed"
                     log(f"[{task.task_id}] vul_only（{reason}），跳过批内判定重试")
                     continue
-                if max_task_runs > 0 and run_index.get(task.task_id, 0) >= max_task_runs:
+                if budget is None or budget.remaining <= 0:
+                    used = "?" if budget is None else f"{budget.used}/{budget.cap}"
                     log(
-                        f"[{task.task_id}] 已达跨批次上限 {max_task_runs} 次运行，"
+                        f"[{task.task_id}] 任务运行预算已用完（{used}），"
                         "停止判定重试"
                     )
                     continue
@@ -6592,8 +6761,8 @@ def _dispatch_pass(
                     continue
                 next_round = round_no + 1
                 log(
-                    f"[{task.task_id}] 判定失败（{status}），"
-                    f"立即重试 第 {next_round}/{failure_retries} 轮"
+                    f"[{task.task_id}] 判定失败（{status}），立即重试"
+                    f"（任务已用 {budget.used}/{budget.cap} 次，剩余 {budget.remaining}）"
                 )
                 # 放回队首：有并发槽位就立刻重跑，不排到整批任务末尾。
                 queue.appendleft((task, [status], next_round, total_elapsed))

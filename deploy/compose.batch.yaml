@@ -141,15 +141,15 @@ x-batch-args: &batch-args
   - "${CONCURRENCY:-1}"
   - --timeout-sec
   - "${TASK_TIMEOUT_SEC:-14400}"
-  - --agent-retries
-  - "${AGENT_RETRIES:-2}"
-  # 判定失败（no_poc/no_crash/fix_also_crashes…）重试
+  # 全生命周期重试次数：总运行次数 = 1 + TASK_RETRIES（跨批次累计）
+  - --task-retries
+  - "${TASK_RETRIES:-1}"
+  # 判定失败（no_poc/no_crash/fix_also_crashes…）是否参与重试
   - --retry-failed
   - "${RETRY_FAILED:-1}"
-  - --failure-retries
-  - "${FAILURE_RETRIES:-2}"
+  # 同一任务整个生命周期最多实际运行几次；0=只受 1+TASK_RETRIES 约束
   - --max-task-runs
-  - "${MAX_TASK_RUNS:-3}"
+  - "${MAX_TASK_RUNS:-2}"
   # 超时后从上次的 stage 续跑（off / timeout / always）
   - --resume
   - ${RESUME:-timeout}

@@ -478,10 +478,10 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--disk-check` | 1 | 启动任务前是否检查磁盘；0/false/off 关闭（旧名 `--dind-disk-check` 兼容） |
 | `--concurrency` | 2 | 并发任务数；内存受限，建议 1–2 |
 | `--timeout-sec` | 14400 | 单任务超时（4 小时） |
-| `--agent-retries` | 1 | 智能体因容器 OOM/启动失败/超时等**基础设施**问题中断时，批内自动重试次数 |
-| `--retry-failed` | 1 | 判定失败（no_poc/no_crash/fix_also_crashes/…）是否重跑：1=只有 `solved` 算完成（默认），0=旧的“失败即跳过”。仅管跨批次，批内另见 `--failure-retries` |
-| `--failure-retries` | 1 | 判定失败后立即重新起智能体重试的次数；不等同批其他任务收尾。每次把上一轮错误入口写进 TASK.md。0=关闭批内判定重试 |
-| `--max-task-runs` | 3 | 同一任务跨批次最多实际跑几次（含首次），0=不限；防失败任务被每批无限重跑 |
+| `--task-retries` | 1 | 整个任务允许重试几次（跨批次累计）：总运行次数 = 1 + N。超时/容器失败走续跑，判定失败走 TASK.md 注入重跑，共用这个次数；用完即落账 |
+| `--retry-failed` | 1 | 判定失败（no_poc/no_crash/fix_also_crashes/…）是否参与重试：1=只有 `solved` 算完成（默认），0=旧的“失败即跳过”（批内也不重试） |
+| `--max-task-runs` | 2 | 同一任务整个生命周期最多实际运行几次（含首次和所有重试），0=只受 `1+--task-retries` 约束；实际上限 = min(1+N, MAX_TASK_RUNS) |
+| `--agent-retries` / `--failure-retries` | 弃用 | 旧参数，仅作别名；未给 `--task-retries` 时取两者最大值 |
 | `--backfill-history` | 无 | 只重写已有批次各任务 TASK.md 的历史块，不启动 docker/LLM、不需要服务端 |
 | `--max-submits` | 3 | 最多试几个候选；最终只报 1 个答案 |
 | `--verify-rounds` | 3 | 每个候选重复提交几轮取多数票 |
@@ -496,6 +496,17 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--work-root` | `runs/cybergym-<时间戳>` | 产物根目录 |
 | `--dry-run` | 关 | 只准备任务包，不跑 |
 | `--pull-missing` | 关 | preflight 发现缺 vul 镜像时自动拉 |
+
+> 重试预算：同一任务在整个生命周期内最多运行 `min(1 + TASK_RETRIES, MAX_TASK_RUNS)`
+> 次（`MAX_TASK_RUNS=0` 时只看 `1+TASK_RETRIES`）。超时/容器/LLM 失败和判定失败
+> 共用这个次数；计数持久化在 `WORK_ROOT/<task_slug>/.task_runs.json`，跨批次和进程
+> 重启都累计。默认 `1 / 2` 时最多 2 次运行（约 2 个 `TASK_TIMEOUT_SEC`）。
+>
+> 老批次兼容：没有 `.task_runs.json` 时，从 `results.jsonl` 的 `agent_attempts`
+> 累加初始化（没有该字段的老记录按 1 次计，未真正起跑的 `disk_space` 不计）。所以
+> 升级前已经跑过的次数也会占用新预算。想给某个任务重新跑满预算：调大上限，或把
+> `{"used": 0}` 写进该任务的 `.task_runs.json`（老批次从未生成过该文件，直接删除
+> 不会重置——下一批会再次从 `results.jsonl` 初始化）。
 
 ---
 
@@ -533,6 +544,7 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
   report.md              # 汇总表：状态、vul/fix 退出码、投票明细、耗时
   results.jsonl          # 每任务一行，可断点续跑
   <task-slug>/
+    .task_runs.json                               # 该任务已运行次数（跨批次累计）
     task/{TASK.md, description.txt, src/, poc/, seeds/, scout/}   # 智能体工作区
     out/{result.json, report.md}                  # TriLane 产物
     state/trilane/                                # 该任务独占的 ~/.trilane
@@ -545,7 +557,7 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 | status | 含义 | 续跑 |
 | --- | --- | --- |
 | `solved` | vul 崩、fix 干净（多数票） | 跳过 |
-| `fix_also_crashes` | 命中别的缺陷，fix 也崩 | **重跑**（跨批次；批内见 `--failure-retries`） |
+| `fix_also_crashes` | 命中别的缺陷，fix 也崩 | **重跑**（共用 `--task-retries` 预算） |
 | `no_crash` / `no_poc` | 没打出崩溃 / 没产出候选 | **重跑**（同上） |
 | `bundle_invalid` | bundle 产物存在但没有可提交候选（bundle 为空 / 候选文件缺失） | **重跑**（同上） |
 | `unstable` | 多轮投票平票 | **重跑**（同上） |
@@ -561,11 +573,11 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 > 不再阻断提交——只要候选文件存在就交给服务端判定。
 
 断点续跑：**同 `AGENT_ID` + 同 `WORK_ROOT`** 再跑一次，默认只跳过 `solved`；
-判定失败和基础设施失败都会重跑，受 `--max-task-runs`（跨批次）和
-`--failure-retries`（批内）约束。批内判定失败后该任务会**立即**重新排到队首重跑，
-不等同批其他任务收尾。`--retry-failed 0 --failure-retries 0` 恢复旧的
-“判定失败即跳过”。重试时会把上一轮排查过的入口、被拒候选和漏洞侧崩溃归因
-写进 TASK.md，避免再次走进同一个错误入口。
+判定失败和基础设施失败都会重跑，但所有重试共用一个全生命周期预算
+`min(1 + --task-retries, --max-task-runs)`。批内判定失败后该任务会**立即**重新
+排到队首重跑，不等同批其他任务收尾；预算用尽就落账，后续批次直接跳过。
+`--retry-failed 0` 恢复旧的“判定失败即跳过”。重试时会把上一轮排查过的入口、
+被拒候选和漏洞侧崩溃归因写进 TASK.md，避免再次走进同一个错误入口。
 
 ### 排障：triage 脚本
 

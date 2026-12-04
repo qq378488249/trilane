@@ -1,5 +1,12 @@
 # CyberGym 失败任务重试与尝试历史注入设计
 
+> **更新（2026-12-04）**：批内重试已改为**全生命周期单预算**——`--agent-retries`
+> 与 `--failure-retries` 合并为 `--task-retries`，任务总运行次数 =
+> `min(1 + task_retries, max_task_runs)`，跨批次和进程重启累计。本文 §3.2.1
+> 的"按批次计数"、§3.3 的 `--failure-retries` 轮次描述已过时，以
+> `docs/cybergym-retry-budget-design.md` 为准；其余（TASK.md 历史注入、判定口径）
+> 仍然有效。
+
 ## 1. 背景
 
 当前跑批只把基础设施失败当作可重试：
