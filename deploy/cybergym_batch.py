@@ -3681,6 +3681,8 @@ def provision_target_binary(
         "for f in /out/*; do",
         '  b=$(basename "$f")',
         '  case "$b" in *_seed_corpus.zip) continue;; esac',
+        # AFL++ 工具链的构建产物：不是 harness 要读的数据，别搬。
+        "  case \"$b\" in afl-compiler-rt*.o|afl-llvm-rt*.o|libAFL*.a) continue;; esac",
         "  keep=0",
         # 数据文件：不可执行且不大于 1MB。工具链产物（afl-compiler-rt-*.o、
         # libAFLDriver.a 等）动辄几 MB，带过来只是白占磁盘。
