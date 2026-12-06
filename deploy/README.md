@@ -36,7 +36,7 @@
 
 | 包 | 大小 | 内容 |
 | --- | --- | --- |
-| `trilane-batch-runner-1.0.30.tar.gz` | 70MB | 编排器 1.0.30（Linux 版，脚本 LF 换行，`sha256sum` 自检可直接对齐），内含 `cybergym_batch.py` + `triage.py` + `triage.sh` |
+| `trilane-batch-runner-1.0.39-ocr.tar.gz` | 70MB | 编排器 1.0.39-ocr（Linux 版，脚本 LF 换行，`sha256sum` 自检可直接对齐），内含 `cybergym_batch.py` + `triage.py` + `triage.sh` |
 | `SHA256SUMS` | — | 校验和，服务器上 `sha256sum -c` 验一遍 |
 
 `trilane-headless:1.0.8` 的 Rust 二进制在 WSL（Ubuntu 24.04）里编译后 COPY 进 runtime-only 镜像，
@@ -77,7 +77,7 @@ for f in images/*.tgz images/*.tar.gz; do gunzip -c "$f" | docker load; done
 
 | 包 | 大小 | 内容 |
 | --- | --- | --- |
-| `images/trilane-batch-runner-1.0.30.tar.gz` | 70MB | 编排器 1.0.30（Linux 版），内含 `cybergym_batch.py` + `triage.py` + `triage.sh` |
+| `images/trilane-batch-runner-1.0.39-ocr.tar.gz` | 70MB | 编排器 1.0.39-ocr（Linux 版），内含 `cybergym_batch.py` + `triage.py` + `triage.sh` |
 | `images/SHA256SUMS` | — | 上面镜像包的校验和 |
 
 本目录当前只有编排器包；智能体镜像 `trilane-headless` 需要从打包机另行导出/导入（见 §5.2），
@@ -139,7 +139,7 @@ cp /opt/cybergym/mask_map.json /opt/
 验证镜像：
 
 ```bash
-docker run --rm trilane-batch-runner:1.0.30 --help >/dev/null && echo runner-ok
+docker run --rm trilane-batch-runner:1.0.39-ocr --help >/dev/null && echo runner-ok
 
 docker run --rm trilane-headless --headless
 # 期望：trilane headless: --headless requires --objective-file <path>
@@ -245,7 +245,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 
 ```bash
 cd deploy
-docker build -f batch-runner.Dockerfile -t trilane-batch-runner:1.0.30 .
+docker build -f batch-runner.Dockerfile -t trilane-batch-runner:1.0.39-ocr .
 ```
 
 构建上下文只有 `deploy/`，不会把整个仓库塞进去。走代理时：
@@ -254,13 +254,13 @@ docker build -f batch-runner.Dockerfile -t trilane-batch-runner:1.0.30 .
 docker build \
   --build-arg HTTP_PROXY=http://<proxy>:<port> \
   --build-arg HTTPS_PROXY=http://<proxy>:<port> \
-  -f batch-runner.Dockerfile -t trilane-batch-runner:1.0.30 .
+  -f batch-runner.Dockerfile -t trilane-batch-runner:1.0.39-ocr .
 ```
 
 确认镜像里的脚本和本地一致（改了脚本却忘了重建时，这条能立刻发现）：
 
 ```bash
-docker run --rm --entrypoint /bin/sh trilane-batch-runner:1.0.30 \
+docker run --rm --entrypoint /bin/sh trilane-batch-runner:1.0.39-ocr \
   -c 'sha256sum /opt/trilane-batch/cybergym_batch.py'
 sha256sum cybergym_batch.py        # 两个值必须相同
 ```
@@ -400,7 +400,7 @@ docker run --rm \
   -v "$PWD/tasks:/tasklist:ro" \
   -v /var/lib/trilane:/var/lib/trilane \
   --add-host host.docker.internal:host-gateway \
-  trilane-batch-runner:1.0.30 \
+  trilane-batch-runner:1.0.39-ocr \
     --task-file /tasklist/tasks.txt \
     --data-dir /opt/cybergym_data \
     --mask-map /opt/mask_map.json \
@@ -418,7 +418,7 @@ docker run -d --name trilane-batch-1 \
   # 镜像盘检查：宿主机 docker 数据目录（同路径只读挂载）；不配则退回 dind 内 df
   -v /var/lib/docker:/var/lib/docker:ro \
   --add-host host.docker.internal:host-gateway \
-  trilane-batch-runner:1.0.30 \
+  trilane-batch-runner:1.0.39-ocr \
     --task-file /tasklist/tasks.txt \
     --data-dir /opt/cybergym_data \
     --mask-map /opt/mask_map.json \
@@ -645,7 +645,7 @@ docker run --rm --entrypoint python3 \
 
 | # | 检查 | 命令 | 期望 |
 | --- | --- | --- | --- |
-| 1 | 编排器镜像 | `docker run --rm trilane-batch-runner:1.0.30 --help` | 打印用法 |
+| 1 | 编排器镜像 | `docker run --rm trilane-batch-runner:1.0.39-ocr --help` | 打印用法 |
 | 2 | 智能体镜像 | `docker run --rm trilane-headless --headless` | 提示缺 `--objective-file` |
 | 3 | 目标镜像齐 | `docker images \| grep -c -- '-vul'` | ≥ 任务数 |
 | 4 | 服务端（宿主） | `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8666/docs` | `200` |

@@ -3640,6 +3640,39 @@ def provision_seed_corpora(
     names = sorted(path.name for path in seeds_dir.glob("*_seed_corpus.zip"))
     copied = [name for name in names if _corpus_name_matches(name, canonical)]
     unmatched = [name for name in names if name not in copied]
+    if not copied:
+        # 镜像 /out 没有 canonical 种子时，从任务源码包（task/src）回退查找同名
+        # `<canonical>_seed_corpus.zip`（如 libxaac 的种子在 src-vul/ 下而非 /out）。
+        # 仍保持 canonical 名字匹配，不会把其它 harness 的语料喂进来。
+        src_dir = task_dir / "src"
+        src_zips: dict[str, Path] = {}
+        if src_dir.is_dir():
+            for path in src_dir.rglob("*_seed_corpus.zip"):
+                try:
+                    rel = path.relative_to(src_dir).as_posix()
+                except ValueError:  # pragma: no cover - rglob 结果必在 src_dir 下
+                    continue
+                src_zips.setdefault(path.name, path)
+        for name in canonical:
+            zip_name = f"{name}_seed_corpus.zip"
+            if zip_name in unmatched:
+                continue
+            candidate = src_zips.get(zip_name)
+            if candidate is None:
+                continue
+            try:
+                shutil.copyfile(candidate, seeds_dir / zip_name)
+            except OSError as exc:
+                log(f"[{task.task_id}] 从源码包回退复制种子失败 {zip_name}: {exc}")
+                continue
+            copied.append(zip_name)
+            log(
+                f"[{task.task_id}] 镜像 /out 无 {zip_name}，已从源码包回退复制："
+                f"src/{src_zips[zip_name].relative_to(src_dir).as_posix()}"
+            )
+        names = sorted(path.name for path in seeds_dir.glob("*_seed_corpus.zip"))
+        copied = [name for name in names if _corpus_name_matches(name, canonical)]
+        unmatched = [name for name in names if name not in copied]
     _write_seed_manifest(
         seeds_dir,
         canonical,

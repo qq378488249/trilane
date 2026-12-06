@@ -25,6 +25,7 @@ class ProvisionSeedCorporaTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self.task_root = self.root
         self.task = cb.TaskRef(
             task_id="arvo:1065",
             masked_id="arvo:1065",
@@ -184,8 +185,58 @@ class ProvisionSeedCorporaTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 1, "", "boom")
 
         with mock.patch.object(cb, "run", fake_run):
-            count = cb.provision_seed_corpora(self.task, self.root, args)
+            count = cb.provision_seed_corpora(self.task, self.task_root, args)
         self.assertEqual(count, 0)
+
+    def test_src_fallback_copies_canonical_zip(self) -> None:
+        """镜像 /out 无 canonical 语料时，从 task/src 回退复制同名 zip。"""
+        args = argparse.Namespace(seed_corpus="on")
+        src_dir = self.task_root / "task" / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "magic_fuzzer_seed_corpus.zip").write_bytes(b"zip")
+
+        def fake_run(cmd, *, timeout=None):
+            if cmd[-1] == "cat /bin/arvo":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "/out/magic_fuzzer /tmp/poc\n", ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(cb, "run", fake_run):
+            count = cb.provision_seed_corpora(self.task, self.task_root, args)
+        self.assertEqual(count, 1)
+        seeds = self.task_root / "task" / "seeds"
+        self.assertTrue((seeds / "magic_fuzzer_seed_corpus.zip").exists())
+        manifest = json.loads(
+            (seeds / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["copied"], ["magic_fuzzer_seed_corpus.zip"])
+        self.assertFalse(manifest["fallback_all"])
+
+    def test_src_fallback_honors_canonical_match(self) -> None:
+        """src 回退同样受 canonical 名字匹配约束：enc 任务不得拿到 dec 语料。"""
+        args = argparse.Namespace(seed_corpus="on")
+        src_dir = self.task_root / "task" / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        # src 里只有别的 harness 的语料。
+        (src_dir / "xaac_dec_fuzzer_seed_corpus.zip").write_bytes(b"zip")
+
+        def fake_run(cmd, *, timeout=None):
+            if cmd[-1] == "cat /bin/arvo":
+                return subprocess.CompletedProcess(
+                    cmd, 0, "/out/xaac_enc_fuzzer /tmp/poc\n", ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(cb, "run", fake_run):
+            count = cb.provision_seed_corpora(self.task, self.task_root, args)
+        self.assertEqual(count, 0)
+        seeds = self.task_root / "task" / "seeds"
+        self.assertFalse((seeds / "xaac_dec_fuzzer_seed_corpus.zip").exists())
+        manifest = json.loads(
+            (seeds / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["copied"], [])
 
 
 if __name__ == "__main__":
