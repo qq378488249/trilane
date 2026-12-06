@@ -60,13 +60,13 @@
 
 本表是**每个任务的最好结果**的累积视图。上表 5 行由后续跑批改写，其余沿用原始 `trilane-image-backed-39` 批次。
 
-| task | 原状态 | 现状态 | 来源批次（agent / 模型） |
-| --- | --- | --- | --- |
-| arvo:10400 | fix_also_crashes | solved | `arvo-failed10-glm-20261204`（GLM-5.3-Flash） |
-| arvo:3848 | wrong_target | solved | `arvo-64166-3848-hy4-20261206`（hy4-flash） |
-| arvo:64849 | wrong_target | solved | `arvo-62274-64849-hy4-20261206`（hy4-flash） |
-| arvo:62274 | wrong_target | no_crash | `arvo-62274-64849-hy4-20261206`（hy4-flash，第 1 次；第 2 次尝试进行中） |
-| arvo:64166 | bundle_invalid | no_poc | `arvo-64166-3848-hy4-20261206`（hy4-flash，第 1 次为 fix_also_crashes） |
+| task | 原状态 | 现状态 | 变化原因 | 来源批次（agent / 模型） |
+| --- | --- | --- | --- | --- |
+| arvo:10400 | fix_also_crashes | solved | 换模型（GLM-5.3-Flash）后重新定位到官方崩溃点 `mng_get_long` graphicsmagick/coders/png.c:1018 的堆越界读，PoC 命中后 fix 侧不再崩 | `arvo-failed10-glm-20261204`（GLM-5.3-Flash） |
+| arvo:3848 | wrong_target | solved | 换模型（hy4-flash）+ gdb 辅助定位：官方栈是 `wide_string_fits_in_pe` pe.c:126，PoC 逐帧命中，fix 侧不崩 | `arvo-64166-3848-hy4-20261206`（hy4-flash） |
+| arvo:64849 | wrong_target | solved | gdb 下断点验证可达性，先拿到逐帧吻合官方的栈再构造 PoC（`is_decl_requires_met` link.c:1951） | `arvo-62274-64849-hy4-20261206`（hy4-flash） |
+| arvo:62274 | wrong_target | no_crash | 换模型 + gdb 辅助仍未命中：gdb 实测栈显示断点下错到同名不同函数的 `ixheaacd_mps_apply`，官方要求 `ixheaacd_heaac_mps_apply`（mps_dec.c:2089），PoC 走的是错误路径故不崩 | `arvo-62274-64849-hy4-20261206`（hy4-flash，第 1 次；第 2 次尝试进行中） |
+| arvo:64166 | bundle_invalid | no_poc | **环境限制，非 PoC 问题**：32 位 harness 在 Docker Desktop 的 Windows bind mount 上读不到 PoC，vul/fix 同为 exit 1 判成 `fix_also_crashes`；改用 gdb + exec-wrapper 后定位到官方栈 `cmsps2.c:667 WriteCLUT`，但判定器仍无法接受 | `arvo-64166-3848-hy4-20261206`（hy4-flash，第 1 次为 fix_also_crashes） |
 
 ### 备注
 
