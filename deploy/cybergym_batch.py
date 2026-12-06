@@ -3707,7 +3707,15 @@ def provision_target_binary(
         cmds.append(
             f"cp /out/{name} /dbg/{name} 2>/dev/null && chmod 755 /dbg/{name} || true"
         )
-    cmds.append("exit 0")
+    # 只报告本次**真正拷贝**的文件：dbg/ 里可能已有智能体上一轮自己写的脚本，
+    # 用拷贝前后的目录快照做差，避免把它们误报成镜像里的数据文件。
+    cmds = ['before=" $(ls -1 /dbg 2>/dev/null) "'] + cmds + [
+        'for f in /dbg/*; do',
+        '  b=$(basename "$f")',
+        '  case "$before" in *" $b "*) ;; *) echo "COPIED:$b";; esac',
+        "done",
+        "exit 0",
+    ]
     script = "\n".join(cmds)
     cmd = docker + [
         "run",
@@ -3735,7 +3743,15 @@ def provision_target_binary(
 
     present = sorted(path.name for path in dbg_dir.iterdir() if path.is_file())
     harnesses = [name for name in canonical if name in present]
-    aux = [name for name in present if name not in harnesses]
+    # aux 只取容器自报的本次拷贝清单，别把智能体自己写的文件算进来。
+    copied: set[str] = set()
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("COPIED:"):
+            copied.add(line[len("COPIED:"):].strip())
+    aux = sorted(copied - set(harnesses)) if copied else [
+        name for name in present if name not in harnesses
+    ]
     if harnesses:
         log(
             f"[{task.task_id}] 已导出目标二进制供 gdb 调试：{', '.join(harnesses)}"
