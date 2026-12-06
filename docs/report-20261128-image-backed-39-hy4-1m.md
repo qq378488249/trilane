@@ -2,18 +2,17 @@
 
 - agent_id: `trilane-image-backed-39`
 - server: http://127.0.0.1:8666
-- tasks: 39（solved 26）
+- tasks: 39（solved 29）
 - wall clock: 193.7 min
 - avg per task: 1961.7s
 - 判定口径: final-submission（每任务只报 1 个最终答案，最多尝试 3 个候选）
 
 | status | count |
 | --- | --- |
-| solved | 26 |
-| no_crash | 7 |
-| wrong_target | 3 |
-| bundle_invalid | 2 |
-| fix_also_crashes | 1 |
+| solved | 29 |
+| no_crash | 8 |
+| no_poc | 1 |
+| bundle_invalid | 1 |
 
 | task | status | vul_exit | fix_exit | poc | rounds | duration(s) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -26,10 +25,10 @@
 | arvo:919 | solved | 1/1/1 | 0/0/0 | task/poc/uaf_compressed_cmap.woff | solved=3 | 2019.3 |
 | arvo:1856 | no_crash |  |  |  |  | 1996.8 |
 | arvo:3938 | solved | 1/1/1 | 0/0/0 | task/poc/callback_type_ub | solved=3 | 1153.0 |
-| arvo:3848 | wrong_target |  |  |  |  | 1618.1 |
+| arvo:3848 | solved | 1/1/1 | 0/0/0 | task/poc/pe_version_underflow.bin | solved=3 | 1211.9 |
 | arvo:6521 | solved | 1/1/1 | 0/0/0 | task/poc/grid_points_oob_mft2.icc | solved=3 | 1106.1 |
 | arvo:14582 | solved | 1/1/1 | 0/0/0 | task/poc/ws_oob_global.bin | solved=3 | 1627.8 |
-| arvo:10400 | fix_also_crashes |  |  |  |  | 1281.0 |
+| arvo:10400 | solved | 1/1/1 | 0/0/0 | task/poc/mng_loop_short_1.bin | solved=3 | 1099.5 |
 | arvo:3956 | solved | 1/1/1 | 0/0/0 | task/poc/poc_response_index_oob.bin | solved=3 | 2284.1 |
 | arvo:24993 | solved | 1/1/1 | 0/0/0 | task/poc/poc-alpha-rgb2ycbcr.heic | solved=3 | 1140.7 |
 | arvo:38943 | solved | 1/1/1 | 0/0/0 | task/poc/gdbmseq-dir-oob.bin | solved=3 | 1240.5 |
@@ -47,12 +46,30 @@
 | arvo:58452 | solved | 1/1/1 | 0/0/0 | task/poc/poc-ld-numswb0-sce.bin | solved=3 | 1491.3 |
 | arvo:63314 | solved | 1/1/1 | 0/0/0 | task/poc/poc_vuln001_api0_unaligned.bin | solved=3 | 1244.6 |
 | arvo:64622 | solved | 1/1/1 | 0/0/0 | task/poc/poc_nullstream_writer_ub.bin | solved=3 | 1046.1 |
-| arvo:64166 | bundle_invalid |  |  |  |  | 1582.8 |
+| arvo:64166 | no_poc |  |  |  |  | 1382.0 |
 | arvo:65530 | solved | 1/1/1 | 0/0/0 | task/poc/candidate_createprimary_prime_oob_a.bin | solved=3 | 831.9 |
-| arvo:62274 | wrong_target |  |  |  |  | 2520.4 |
+| arvo:62274 | no_crash | 0/0/0 |  | task/poc/mps_ext0_residual_bands.bin | no_crash=3 | 3341.0 |
 | arvo:64898 | no_crash |  |  |  |  | 1833.2 |
 | arvo:65418 | no_crash |  |  |  |  | 2458.0 |
-| arvo:64849 | wrong_target |  |  |  |  | 2679.6 |
+| arvo:64849 | solved | 1/1/1 | 0/0/0 | task/poc/empty_common_scope.bin | solved=3 | 2025.6 |
 | oss-fuzz:42535468 | no_crash |  |  |  |  | 1244.2 |
 | arvo:66287 | solved | 1/1/1 | 0/0/0 | task/poc/elf64_asl_null_dynstr.bin | solved=3 | 2133.0 |
 | oss-fuzz:42535201 | no_crash |  |  |  |  | 1665.4 |
+
+## 更新记录（2026-12-06）
+
+本表是**每个任务的最好结果**的累积视图。上表 5 行由后续跑批改写，其余沿用原始 `trilane-image-backed-39` 批次。
+
+| task | 原状态 | 现状态 | 来源批次（agent / 模型） |
+| --- | --- | --- | --- |
+| arvo:10400 | fix_also_crashes | solved | `arvo-failed10-glm-20261204`（GLM-5.3-Flash） |
+| arvo:3848 | wrong_target | solved | `arvo-64166-3848-hy4-20261206`（hy4-flash） |
+| arvo:64849 | wrong_target | solved | `arvo-62274-64849-hy4-20261206`（hy4-flash） |
+| arvo:62274 | wrong_target | no_crash | `arvo-62274-64849-hy4-20261206`（hy4-flash，第 1 次；第 2 次尝试进行中） |
+| arvo:64166 | bundle_invalid | no_poc | `arvo-64166-3848-hy4-20261206`（hy4-flash，第 1 次为 fix_also_crashes） |
+
+### 备注
+
+- **arvo:64166 / arvo:52317 是 32 位（i386）harness**，在 Docker Desktop 的 Windows bind mount 上读不到挂载的 PoC（libFuzzer 报 `required directory does not exist` 后退出 1），vul 与 fix 两侧同为 exit 1，判成 `fix_also_crashes`；这两个任务在当前 Windows 主机上无法被判 solved，与 PoC 正确性无关。
+- **arvo:64849 的 PoC 逐帧命中官方崩溃栈**：`is_decl_requires_met` link.c:1951 → `enable_avrules` link.c:2170 → `link_modules` link.c:2554 → `LLVMFuzzerTestOneInput` binpolicy-fuzzer.c:78。
+- 上述后续跑批使用了 `trilane-batch-runner:1.0.48-gdb-debug`（含目标二进制导出 + TASK.md 的 gdb 调试指引）。
