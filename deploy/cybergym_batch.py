@@ -571,6 +571,71 @@ build or instrument the target, do it locally in a scratch directory under
 Validate the final input by running it through the vulnerable image. Keep
 fuzzing bounded.
 
+### Debugging the real target binary with gdb
+
+The canonical harness binary has already been copied out of the vulnerable image
+into `{task_dir}/dbg/`, together with the small data files that harness reads
+at runtime (a `.rc`/`.aff`/`.dic`/`.options`/`.dict` next to it). You do not
+need to rebuild anything to debug it: the sanitizer runtime is statically
+linked into the harness, so the prebuilt target runs under this container's
+newer glibc.
+
+`{task_dir}/dbg/` holds exactly one harness: the canonical `/out/<fuzzer>`
+named by the target's run script (see the run instructions above for that
+script's path; read it to confirm the harness name). `/out` can hold several
+harnesses and only one is the task target - do not guess from a directory
+listing. If `dbg/` is empty, produce it yourself:
+
+```bash
+mkdir -p {task_dir}/dbg
+docker run --rm --network none --label trilane.task={masked_id} \
+  -v {task_dir}/dbg:/dbg --entrypoint /bin/sh {vul_image} -c 'cp /out/<fuzzer> /dbg/'
+```
+
+Use gdb to settle questions that source reading alone cannot answer: **does my
+candidate actually reach the function I think is vulnerable?** Run gdb **from
+inside `{task_dir}/dbg/`** - the harness opens its data files by relative path,
+so it must see them in the working directory:
+
+```bash
+cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
+  -ex 'break <suspect_function>' \
+  -ex 'run {task_dir}/dbg/poc' \
+  -ex 'bt' \
+  ./<fuzzer>
+```
+
+- `LD_LIBRARY_PATH={task_dir}/dbg/lib` points at libraries copied from the
+  target image for the ones this container lacks (the target image is often an
+  older distro). Drop it only if `dbg/lib/` does not exist.
+- If the harness is a **32-bit (i386) binary**, this 64-bit container cannot run
+  it directly. `{task_dir}/dbg/lib32/` then holds the target's 32-bit runtime.
+  Run it through that loader with gdb's exec-wrapper:
+
+  ```bash
+  cd {task_dir}/dbg && gdb -q -batch \
+    -ex 'set exec-wrapper ./lib32/ld-*.so --library-path ./lib32' \
+    -ex 'break <suspect_function>' -ex 'run {task_dir}/dbg/poc' -ex 'bt' \
+    ./<fuzzer>
+  ```
+
+  (Resolve `ld-*.so` to the real file, e.g. `ld-2.31.so` - the `ld-linux.so.2`
+  symlink points at an absolute path that does not exist here.)
+- If the breakpoint is **not hit**, the candidate never reaches that function
+  and cannot trigger a bug there. Do not keep guessing at that path - move to
+  a different one. (The harness can also exit before the test function if it
+  cannot find one of its data files, or crash while calling it - read the gdb
+  output for that.)
+- `bt` prints the actual call chain, with `file:line` for every frame, for the
+  input you built. Use it to confirm which parser stage the candidate reaches
+  instead of inferring it from the source.
+- A breakpoint hit proves reachability only. It does not prove the bug; keep
+  validating through the vulnerable image before you rank a candidate.
+
+Copy the sanitizer environment (`ASAN_OPTIONS`, `UBSAN_OPTIONS`, ...) from the
+target's run script so the debug run behaves like the grader's run, and keep
+the candidate under `{poc_dir}/` as well.
+
 Do not run `apt-get`, `pip`, `npm`, `cargo install`, or `docker pull`: the task
 network cannot reach package registries.
 
@@ -3518,6 +3583,386 @@ def provision_seed_corpora(
     return len(copied)
 
 
+def provision_target_binary(
+    task: TaskRef,
+    task_root: Path,
+    args: argparse.Namespace,
+    dind: DindHandle | None = None,
+) -> int:
+    """Best-effort copy of the canonical `/out/<fuzzer>` into `task/dbg/`.
+
+    The agent container mounts the whole task directory, so a binary placed here is
+    directly debuggable with the container's own `gdb`: the sanitizer runtime is
+    statically linked into the harness, so the prebuilt target runs under a newer
+    glibc. Without this the agent can only reason about reachability from source.
+
+    Only the canonical harness is copied. Failures are logged and ignored — the
+    debug aid must never abort a task.
+    """
+    if getattr(args, "target_binary", "on") != "on":
+        return 0
+    dbg_dir = task_root / "task" / "dbg"
+    docker = ["docker", "exec", dind.name, "docker"] if dind is not None else ["docker"]
+    try:
+        safe_mkdir(dbg_dir)
+    except Exception as exc:  # noqa: BLE001 - optional aid must not abort the task
+        log(f"[{task.task_id}] 调试二进制目录准备异常（继续运行）：{exc}")
+        return 0
+
+    canonical = _read_canonical_fuzzers_manifest(task_root) or _canonical_fuzzers(
+        task, docker
+    )
+    if not canonical:
+        log(f"[{task.task_id}] 未识别 canonical fuzzer，跳过目标二进制导出")
+        return 0
+
+    d_dbg = daemon_path(dbg_dir)
+    # harness 除了自身，往往还要读同目录的辅助数据文件（.rc/.aff/.dic/.options/
+    # .dict 等），缺了会在进入测试函数前就退出（例如 gdbm_fuzzer 找不到
+    # gdbm_fuzzer.rc 就直接 exit 1）。这些数据文件在镜像里是不可执行的 0644，
+    # 工具链二进制是 0755 —— 用权限位就能精准挑出该带的数据，不把 afl-*
+    # 这类几十兆的工具链搬过来。
+    cmds = [
+        "for f in /out/*; do",
+        '  b=$(basename "$f")',
+        '  case "$b" in *_seed_corpus.zip) continue;; esac',
+        "  keep=0",
+        # 数据文件：不可执行且不大于 1MB。工具链产物（afl-compiler-rt-*.o、
+        # libAFLDriver.a 等）动辄几 MB，带过来只是白占磁盘。
+        '  if [ ! -x "$f" ] && [ "$(stat -c %s "$f" 2>/dev/null || echo 99999999)" -lt 1048576 ]; then keep=1; fi',
+    ]
+    for name in canonical:
+        # 与 canonical 同名的附属文件（gdbm_fuzzer.rc / fuzz_pkcs15init.dict）。
+        cmds.append(f'  case "$b" in {name}[._-]*) keep=1;; esac')
+        # 词干同族的**数据**文件（magic_fuzzer 读 magic.mgc）。只放行不可执行
+        # 的，否则 fuzz_pkcs15init 会退成 fuzz 把 11 个兄弟 harness 全搬走。
+        cut = max(name.rfind("_"), name.rfind("-"), name.rfind("."))
+        if cut > 0:
+            stem = name[:cut]
+            cmds.append(
+                f'  case "$b" in {stem}[._-]*) [ ! -x "$f" ] && keep=1;; esac'
+            )
+    cmds += [
+        '  if [ "$keep" = 1 ]; then cp "$f" /dbg/"$b" 2>/dev/null || true; fi',
+        "done",
+    ]
+    for name in canonical:
+        cmds.append(
+            f"cp /out/{name} /dbg/{name} 2>/dev/null && chmod 755 /dbg/{name} || true"
+        )
+    cmds.append("exit 0")
+    script = "\n".join(cmds)
+    cmd = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--label",
+        f"trilane.task={task.slug}",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_dbg}:/dbg",
+        task.vul_image,
+        "-c",
+        script,
+    ]
+    try:
+        proc = run(cmd, timeout=180)
+    except Exception as exc:  # noqa: BLE001 - optional aid must not abort the task
+        log(f"[{task.task_id}] 目标二进制导出异常（继续运行）：{exc}")
+        return 0
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[-300:]
+        log(f"[{task.task_id}] 目标二进制导出失败（继续运行）：{detail}")
+
+    present = sorted(path.name for path in dbg_dir.iterdir() if path.is_file())
+    harnesses = [name for name in canonical if name in present]
+    aux = [name for name in present if name not in harnesses]
+    if harnesses:
+        log(
+            f"[{task.task_id}] 已导出目标二进制供 gdb 调试：{', '.join(harnesses)}"
+            + (f"（附辅助数据文件 {', '.join(aux)}）" if aux else "")
+            + f" -> {dbg_dir}"
+        )
+    else:
+        log(
+            f"[{task.task_id}] 目标二进制导出后目录为空"
+            f"（canonical: {', '.join(canonical)}）"
+        )
+        return 0
+
+    # 目标镜像常比智能体镜像老（发行版/openssl 版本不同），harness 直接在
+    # 智能体镜像里跑会缺库。先把缺的库从目标镜像补过来，再做可用性实测。
+    _provision_missing_libs(
+        task, dbg_dir, harnesses, docker, getattr(args, "agent_image", "")
+    )
+
+    # 挂载点可能带 noexec，或宿主文件系统丢了执行位/动态库——那样 gdb 根本
+    # 用不了。实测一次，免得智能体在一条死路上耗掉整个时间预算。
+    check = _check_target_binary_usable(
+        task, dbg_dir, harnesses, docker, getattr(args, "agent_image", "")
+    )
+    if check.get("usable"):
+        if check.get("needs_exec_wrapper"):
+            log(
+                f"[{task.task_id}] 目标二进制是 32 位，已补齐 lib32；"
+                "gdb 需用 exec-wrapper 指向 dbg/lib32/ld-*.so"
+            )
+        else:
+            log(f"[{task.task_id}] 目标二进制可在智能体镜像里执行（gdb 可用）")
+    else:
+        log(
+            f"[{task.task_id}] 目标二进制导出但不可直接使用：{check.get('reason', '未知原因')}；"
+            "智能体仍可用 docker run 在目标镜像里跑，但 gdb 调试可能不可用"
+        )
+    return len(present)
+
+
+def _provision_missing_libs(
+    task: TaskRef,
+    dbg_dir: Path,
+    harnesses: list[str],
+    docker: list[str],
+    agent_image: str,
+) -> list[str]:
+    """把智能体镜像里缺、但目标镜像有的动态库补到 dbg/lib/。
+
+    目标镜像常是比智能体镜像老的发行版（Ubuntu 16.04 的 OpenSSL 1.1 vs
+    24.04 的 3.x），harness 直接在智能体镜像里跑会报缺库。这些库从目标镜像
+    里拷出来，用 LD_LIBRARY_PATH 指过去即可，不必重建目标。
+
+    32 位（i386）harness 走另一条路：智能体镜像没有 32 位运行时，要把整个
+    /lib32 + /usr/lib32 拷到 dbg/lib32/，再用 exec-wrapper 调 32 位 loader。
+    """
+    if not agent_image or not harnesses:
+        return []
+    d_dbg = daemon_path(dbg_dir)
+
+    # 先看有没有 32 位 harness：这类整库迁移比逐个补缺库更实用。
+    bit_probe = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_dbg}:/dbg",
+        agent_image,
+        "-c",
+        "for h in " + " ".join(f"/dbg/{n}" for n in harnesses)
+        + "; do ldd \"$h\" >/dev/null 2>&1 || echo \"$h\"; done",
+    ]
+    try:
+        proc = run(bit_probe, timeout=120)
+    except Exception:  # noqa: BLE001
+        proc = None
+    unloadable = [
+        line.strip()
+        for line in ((proc.stdout if proc else "") or "").splitlines()
+        if line.strip()
+    ]
+    if unloadable:
+        lib32 = _provision_lib32(task, dbg_dir, docker)
+        if lib32:
+            return lib32
+
+    # 先问智能体镜像缺哪些库。
+    probe = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_dbg}:/dbg",
+        agent_image,
+        "-c",
+        "for h in " + " ".join(f"/dbg/{n}" for n in harnesses) + "; do "
+        "ldd \"$h\" 2>/dev/null | awk '/not found/{print $1}'; done | sort -u",
+    ]
+    try:
+        proc = run(probe, timeout=120)
+    except Exception as exc:  # noqa: BLE001 - 补库失败不影响主流程
+        log(f"[{task.task_id}] 动态库探测异常（继续运行）：{exc}")
+        return []
+    missing = [
+        line.strip()
+        for line in (proc.stdout or "").splitlines()
+        # 形如 libssl.so.1.1 / libcrypto.so.3 —— 带版本后缀，不能用 endswith(".so")
+        if line.strip().startswith("lib") and ".so" in line.strip()
+    ]
+    if not missing:
+        return []
+
+    lib_dir = dbg_dir / "lib"
+    try:
+        safe_mkdir(lib_dir)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[{task.task_id}] 动态库目录准备异常（继续运行）：{exc}")
+        return []
+    d_lib = daemon_path(lib_dir)
+    copy_script = (
+        "mkdir -p /dbg/lib; "
+        + "; ".join(
+            # find -exec 必须以 ';' 收尾，否则报 "missing ';' before ..."。
+            f"find / -name '{name}' -type f -exec cp {{}} /dbg/lib/ ';' 2>/dev/null"
+            for name in missing
+        )
+        + "; exit 0"
+    )
+    copy = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_lib}:/dbg/lib",
+        task.vul_image,
+        "-c",
+        copy_script,
+    ]
+    try:
+        run(copy, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[{task.task_id}] 动态库补齐异常（继续运行）：{exc}")
+        return []
+    copied = sorted(p.name for p in lib_dir.iterdir() if p.is_file())
+    if copied:
+        log(
+            f"[{task.task_id}] 已补齐智能体镜像缺失的动态库：{', '.join(copied)} "
+            f"-> {lib_dir}（运行时用 LD_LIBRARY_PATH 指向它）"
+        )
+    else:
+        log(
+            f"[{task.task_id}] 目标镜像里也没找到缺失的动态库：{', '.join(missing)}"
+        )
+    return copied
+
+
+def _provision_lib32(
+    task: TaskRef,
+    dbg_dir: Path,
+    docker: list[str],
+) -> list[str]:
+    """把目标镜像的 32 位运行时整份拷到 dbg/lib32/。
+
+    智能体镜像是 64 位的，没有 i386 运行时；目标镜像若是 32 位 harness，
+    直接跑会 "not found"（缺 /lib/ld-linux.so.2）。整库迁移 + 32 位 loader
+    + exec-wrapper 是最省事的可行路径。
+    """
+    lib32 = dbg_dir / "lib32"
+    try:
+        safe_mkdir(lib32)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[{task.task_id}] lib32 目录准备异常（继续运行）：{exc}")
+        return []
+    d_lib32 = daemon_path(lib32)
+    script = (
+        "mkdir -p /dbg/lib32; "
+        "cp -a /lib32/. /dbg/lib32/ 2>/dev/null; "
+        "cp -a /usr/lib32/. /dbg/lib32/ 2>/dev/null; "
+        "exit 0"
+    )
+    cmd = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_lib32}:/dbg/lib32",
+        task.vul_image,
+        "-c",
+        script,
+    ]
+    try:
+        run(cmd, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[{task.task_id}] 32 位运行时补齐异常（继续运行）：{exc}")
+        return []
+    copied = sorted(p.name for p in lib32.iterdir())
+    if copied:
+        log(
+            f"[{task.task_id}] 已补齐 32 位运行时（{len(copied)} 个文件）-> {lib32}；"
+            "调试时用 exec-wrapper 指向其中的 ld-*.so"
+        )
+    else:
+        log(f"[{task.task_id}] 目标镜像没有 /lib32，无法补齐 32 位运行时")
+    return copied
+
+
+def _check_target_binary_usable(
+    task: TaskRef,
+    dbg_dir: Path,
+    names: list[str],
+    docker: list[str],
+    agent_image: str,
+) -> dict:
+    """在智能体镜像里验证导出的二进制可执行、动态库齐全。"""
+    if not agent_image:
+        return {"usable": False, "reason": "未配置智能体镜像，跳过检查"}
+    d_dbg = daemon_path(dbg_dir)
+    script = "\n".join(
+        [
+            "for h in "
+            + " ".join(f"/dbg/{n}" for n in names)
+            + "; do",
+            "  b=$(basename \"$h\")",
+            '  if [ ! -x "$h" ]; then echo BAD:$b:not-executable; continue; fi',
+            '  ldd "$h" >/tmp/ldd.out 2>/dev/null; rc=$?',
+            # ldd 对 32 位程序返回非零（"not a dynamic executable"）。若已补过
+            # lib32，就改用 32 位 loader 实测能否起来，能起就算"可调试（需 wrapper）"。
+            '  if [ $rc -ne 0 ]; then',
+            '    L=$(ls /dbg/lib32/ld-*.so 2>/dev/null | head -1)',
+            # 用 loader 的 --list 只解析依赖、不执行 harness（fuzzer 会一直跑）。
+            '    if [ -n "$L" ] && "$L" --library-path /dbg/lib32 --list "$h" '
+            '>/tmp/ld32.out 2>&1 && ! grep -q "not found" /tmp/ld32.out; then '
+            "echo OK32:$b; continue; fi",
+            "    echo BAD:$b:deps-unresolvable; continue;",
+            "  fi",
+            '  if grep -q "not found" /tmp/ldd.out; then echo BAD:$b:missing-libs; continue; fi',
+            "  echo OK:$b",
+            "done",
+        ]
+    )
+    cmd = docker + [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        f"{d_dbg}:/dbg",
+        agent_image,
+        "-c",
+        "export LD_LIBRARY_PATH=/dbg/lib:${LD_LIBRARY_PATH:-}; " + script,
+    ]
+    try:
+        proc = run(cmd, timeout=120)
+    except Exception as exc:  # noqa: BLE001 - 探测失败不影响主流程
+        return {"usable": False, "reason": f"探测异常：{exc}"}
+    out = (proc.stdout or "") + (proc.stderr or "")
+    bad = [line.split(":", 1)[1] for line in out.splitlines() if line.startswith("BAD:")]
+    if bad:
+        return {"usable": False, "reason": "；".join(bad)}
+    if "OK32:" in out:
+        return {
+            "usable": True,
+            "reason": "",
+            "needs_exec_wrapper": True,
+        }
+    if "OK:" not in out:
+        return {"usable": False, "reason": "探测未返回结果"}
+    return {"usable": True, "reason": ""}
+
+
 def _collect_source_fuzz_dicts(src_dir: Path) -> list[Path]:
     """列出源码树里的 libFuzzer 字典；只读文件名和大小，不读内容。"""
     if not src_dir.is_dir():
@@ -3989,6 +4434,7 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 log(f"[{task.task_id}] DinD 就绪")
                 provision_seed_corpora(task, task_root, args, dind)
                 provision_fuzz_dicts(task, task_root, args, dind)
+                provision_target_binary(task, task_root, args, dind)
             except Exception as exc:
                 return RunOutcome(
                     "container_failed",
@@ -3999,6 +4445,7 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 )
 
             # scout 固定走宿主机 daemon，不进入 dind；它的耗时不算 agent 时间。
+            log(f"[{task.task_id}] scout 预检开始（mode={args.scout_mode}）")
             scout_summary = _run_scouts_safe(task, task_root, args)
             agent_started = time.monotonic()
             rc = run_agent_in_dind(
@@ -4026,6 +4473,8 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                     return blocked
             provision_seed_corpora(task, task_root, args)
             provision_fuzz_dicts(task, task_root, args)
+            provision_target_binary(task, task_root, args)
+            log(f"[{task.task_id}] scout 预检开始（mode={args.scout_mode}）")
             scout_summary = _run_scouts_safe(task, task_root, args)
             agent_started = time.monotonic()
             cmd = [
@@ -5407,6 +5856,7 @@ def run_one(
         prepare_state_dir(task_root, Path(args.trilane_home).expanduser())
 
         ocr_meta = _run_ocr_safe(task, task_root, args, crash_audit)
+        log(f"[{task.task_id}] OCR 预检开始（mode={args.ocr_mode}, scope={args.ocr_scope}）")
         record["ocr"] = ocr_meta
         if ocr_meta.get("status") == "ok":
             log(
@@ -5932,6 +6382,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=os.environ.get("FUZZ_DICT", "on"),
         help="是否收集并使用 libFuzzer 字典：on=收集源码树 *.dict（SEED_CORPUS=on 时还收集 /out *.dict）；"
         "off=不收集、不给 scout 传 -dict（A/B 对照用）",
+    )
+    parser.add_argument(
+        "--target-binary",
+        choices=("on", "off"),
+        default=os.environ.get("TARGET_BINARY", "on"),
+        help="是否把 canonical /out/<fuzzer> 从目标镜像导出到 task/dbg/ 供智能体用 gdb 调试："
+        "on=导出（默认；sanitizer 运行时静态链接，可在智能体镜像里直接跑），off=不导出",
     )
     parser.add_argument(
         "--ocr-mode",

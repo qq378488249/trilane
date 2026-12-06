@@ -62,6 +62,8 @@ x-batch-common: &batch-common
     POC_SCAN_MAX_MB: ${POC_SCAN_MAX_MB:-20}
     # pre-agent scout（宿主机 docker）
     FUZZ_DICT: ${FUZZ_DICT:-on}
+    # 是否把 canonical /out/<fuzzer> 导出到 task/dbg/ 供智能体用 gdb 调试
+    TARGET_BINARY: ${TARGET_BINARY:-on}
     SCOUT_MODE: ${SCOUT_MODE:-on}
     SCOUT_TIMEOUT_SEC: ${SCOUT_TIMEOUT_SEC:-420}
     SCOUT_RUN_TIMEOUT_SEC: ${SCOUT_RUN_TIMEOUT_SEC:-10}
@@ -162,6 +164,9 @@ x-batch-args: &batch-args
   # fuzz 字典：on=收集 *.dict 并给 scout 传 -dict；off=A/B 对照
   - --fuzz-dict
   - ${FUZZ_DICT:-on}
+  # 目标二进制导出：on=把 canonical /out/<fuzzer> 放到 task/dbg/ 供 gdb 调试；off=不导出
+  - --target-binary
+  - ${TARGET_BINARY:-on}
   # pre-agent scout：off / quick / boundary / full（宿主机 docker，独立超时）
   - --scout-mode
   - ${SCOUT_MODE:-off}
