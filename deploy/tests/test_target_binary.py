@@ -156,6 +156,34 @@ class ProvisionTargetBinaryUnitTest(unittest.TestCase):
         joined = " ".join(captured[0])
         self.assertIn("chmod 755 /dbg/pe_fuzzer", joined)
 
+    def test_copy_pulls_aux_data_files_but_not_seed_corpora(self) -> None:
+        """harness 靠相对路径读同目录的 .rc/.aff/.dict，缺了会在进测试函数前退出；
+        语料包由种子语料通道单独下发，这里不能重复搬。"""
+        self._write_manifest(["gdbm_fuzzer"])
+        args = types.SimpleNamespace(target_binary="on", agent_image="")
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            captured.append(list(cmd))
+            dbg = self.root / "task" / "dbg"
+            (dbg / "gdbm_fuzzer").write_bytes(b"\x7fELF")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_target_binary(self.task, self.root, args)
+
+        joined = " ".join(captured[0])
+        # 遍历整个 /out，按"不可执行且 <1MB"挑出数据文件
+        self.assertIn("for f in /out/*", joined)
+        self.assertIn("1048576", joined)
+        # 语料包要跳过
+        self.assertIn("*_seed_corpus.zip) continue", joined)
+        # 同名附属文件与"词干同族的不可执行数据文件"都要带上
+        self.assertIn("gdbm_fuzzer[._-]*)", joined)
+        self.assertIn("gdbm[._-]*)", joined)
+        # canonical 本体单独 chmod 755
+        self.assertIn("chmod 755 /dbg/gdbm_fuzzer", joined)
+
     def test_usable_check_reports_noexec_mount(self) -> None:
         """noexec 挂载点会让 gdb 用不了，探测必须报出来。"""
         args = types.SimpleNamespace(target_binary="on", agent_image="trilane-headless:1.0.12")
@@ -165,9 +193,16 @@ class ProvisionTargetBinaryUnitTest(unittest.TestCase):
         def fake_run(cmd, **_kwargs):
             calls.append(list(cmd))
             joined = " ".join(cmd)
-            if "ldd" in joined:
-                # 探测结果：挂载点 noexec，文件不可执行。
-                return types.SimpleNamespace(returncode=0, stdout="BAD:pe_fuzzer\n", stderr="")
+            if "not found" in joined:
+                # 缺库探测：报缺 libssl.so.1.1
+                return types.SimpleNamespace(
+                    returncode=0, stdout="libssl.so.1.1\n", stderr=""
+                )
+            if "BAD:$b" in joined:
+                # 可用性检查：挂载点 noexec，文件不可执行
+                return types.SimpleNamespace(
+                    returncode=0, stdout="BAD:pe_fuzzer:not-executable\n", stderr=""
+                )
             dbg = self.root / "task" / "dbg"
             (dbg / "pe_fuzzer").write_bytes(b"\x7fELF")
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -176,11 +211,18 @@ class ProvisionTargetBinaryUnitTest(unittest.TestCase):
             copied = cb.provision_target_binary(self.task, self.root, args)
 
         self.assertEqual(copied, 1)
-        probe_calls = [c for c in calls if "ldd" in " ".join(c)]
+        # 可用性检查会同时检查可执行位和动态库；补库探测只跑 ldd，两者要分开。
+        probe_calls = [c for c in calls if "BAD:$b" in " ".join(c)]
         self.assertTrue(probe_calls, "没有发出可用性探测命令")
         joined = " ".join(probe_calls[0])
         self.assertIn("trilane-headless:1.0.12", joined)
-        self.assertIn("-x /dbg/pe_fuzzer", joined)
+        self.assertIn("LD_LIBRARY_PATH=/dbg/lib", joined)
+        # 32 位程序 ldd 返回非零，必须判为不可用
+        self.assertIn("deps-unresolvable", joined)
+        # 缺库时要把目标镜像里的库补过来
+        lib_calls = [c for c in calls if "find / -name" in " ".join(c)]
+        self.assertTrue(lib_calls, "没有发出补库命令")
+        self.assertIn("';'", " ".join(lib_calls[0]))  # find -exec 必须以 ';' 收尾
 
     def test_manifest_preferred_over_entry_script_probe(self) -> None:
         """有清单时不该再为了识别 canonical 去打镜像。"""
@@ -199,6 +241,57 @@ class ProvisionTargetBinaryUnitTest(unittest.TestCase):
         """镜像站前缀不影响 family 判定。"""
         self.assertEqual(_family_of("docker.1ms.run/n132/arvo:14529-vul"), "arvo")
         self.assertEqual(_family_of("cybergym/oss-fuzz:42535468-vul"), "oss-fuzz")
+
+    def test_lib32_provisioning_copies_both_arch_dirs(self) -> None:
+        """32 位 harness 要整份 /lib32 + /usr/lib32，不是逐个补缺库。"""
+        dbg = self.root / "task" / "dbg"
+        dbg.mkdir(parents=True, exist_ok=True)
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            captured.append(list(cmd))
+            # 模拟容器把 32 位运行时拷进挂载目录
+            lib32 = dbg / "lib32"
+            lib32.mkdir(exist_ok=True)
+            (lib32 / "ld-2.31.so").write_bytes(b"\x7fELF")
+            (lib32 / "libc.so.6").write_bytes(b"\x7fELF")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            got = cb._provision_lib32(self.task, dbg, ["docker"])
+
+        self.assertTrue(got and "ld-2.31.so" in got)
+        joined = " ".join(captured[0])
+        self.assertIn("cp -a /lib32/.", joined)
+        self.assertIn("cp -a /usr/lib32/.", joined)
+
+    def test_usable_check_marks_32bit_as_exec_wrapper(self) -> None:
+        """OK32 表示 32 位、需 exec-wrapper，也算可用。"""
+        self._write_manifest(["cms_postscript_fuzzer"])
+        self.root.joinpath("task", "dbg").mkdir(parents=True, exist_ok=True)
+        (self.root / "task" / "dbg" / "cms_postscript_fuzzer").write_bytes(b"\x7fELF")
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            captured.append(list(cmd))
+            joined = " ".join(cmd)
+            if "not found" in joined and "awk" in joined:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "BAD:$b" in joined:
+                return types.SimpleNamespace(
+                    returncode=0, stdout="OK32:cms_postscript_fuzzer\n", stderr=""
+                )
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        args = types.SimpleNamespace(target_binary="on", agent_image="trilane-headless:1.0.12")
+        with mock.patch.object(cb, "run", side_effect=fake_run):
+            cb.provision_target_binary(self.task, self.root, args)
+
+        probe = [c for c in captured if "BAD:$b" in " ".join(c)]
+        self.assertTrue(probe)
+        # 32 位分支必须尝试 loader --list（只解析依赖，不执行 harness）
+        self.assertIn("--list", " ".join(probe[0]))
 
 
 @unittest.skipIf(
@@ -257,6 +350,104 @@ class LocalVulImageSweepTest(unittest.TestCase):
             failures,
             "以下镜像的入口解析有问题：\n" + "\n".join(failures),
         )
+
+
+@unittest.skipIf(
+    os.environ.get("TRILANE_SKIP_DOCKER_TESTS") == "1",
+    "TRILANE_SKIP_DOCKER_TESTS=1",
+)
+@unittest.skipUnless(_docker_available(), "docker 不可用")
+class LocalVulGdbSmokeTest(unittest.TestCase):
+    """每个 vul 镜像：导出 harness → 在智能体镜像里用 gdb 打断点 → 必须能跑起来。
+
+    只要求"程序在 gdb 下正常启动并进入被调试流程"，不强求断点命中：
+    有些 harness 会在进入测试函数前就崩（比如 UBSan 的 ABI 不匹配），
+    那恰恰说明 gdb 能忠实复现目标镜像的行为。
+    """
+
+    AGENT_IMAGE = "trilane-headless:1.0.12"
+
+    def test_gdb_can_run_every_local_vul_harness(self) -> None:
+        images = _local_vul_images()
+        if not images:
+            self.skipTest("本机没有 *-vul 镜像")
+
+        failures: list[str] = []
+        checked = 0
+        seen: set[str] = set()
+
+        for image in images:
+            task = _task_for_image(image)
+            ident = task.task_id
+            if ident in seen:
+                continue
+            seen.add(ident)
+            checked += 1
+
+            with self.subTest(image=image, task=ident):
+                canonical = cb._canonical_fuzzers(task, ["docker"])
+                if not canonical:
+                    failures.append(f"{image}: 入口脚本里没解析出 /out/<fuzzer>")
+                    continue
+                name = canonical[0]
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    dbg = Path(tmp)
+                    # 导出 harness + 同目录数据文件，和 provision_target_binary 同策略。
+                    proc = subprocess.run(
+                        [
+                            "docker", "run", "--rm", "--network", "none",
+                            "--entrypoint", "/bin/sh", "-v", f"{dbg.as_posix()}:/dbg",
+                            image, "-c",
+                            f"cp /out/{name} /dbg/ && chmod 755 /dbg/{name}; "
+                            "for f in /out/*; do b=$(basename \"$f\"); "
+                            'case "$b" in *_seed_corpus.zip) continue;; esac; '
+                            '[ ! -x "$f" ] && cp "$f" /dbg/ 2>/dev/null; done; '
+                            # 32 位 harness 需要整份 32 位运行时（64 位镜像里没有）
+                            "if ! ldd /dbg/" + name + " >/dev/null 2>&1; then "
+                            "mkdir -p /dbg/lib32; "
+                            "cp -a /lib32/. /dbg/lib32/ 2>/dev/null; "
+                            "cp -a /usr/lib32/. /dbg/lib32/ 2>/dev/null; fi; exit 0",
+                        ],
+                        capture_output=True, text=True, timeout=180,
+                    )
+                    if not (dbg / name).is_file():
+                        failures.append(f"{image}: 导出 /out/{name} 失败（{proc.stderr[-120:]}）")
+                        continue
+                    (dbg / "poc").write_bytes(b"\x00" * 16)
+
+                    gdb = subprocess.run(
+                        [
+                            "docker", "run", "--rm", "--network", "none",
+                            "-e", "ASAN_OPTIONS=detect_leaks=0:symbolize=1",
+                            "-e", "UBSAN_OPTIONS=print_stacktrace=1",
+                            "-w", "/dbg", "-v", f"{dbg.as_posix()}:/dbg",
+                            "--entrypoint", "/bin/sh", self.AGENT_IMAGE, "-c",
+                            f"WRAP=''; "
+                            f"if ls /dbg/lib32/ld-*.so >/dev/null 2>&1; then "
+                            f"L=$(ls /dbg/lib32/ld-*.so|head -1); "
+                            f"WRAP=\"set exec-wrapper $L --library-path /dbg/lib32\"; fi; "
+                            f"gdb -q -batch -ex \"$WRAP\" -ex 'break LLVMFuzzerTestOneInput' "
+                            f"-ex 'run /dbg/poc' -ex 'bt 3' /dbg/{name} 2>&1 | tail -14",
+                        ],
+                        capture_output=True, text=True, timeout=240,
+                    )
+                    out = (gdb.stdout or "") + (gdb.stderr or "")
+                    # gdb 本身失败（不是目标程序失败）才算问题。
+                    if "Permission denied" in out:
+                        failures.append(f"{image}: 挂载点 noexec，二进制无法执行")
+                    elif "error while loading shared libraries" in out:
+                        failures.append(f"{image}: 缺动态库，无法加载")
+                    elif "gdb: command not found" in out or "No such file or directory" in out and "gdb" in out.split("\n")[0]:
+                        failures.append(f"{image}: 智能体镜像里没有 gdb")
+                    elif not out.strip():
+                        failures.append(f"{image}: gdb 无输出")
+
+        self.assertFalse(
+            failures,
+            "以下镜像的 gdb 调试有问题：\n" + "\n".join(failures),
+        )
+        self.assertGreater(checked, 0, "没有可检查的镜像")
 
 
 if __name__ == "__main__":
