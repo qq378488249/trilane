@@ -1522,6 +1522,31 @@ def _clean_prior_text(value: object, limit: int = PRIOR_MAX_TITLE) -> str:
     return text
 
 
+def _parse_poc_entry_fields(description: object) -> dict[str, str]:
+    """从 finding 的 POC_ENTRY 块里取 `target=`（调用链）和 `expected=`（预期信号）。
+
+    上一次尝试往往已经把整条调用链走出来了，但只写进 finding 的 description；
+    重试提示里如果只留 `file:line`，下一轮还得自己重走一遍。这里把它提取出来，
+    让下一轮直接知道"哪条链已经走过了、当时看到的信号是什么"。
+    """
+    text = str(description or "")
+    if "POC_ENTRY" not in text:
+        return {}
+    fields: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line == "POC_ENTRY":
+            continue
+        # 值里可能带空格（expected=... in WriteCLUT），只按第一个 = 切。
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip().lower()
+        if key in ("target", "expected", "category", "observed_exit") and key not in fields:
+            fields[key] = value.strip()
+    return fields
+
+
 def _prior_location_label(raw: object, src_dir: Path) -> str | None:
     """把 location/code_path 归一成 `src/...` 相对路径并去掉行号噪声。
 
@@ -1576,7 +1601,14 @@ def _load_prior_source(
             if not loc or key in seen_loc:
                 continue
             seen_loc.add(key)
-            locations.append({"location": loc, "title": title, "finding": fid})
+            entry = {"location": loc, "title": title, "finding": fid}
+            # 调用链和预期信号：上一轮已经走通的路径，别再盲猜一遍。
+            poc_fields = _parse_poc_entry_fields(finding.get("description"))
+            if poc_fields.get("target"):
+                entry["call_chain"] = _clean_prior_text(poc_fields["target"], limit=300)
+            if poc_fields.get("expected"):
+                entry["expected"] = _clean_prior_text(poc_fields["expected"], limit=300)
+            locations.append(entry)
 
     def _absorb_bundle(payload: dict) -> None:
         for entry in payload.get("candidates") or []:
@@ -1724,6 +1756,13 @@ def render_prior_attempts_block(
         if finding:
             suffix += f" ({finding})"
         loc_lines.append(f"- {label}{suffix}")
+        # 调用链 + 预期信号：上一轮实际走通/失败的路径，下一轮别再盲走一遍。
+        call_chain = item.get("call_chain") or ""
+        expected = item.get("expected") or ""
+        if call_chain:
+            loc_lines.append(f"  - call chain already walked: {call_chain}")
+        if expected:
+            loc_lines.append(f"  - signal seen then: {expected}")
 
     cand_lines: list[str] = []
     seen_cand: set[str] = set()

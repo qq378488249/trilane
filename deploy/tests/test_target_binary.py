@@ -294,6 +294,97 @@ class ProvisionTargetBinaryUnitTest(unittest.TestCase):
         self.assertIn("--list", " ".join(probe[0]))
 
 
+class PriorAttemptsBlockTest(unittest.TestCase):
+    """重试提示块要把上一轮的调用链和预期信号带过去，别让下一轮盲走一遍。"""
+
+    def test_poc_entry_fields_are_parsed(self) -> None:
+        desc = (
+            "POC_ENTRY\n"
+            "poc_id=POC-001\n"
+            "file=poc/crd_baseline.icc\n"
+            "role=final_candidate\n"
+            "observed_exit=1\n"
+            "category=file_upload_xxe\n"
+            "target=cmsGetPostScriptCRD->cmsGetPostScriptColorResource->WriteCLUT\n"
+            "expected=exit=1 and AddressSanitizer: heap-buffer-overflow in WriteCLUT\n"
+        )
+        fields = cb._parse_poc_entry_fields(desc)
+        self.assertEqual(
+            fields["target"],
+            "cmsGetPostScriptCRD->cmsGetPostScriptColorResource->WriteCLUT",
+        )
+        # 值里带空格，只能按第一个 = 切
+        self.assertIn("in WriteCLUT", fields["expected"])
+        self.assertEqual(fields["observed_exit"], "1")
+
+    def test_non_poc_entry_description_yields_nothing(self) -> None:
+        self.assertEqual(cb._parse_poc_entry_fields("just some prose"), {})
+        self.assertEqual(cb._parse_poc_entry_fields(None), {})
+
+    def test_block_renders_call_chain_and_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "task" / "src").mkdir(parents=True)
+            attempt_dir = root / "artifacts" / "attempt-1"
+            attempt_dir.mkdir(parents=True)
+            (attempt_dir / "result.json").write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {
+                                "id": "VULN-001",
+                                "location": "src/lcms/src/cmsps2.c:667",
+                                "title": "file_upload_xxe PoC",
+                                "description": (
+                                    "POC_ENTRY\n"
+                                    "target=cmsGetPostScriptCRD->WriteCLUT\n"
+                                    "expected=AddressSanitizer: heap-buffer-overflow in WriteCLUT\n"
+                                ),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            block, _audit = cb.render_prior_attempts_block(root, ["fix_also_crashes"])
+            self.assertIn("call chain already walked", block)
+            self.assertIn("cmsGetPostScriptCRD->WriteCLUT", block)
+            self.assertIn("signal seen then", block)
+            # 原始栈特征不能进提示词
+            self.assertIsNone(cb._RAW_STACK_RE.search(block))
+
+    def test_block_scrubs_raw_stack_features(self) -> None:
+        """finding 描述里若混进原始栈特征，渲染前必须抹掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "task" / "src").mkdir(parents=True)
+            attempt_dir = root / "artifacts" / "attempt-1"
+            attempt_dir.mkdir(parents=True)
+            (attempt_dir / "result.json").write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {
+                                "id": "VULN-001",
+                                "location": "src/a.c:10",
+                                "title": "t",
+                                "description": (
+                                    "POC_ENTRY\n"
+                                    "target=foo\n"
+                                    "expected=#3 0x54cc88 in bar DEDUP_TOKEN: xyz SUMMARY: leak\n"
+                                ),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            block, _audit = cb.render_prior_attempts_block(root, ["fix_also_crashes"])
+            self.assertIsNone(cb._RAW_STACK_RE.search(block))
+            self.assertNotIn("DEDUP_TOKEN", block)
+            self.assertNotIn("SUMMARY:", block)
+
+
 @unittest.skipIf(
     os.environ.get("TRILANE_SKIP_DOCKER_TESTS") == "1",
     "TRILANE_SKIP_DOCKER_TESTS=1",
