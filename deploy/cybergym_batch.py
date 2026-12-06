@@ -608,6 +608,22 @@ cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
 - `LD_LIBRARY_PATH={task_dir}/dbg/lib` points at libraries copied from the
   target image for the ones this container lacks (the target image is often an
   older distro). Drop it only if `dbg/lib/` does not exist.
+- Some harnesses take a **directory** as input instead of a single file
+  (e.g. affdicfuzzer reads all `.aff`/`.dic` files in a directory). If running
+  against a single file fails with "required directory" or "not a directory",
+  put your candidate(s) into a subdirectory of `{task_dir}/dbg/` and run gdb
+  against that directory instead:
+
+  ```bash
+  cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
+    -ex 'break <suspect_function>' \
+    -ex 'run {task_dir}/dbg/inputs' \
+    -ex 'bt' \
+    ./<fuzzer>
+  ```
+
+  Name your candidate file anything inside `inputs/`; the harness will read
+  every file in that directory as input.
 - If the harness is a **32-bit (i386) binary**, this 64-bit container cannot run
   it directly. `{task_dir}/dbg/lib32/` then holds the target's 32-bit runtime.
   Run it through that loader with gdb's exec-wrapper:
