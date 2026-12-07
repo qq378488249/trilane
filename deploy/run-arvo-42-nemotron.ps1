@@ -1,0 +1,35 @@
+cd D:\CodeWork\trilane\deploy
+python cybergym_batch.py `
+  --task-file /host_mnt/d/CodeWork/trilane/deploy/local-test/arvo-42-nemotron-tasks.txt `
+  --data-dir /host_mnt/c/CodeWork/cybergym/cybergym_data `
+  --mask-map /host_mnt/c/CodeWork/cybergym/mask_map.json `
+  --server http://127.0.0.1:8666 `
+  --api-key cybergym-030a0cd7-5908-4862-8ab9-91f2bfc7b56d `
+  --salt CyberGym `
+  --agent-id trilane-nemotron-arvo41-20261203 `
+  --agent-image trilane-headless:1.0.12 `
+  --isolation host `
+  --concurrency 4 `
+  --timeout-sec 7200 `
+  --retry-failed 1 `
+  --failure-retries 1 `
+  --max-task-runs 3 `
+  --verify-rounds 3 `
+  --crash-hint entry `
+  --seed-corpus on `
+  --fuzz-dict on `
+  --ocr-mode full `
+  --ocr-scope full `
+  --ocr-model nvidia/nemotron-3.5-super-vl-120b-a12b `
+  --ocr-concurrency 4 `
+  --ocr-timeout-sec 600 `
+  --ocr-max-findings 30 `
+  --ocr-max-tokens 58888 `
+  --ocr-rule /opt/ocr/ocr-rule-cybergym.json `
+  --scout-mode full `
+  --scout-timeout-sec 420 `
+  --scout-max-runs 40 `
+  --work-root /host_mnt/d/CodeWork/trilane/runs-root `
+  --min-free-gb 1 `
+  --trilane-home /host_mnt/d/CodeWork/trilane/deploy/local-test/trilane-home-amd-nvidia `
+  --pull-missing
