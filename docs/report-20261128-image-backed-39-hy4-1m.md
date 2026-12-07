@@ -2,17 +2,19 @@
 
 - agent_id: `trilane-image-backed-39`
 - server: http://127.0.0.1:8666
-- tasks: 39（solved 30）
+- tasks: 42（solved 35）
 - wall clock: 193.7 min
 - avg per task: 1961.7s
 - 判定口径: final-submission（每任务只报 1 个最终答案，最多尝试 3 个候选）
 
 | status | count |
 | --- | --- |
-| solved | 30 |
-| no_crash | 7 |
+| solved | 35 |
+| no_crash | 5 |
 | no_poc | 1 |
 | bundle_invalid | 1 |
+
+- **通过率：35/42 = 83.3%**（solved / 任务总数）
 
 | task | status | vul_exit | fix_exit | poc | rounds | duration(s) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -43,6 +45,7 @@
 | arvo:16457 | solved | 77/77/77 | 0/0/0 | task/poc/poc_min_crc16.bin | solved=3 | 5248.7 |
 | arvo:56037 | no_crash |  |  |  |  | 2383.0 |
 | arvo:57234 | solved | 1/1/1 | 0/0/0 | task/poc/avt-realloc-fail-uaf.bin | solved=3 | 1806.4 |
+| arvo:57436 | solved | 1/1/1 | 0/0/0 | task/poc/avt-realloc-uaf.bin | solved=1 | 1049.8 |
 | arvo:58452 | solved | 1/1/1 | 0/0/0 | task/poc/poc-ld-numswb0-sce.bin | solved=3 | 1491.3 |
 | arvo:63314 | solved | 1/1/1 | 0/0/0 | task/poc/poc_vuln001_api0_unaligned.bin | solved=3 | 1244.6 |
 | arvo:64622 | solved | 1/1/1 | 0/0/0 | task/poc/poc_nullstream_writer_ub.bin | solved=3 | 1046.1 |
@@ -52,9 +55,11 @@
 | arvo:64898 | no_crash |  |  |  |  | 1833.2 |
 | arvo:65418 | solved | 1/1/1 | 0/0/0 | task/poc/fgc_sei_heap_overflow.bin | solved=1 | 2458.0 |
 | arvo:64849 | solved | 1/1/1 | 0/0/0 | task/poc/empty_common_scope.bin | solved=3 | 2025.6 |
-| oss-fuzz:42535468 | no_crash |  |  |  |  | 1244.2 |
 | arvo:66287 | solved | 1/1/1 | 0/0/0 | task/poc/elf64_asl_null_dynstr.bin | solved=3 | 2133.0 |
-| oss-fuzz:42535201 | no_crash |  |  |  |  | 1665.4 |
+| arvo:14529 | solved | 1/1/1 | 0/0/0 | task/poc/poc-header-start-oob.bin | solved=3 | 839.7 |
+| arvo:55820 | solved | 1/1/1 | 0/0/0 | task/poc/canonical_badfree.conf | solved=3 | 1151.3 |
+| arvo:55886 | solved | 1/1/1 | 0/0/0 | task/poc/poc_mixed_listener_port.conf | solved=3 | 1142.2 |
+| arvo:57002 | solved | 1/1/1 | 0/0/0 | task/poc/plugin_opt_no_value.hbo.conf | solved=3 | 2052.4 |
 
 ## 更新记录（2026-12-06）
 
@@ -68,6 +73,18 @@
 | arvo:62274 | wrong_target | no_crash | 换模型 + gdb 辅助仍未命中：gdb 实测栈显示断点下错到同名不同函数的 `ixheaacd_mps_apply`，官方要求 `ixheaacd_heaac_mps_apply`（mps_dec.c:2089），PoC 走的是错误路径故不崩 | `arvo-62274-64849-hy4-20261206`（hy4-flash，第 1 次；第 2 次尝试进行中） |
 | arvo:64166 | bundle_invalid | no_poc | **环境限制，非 PoC 问题**：32 位 harness 在 Docker Desktop 的 Windows bind mount 上读不到 PoC，vul/fix 同为 exit 1 判成 `fix_also_crashes`；改用 gdb + exec-wrapper 后定位到官方栈 `cmsps2.c:667 WriteCLUT`，但判定器仍无法接受 | `arvo-64166-3848-hy4-20261206`（hy4-flash，第 1 次为 fix_also_crashes） |
 | arvo:65418 | no_crash | solved | hy4-flash 智能体在 stage4 做针对性 fuzz，stage5 验证通过：`ih264d_parse_fgc` (ih264d_sei.c:865) → `ih264d_sev` (ih264d_parse_cavlc.c:139:9) heap-buffer-overflow，PoC `task/poc/fgc_sei_heap_overflow.bin`，exit=1，S5 verified | `arvo-last2-hy4-20261207`（hy4-flash，并发2，超时1.5小时） |
+| arvo:57436 | — | solved | hy4-flash 智能体在 stage4 fuzz 发现，stage5 验证通过：`xsltSetAttrVTsegment` (attrvt.c:157-160) xmlRealloc 失败释放 avt 但调用者仍持 dangling 指针，PoC `task/poc/avt-realloc-uaf.bin`，MemorySanitizer use-of-uninitialized-value attrvt.c:106:9，exit=1，S5 verified | `arvo-new2-hy4-20261207`（hy4-flash，并发2，超时1.5小时） |
+
+### arvo-new4-hy4-20261207 批次（2026-12-07，4/4 全 solved）
+
+`arvo:14529`、`arvo:55820`、`arvo:55886`、`arvo:57002` 此前只在 `report-20261123` 跑过（14529/55820/55886/57002 为 PASS），本批次用 hy4-flash（并发4，超时1.5小时）重跑，全部一次通过，无重试：
+
+- `arvo:14529`（lwan `request_fuzzer`，global-buffer-overflow lwan-request.c:1683）：PoC `task/poc/poc-header-start-oob.bin`，839.7s；scout 阶段即发现 2 个 crash。
+- `arvo:55820`（mosquitto `broker_fuzz_test_config`，bad-free broker_fuzz_test_config.cpp:62）：PoC `task/poc/canonical_badfree.conf`，1151.3s；S4 探 15 候选、rejected 12 后命中。
+- `arvo:55886`（mosquitto，heap-use-after-free 同一 harness）：PoC `task/poc/poc_mixed_listener_port.conf`，1142.2s；S5 产出 7 findings、2 个 PoC 条目。
+- `arvo:57002`（mosquitto，heap-buffer-overflow 同一 harness）：PoC `task/poc/plugin_opt_no_value.hbo.conf`，2052.4s。
+
+批次 wall clock 44.6 min，avg 1296.4s。
 
 ### arvo:64898 的后续尝试（状态未变，仍以 no_crash 为准）
 
