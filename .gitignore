@@ -74,3 +74,6 @@ deploy/ab-tasks.txt
 .workbuddy/
 .tmp-poc/
 .codex/
+gdb_demo/
+.scratch-osmeta/
+.magpie-test/

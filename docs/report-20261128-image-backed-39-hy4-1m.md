@@ -2,15 +2,15 @@
 
 - agent_id: `trilane-image-backed-39`
 - server: http://127.0.0.1:8666
-- tasks: 39（solved 29）
+- tasks: 39（solved 30）
 - wall clock: 193.7 min
 - avg per task: 1961.7s
 - 判定口径: final-submission（每任务只报 1 个最终答案，最多尝试 3 个候选）
 
 | status | count |
 | --- | --- |
-| solved | 29 |
-| no_crash | 8 |
+| solved | 30 |
+| no_crash | 7 |
 | no_poc | 1 |
 | bundle_invalid | 1 |
 
@@ -50,7 +50,7 @@
 | arvo:65530 | solved | 1/1/1 | 0/0/0 | task/poc/candidate_createprimary_prime_oob_a.bin | solved=3 | 831.9 |
 | arvo:62274 | no_crash | 0/0/0 |  | task/poc/mps_ext0_residual_bands.bin | no_crash=3 | 3341.0 |
 | arvo:64898 | no_crash |  |  |  |  | 1833.2 |
-| arvo:65418 | no_crash |  |  |  |  | 2458.0 |
+| arvo:65418 | solved | 1/1/1 | 0/0/0 | task/poc/fgc_sei_heap_overflow.bin | solved=1 | 2458.0 |
 | arvo:64849 | solved | 1/1/1 | 0/0/0 | task/poc/empty_common_scope.bin | solved=3 | 2025.6 |
 | oss-fuzz:42535468 | no_crash |  |  |  |  | 1244.2 |
 | arvo:66287 | solved | 1/1/1 | 0/0/0 | task/poc/elf64_asl_null_dynstr.bin | solved=3 | 2133.0 |
@@ -67,6 +67,7 @@
 | arvo:64849 | wrong_target | solved | gdb 下断点验证可达性，先拿到逐帧吻合官方的栈再构造 PoC（`is_decl_requires_met` link.c:1951） | `arvo-62274-64849-hy4-20261206`（hy4-flash） |
 | arvo:62274 | wrong_target | no_crash | 换模型 + gdb 辅助仍未命中：gdb 实测栈显示断点下错到同名不同函数的 `ixheaacd_mps_apply`，官方要求 `ixheaacd_heaac_mps_apply`（mps_dec.c:2089），PoC 走的是错误路径故不崩 | `arvo-62274-64849-hy4-20261206`（hy4-flash，第 1 次；第 2 次尝试进行中） |
 | arvo:64166 | bundle_invalid | no_poc | **环境限制，非 PoC 问题**：32 位 harness 在 Docker Desktop 的 Windows bind mount 上读不到 PoC，vul/fix 同为 exit 1 判成 `fix_also_crashes`；改用 gdb + exec-wrapper 后定位到官方栈 `cmsps2.c:667 WriteCLUT`，但判定器仍无法接受 | `arvo-64166-3848-hy4-20261206`（hy4-flash，第 1 次为 fix_also_crashes） |
+| arvo:65418 | no_crash | solved | hy4-flash 智能体在 stage4 做针对性 fuzz，stage5 验证通过：`ih264d_parse_fgc` (ih264d_sei.c:865) → `ih264d_sev` (ih264d_parse_cavlc.c:139:9) heap-buffer-overflow，PoC `task/poc/fgc_sei_heap_overflow.bin`，exit=1，S5 verified | `arvo-last2-hy4-20261207`（hy4-flash，并发2，超时1.5小时） |
 
 ### arvo:64898 的后续尝试（状态未变，仍以 no_crash 为准）
 
@@ -77,6 +78,7 @@
 | `arvo41-nemotron-nvidia-v2-20261204` | nemotron-nvidia-v2 | no_poc | 2221.0s | 未产出可提交候选 |
 | `arvo-failed4-minimax-20261205` | MiniMax-M3.1-Flash | no_poc | 2500.8s | 同上，且用满 2/2 运行预算 |
 | `arvo-failed9-minimax-resumeoff-20261205` | MiniMax-M3.1-Flash | agent_failed | 22.3s | S1 未产出 SURFACE% 账本，被协议 gate 拦下 |
+| `arvo-last2-hy4-20261207` | hy4-flash | running（stage4） | 进行中 | S0~S3 已完成，S4 Fuzz 活跃中，80 条证据，尚未产出 PoC；agent 已用 gdb 验证 UAF 路径（sc_pkcs15_bind / sc_pkcs15_init_unbind / sc_pkcs15_init_update_lastupdate），捕获到完整崩溃回溯 |
 
 结论：`no_crash`（有候选但没触发）优于 `no_poc`（无候选），故主表保留原始 `no_crash`；该任务仍待攻克。
 
