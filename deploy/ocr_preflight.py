@@ -118,6 +118,8 @@ def settings_from_args(args: object) -> OcrSettings:
             "OCR_LLM_AUTH_HEADER",
             "OCR_LLM_EXTRA_HEADERS",
             "OCR_LLM_TIMEOUT",
+            "OCR_LLM_MAX_RETRIES",
+            "OCR_LLM_RETRY_ALL_ERRORS",
         )
         if os.environ.get(key)
     }
