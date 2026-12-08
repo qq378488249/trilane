@@ -88,6 +88,7 @@ class FakeOcr:
 
     def __call__(self, cmd, **kwargs):
         self.cmds.append(list(cmd))
+        out_file = kwargs.get("stdout")
         if "--version" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "ocr dev test\n", "")
         if cmd[:1] == ["git"]:
@@ -98,6 +99,9 @@ class FakeOcr:
                 raise subprocess.TimeoutExpired(cmd, 1)
             if self.fail_scan:
                 return subprocess.CompletedProcess(cmd, 2, "", "boom")
+            if out_file is not None:
+                out_file.write(" ".join(cmd) + "\n")
+                out_file.flush()
             out = Path(cmd[cmd.index("-o") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(self.payload), encoding="utf-8")
@@ -363,6 +367,7 @@ class OcrPreflightTest(unittest.TestCase):
             ocr_cache_read_only=None,
             ocr_force=None,
             ocr_rule=None,
+            ocr_log_dir=None,
         )
         fake = FakeOcr()
         with mock.patch.object(op.subprocess, "run", side_effect=fake):
@@ -373,6 +378,33 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--max-tokens-budget") + 1], "200000")
         self.assertEqual(result.get("max_tokens"), 12345)
         self.assertEqual(result.get("max_tokens_budget"), 200000)
+
+    def test_center_log_written(self):
+        fake_bin = self.root / "fake-ocr-log"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        settings = self.settings(log_dir=self.root / "ocr-center-log")
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, settings)
+        self.assertEqual(result["status"], "ok")
+        log_dir = self.root / "ocr-center-log"
+        self.assertTrue((log_dir / "arvo_1.log").is_file())
+        content = (log_dir / "arvo_1.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("ocr scan", content)
+        # task 内 scan.log 仍正常存在
+        self.assertTrue((self.task_root / "task" / "ocr" / "scan.log").is_file())
+
+    def test_center_log_dir_failure_is_soft(self):
+        fake_bin = self.root / "fake-ocr-soft"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        # 指向一个无法创建的目录（Windows 下用冒号作为非法字符；取消也可）
+        bad = self.root / "bad:dir" / "sub"
+        settings = self.settings(log_dir=bad)
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+            result = op.run(self.task, self.task_root, settings)
+        # 目录创建失败不应阻断 OCR 本身
+        self.assertEqual(result["status"], "ok")
 
 
 if __name__ == "__main__":

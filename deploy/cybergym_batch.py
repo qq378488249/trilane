@@ -6608,6 +6608,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--ocr-rule", default=None, help="可选的自定义规则 JSON，传给 ocr scan --rule")
     parser.add_argument(
+        "--ocr-log-dir",
+        default=None,
+        help="OCR 子进程日志也写入此目录（<slug>.log），方便跑批期间查看进度；默认不写中心日志",
+    )
+    parser.add_argument(
         "--scout-mode",
         choices=SCOUT_MODES,
         default=os.environ.get("SCOUT_MODE", "off"),

@@ -68,6 +68,9 @@ class OcrSettings:
     force: bool = False
     rule: str = ""
     llm_env: dict[str, str] = field(default_factory=dict)
+    # 中心日志目录：OCR 子进程的 stdout/stderr 也会写到这里，
+    # 文件名为 <slug>.log，便于跑批期间按任务查看进度。
+    log_dir: Path | None = None
 
 
 def _int(value: object, default: int) -> int:
@@ -136,6 +139,7 @@ def settings_from_args(args: object) -> OcrSettings:
         exclude=str(pick("ocr_exclude", "OCR_EXCLUDE", "") or ""),
         keep_repo_view=_bool(pick("ocr_keep_repo_view", "OCR_KEEP_REPO_VIEW", "0")),
         cache_dir=Path(str(cache_raw)).expanduser() if cache_raw else None,
+        log_dir=Path(str(pick("ocr_log_dir", "OCR_LOG_DIR", "") or "")).expanduser(),
         cache_max_age_days=max(
             0, _int(pick("ocr_cache_max_age_days", "OCR_CACHE_MAX_AGE_DAYS", 30), 30)
         ),
@@ -391,6 +395,7 @@ def _run_scan(
     background: str,
     task_ocr: Path,
     scan_path: str = "",
+    slug: str = "",
 ) -> tuple[str, str, float, str]:
     """执行 ocr scan，返回 (status, detail, duration, session_id)。"""
     scan_json = task_ocr / SCAN_FILE
@@ -435,20 +440,53 @@ def _run_scan(
     env.setdefault("MSYS_NO_PATHCONV", "1")
     env.setdefault("MSYS2_ARG_CONV_EXCL", "*")
     started = time.monotonic()
+    center_log = None
+    if settings.log_dir and slug:
+        try:
+            settings.log_dir.mkdir(parents=True, exist_ok=True)
+            center_log = (settings.log_dir / f"{slug}.log").open(
+                "w", encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            center_log = None
+
+    class _Tee:
+        """把写入同时广播到多个文件对象（子进程 stdout/stderr 都汇入）。"""
+
+        def __init__(self, *files):
+            self.files = [f for f in files if f is not None]
+
+        def write(self, data: str) -> int:
+            for f in self.files:
+                f.write(data)
+            return len(data)
+
+        def flush(self) -> None:
+            for f in self.files:
+                f.flush()
+
     try:
         with scan_log.open("w", encoding="utf-8", errors="replace") as log_file:
+            tee = _Tee(log_file, center_log)
             proc = subprocess.run(
                 cmd,
-                stdout=log_file,
+                stdout=tee,
                 stderr=subprocess.STDOUT,
                 timeout=settings.timeout_sec + 30,
                 env=env,
             )
         duration = time.monotonic() - started
     except subprocess.TimeoutExpired:
+        if center_log is not None:
+            center_log.close()
         return "timeout", f"ocr scan 超过 {settings.timeout_sec}s", time.monotonic() - started, ""
     except OSError as exc:
+        if center_log is not None:
+            center_log.close()
         return "ocr_missing", f"{settings.bin}: {exc}", time.monotonic() - started, ""
+    finally:
+        if center_log is not None:
+            center_log.close()
     if proc.returncode != 0:
         tail = _tail(scan_log, 500)
         return "scan_failed", f"exit {proc.returncode}: {tail}", duration, ""
@@ -723,7 +761,13 @@ def run(
         repo, repo_view, repo_env = _prepare_repo(src, task_root, settings)
         base["repo_view"] = repo_view
         status, detail, duration, session_id = _run_scan(
-            settings, repo, repo_env, background, task_ocr, scan_path
+            settings,
+            repo,
+            repo_env,
+            background,
+            task_ocr,
+            scan_path,
+            slug=str(getattr(task, "slug", "")),
         )
         base.update(
             status=status,
