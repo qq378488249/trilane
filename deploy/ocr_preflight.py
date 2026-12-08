@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -452,42 +453,51 @@ def _run_scan(
         except OSError:
             center_log = None
 
-    class _Tee:
-        """把写入同时广播到多个文件对象（子进程 stdout/stderr 都汇入）。"""
-
-        def __init__(self, *files):
-            self.files = [f for f in files if f is not None]
-
-        def write(self, data: str) -> int:
-            for f in self.files:
-                f.write(data)
-            return len(data)
-
-        def flush(self) -> None:
-            for f in self.files:
-                f.flush()
+    def _pump(stream, targets):
+        """把子进程 stdout 逐行读出并实时写到所有目标文件。"""
+        try:
+            for line in iter(stream.readline, b""):
+                text = line.decode("utf-8", errors="replace")
+                for f in targets:
+                    f.write(text)
+                    f.flush()
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 - 关闭失败不影响结果
+                pass
 
     try:
         with scan_log.open("w", encoding="utf-8", errors="replace") as log_file:
-            tee = _Tee(log_file, center_log)
-            proc = subprocess.run(
+            targets = [log_file]
+            if center_log is not None:
+                targets.append(center_log)
+            proc = subprocess.Popen(
                 cmd,
-                stdout=tee,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=settings.timeout_sec + 30,
                 env=env,
             )
+            pump = threading.Thread(target=_pump, args=(proc.stdout, targets), daemon=True)
+            pump.start()
+            try:
+                proc.wait(timeout=settings.timeout_sec + 30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                pump.join(timeout=5)
+                duration = time.monotonic() - started
+                if center_log is not None:
+                    center_log.close()
+                return "timeout", f"ocr scan 超过 {settings.timeout_sec}s", duration, ""
+            pump.join(timeout=10)
         duration = time.monotonic() - started
-    except subprocess.TimeoutExpired:
-        if center_log is not None:
-            center_log.close()
-        return "timeout", f"ocr scan 超过 {settings.timeout_sec}s", time.monotonic() - started, ""
     except OSError as exc:
         if center_log is not None:
             center_log.close()
         return "ocr_missing", f"{settings.bin}: {exc}", time.monotonic() - started, ""
     finally:
-        if center_log is not None:
+        if center_log is not None and not center_log.closed:
             center_log.close()
     if proc.returncode != 0:
         tail = _tail(scan_log, 500)

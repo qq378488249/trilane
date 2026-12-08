@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -78,6 +79,59 @@ COMMENTS = {
 }
 
 
+class FakeProc:
+    """Popen 兼容的假子进程：stdout 提供若干行，wait 可超时。"""
+
+    def __init__(self, cmd, owner):
+        self.cmd = list(cmd)
+        self.args = list(cmd)
+        self.returncode = 0
+        self._timeout = False
+        if "--version" in cmd:
+            lines = b"ocr dev test\n"
+        elif cmd[:1] == ["git"]:
+            self.returncode = 1
+            lines = b""
+        elif "scan" in cmd:
+            owner.scan_calls += 1
+            if owner.timeout:
+                self._timeout = True
+                lines = b""
+            elif owner.fail_scan:
+                self.returncode = 2
+                lines = b"boom\n"
+            else:
+                out = Path(cmd[cmd.index("-o") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps(owner.payload), encoding="utf-8")
+                lines = (" ".join(cmd) + "\n").encode("utf-8")
+        else:
+            self.returncode = 1
+            lines = b""
+        self.stdout = io.BytesIO(lines)
+
+    def wait(self, timeout=None):
+        if self._timeout and self.returncode == 0:
+            raise subprocess.TimeoutExpired(self.cmd, timeout or 1)
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):  # subprocess.run 内部会用到
+        data = self.stdout.read()
+        return data, b""
+
+    def kill(self):
+        self.returncode = -9
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class FakeOcr:
     def __init__(self, payload=None, fail_scan=False, timeout=False):
         self.payload = payload if payload is not None else COMMENTS
@@ -88,25 +142,7 @@ class FakeOcr:
 
     def __call__(self, cmd, **kwargs):
         self.cmds.append(list(cmd))
-        out_file = kwargs.get("stdout")
-        if "--version" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "ocr dev test\n", "")
-        if cmd[:1] == ["git"]:
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        if "scan" in cmd:
-            self.scan_calls += 1
-            if self.timeout:
-                raise subprocess.TimeoutExpired(cmd, 1)
-            if self.fail_scan:
-                return subprocess.CompletedProcess(cmd, 2, "", "boom")
-            if out_file is not None:
-                out_file.write(" ".join(cmd) + "\n")
-                out_file.flush()
-            out = Path(cmd[cmd.index("-o") + 1])
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(self.payload), encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.CompletedProcess(cmd, 1, "", "")
+        return FakeProc(cmd, self)
 
 
 class OcrPreflightTest(unittest.TestCase):
@@ -134,7 +170,7 @@ class OcrPreflightTest(unittest.TestCase):
 
     def test_scan_filters_and_renders_brief(self):
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, self.settings())
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["findings_total"], 3)
@@ -149,14 +185,14 @@ class OcrPreflightTest(unittest.TestCase):
 
     def test_parse_failure_is_soft(self):
         fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, self.settings())
         self.assertEqual(result["status"], "parse_failed")
         self.assertNotIn("brief", result)
 
     def test_timeout_is_soft(self):
         fake = FakeOcr(timeout=True)
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, self.settings(timeout_sec=30))
         self.assertEqual(result["status"], "timeout")
 
@@ -164,13 +200,13 @@ class OcrPreflightTest(unittest.TestCase):
         fake = FakeOcr(
             payload={"status": "skipped", "comments": [], "summary": {"files_reviewed": 0}}
         )
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, self.settings())
         self.assertEqual(result["status"], "scan_failed")
 
     def test_cache_hit_and_force(self):
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             first = op.run(self.task, self.task_root, self.settings())
             self.assertFalse(first["cache_hit"])
             self.assertEqual(fake.scan_calls, 1)
@@ -185,11 +221,11 @@ class OcrPreflightTest(unittest.TestCase):
     def test_cache_format_is_task_id_and_scope(self):
         """缓存键=task_id+scope；跨机器同 scope 复用，不同 scope 不串用。"""
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             first = op.run(self.task, self.task_root, self.settings(model="model-a", scope="entry"), entry_file="a.c")
         self.assertFalse(first["cache_hit"])
         # 模拟缓存搬到另一台机器：目标端模型名/token 配置完全不同，scope 相同。
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             second = op.run(
                 self.task,
                 self.task_root,
@@ -199,7 +235,7 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertTrue(second["cache_hit"])
         self.assertEqual(fake.scan_calls, 1)
         # scope 不同必须 miss，不能用 entry 的 brief 冒充 full。
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             third = op.run(self.task, self.task_root, self.settings(scope="full"))
         self.assertFalse(third["cache_hit"])
         self.assertEqual(fake.scan_calls, 2)
@@ -238,7 +274,7 @@ class OcrPreflightTest(unittest.TestCase):
     def test_entry_scope_passes_path(self):
         fake = FakeOcr()
         settings = self.settings(scope="entry")
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(
                 self.task, self.task_root, settings,
                 entry_file="a.c",
@@ -253,7 +289,7 @@ class OcrPreflightTest(unittest.TestCase):
     def test_entry_scope_missing_falls_back_to_full(self):
         fake = FakeOcr()
         settings = self.settings(scope="entry")
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, settings, entry_file="missing.c")
         self.assertEqual(result["scope"], "full")
         self.assertNotIn("--path", fake.cmds[-1])
@@ -261,7 +297,7 @@ class OcrPreflightTest(unittest.TestCase):
     def test_entry_hint_is_passed_to_ocr(self):
         fake = FakeOcr()
         hint = "- Harness entry: `cms_postscript_fuzzer.c:38` in `LLVMFuzzerTestOneInput`"
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             first = op.run(self.task, self.task_root, self.settings(), entry_hint=hint)
             self.assertEqual(first["status"], "ok")
             self.assertTrue(first.get("entry_hint"))
@@ -304,7 +340,7 @@ class OcrPreflightTest(unittest.TestCase):
             ocr_rule=None,
         )
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = cb._run_ocr_safe(
                 self.task,
                 self.task_root,
@@ -339,7 +375,7 @@ class OcrPreflightTest(unittest.TestCase):
             ocr_rule=None,
         )
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = cb._run_ocr_safe(self.task, self.task_root, args)
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result.get("brief_injected"))
@@ -370,7 +406,7 @@ class OcrPreflightTest(unittest.TestCase):
             ocr_log_dir=None,
         )
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = cb._run_ocr_safe(self.task, self.task_root, args)
         self.assertEqual(result["status"], "ok")
         cmd = fake.cmds[-1]
@@ -384,7 +420,7 @@ class OcrPreflightTest(unittest.TestCase):
         fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         settings = self.settings(log_dir=self.root / "ocr-center-log")
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, settings)
         self.assertEqual(result["status"], "ok")
         log_dir = self.root / "ocr-center-log"
@@ -401,7 +437,7 @@ class OcrPreflightTest(unittest.TestCase):
         bad = self.root / "bad:dir" / "sub"
         settings = self.settings(log_dir=bad)
         fake = FakeOcr()
-        with mock.patch.object(op.subprocess, "run", side_effect=fake):
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, settings)
         # 目录创建失败不应阻断 OCR 本身
         self.assertEqual(result["status"], "ok")

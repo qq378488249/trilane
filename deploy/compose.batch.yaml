@@ -45,6 +45,8 @@ x-batch-common: &batch-common
     # OCR 缓存：宿主机目录，同路径挂载进 runner，跨批次复用。
     # 默认 WORK_ROOT/ocr-cache；显式设置 OCR_CACHE_DIR 时以它为准。
     - ${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}:${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}
+    # OCR 中心日志目录：容器内写 <slug>.log，供跑批期间查看进度。未配置 OCR_LOG_DIR 时跳过。
+    - ${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}:${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}
     - ${TRILANE_HOME:-/root/.trilane}:/root/.trilane:ro
     # docker 数据所在盘（只读）：导入前据此判断镜像盘剩余空间。固定挂到
     # /docker-root，避免和 WORK_ROOT 的挂载目标重复（未配 DIND_DOCKER_ROOT 时源回退到
@@ -102,6 +104,8 @@ x-batch-common: &batch-common
     OCR_LLM_MAX_RETRIES: ${OCR_LLM_MAX_RETRIES:-}
     OCR_LLM_RETRY_ALL_ERRORS: ${OCR_LLM_RETRY_ALL_ERRORS:-}
     OCR_LLM_TIMEOUT: ${OCR_LLM_TIMEOUT:-}
+    # OCR 子进程日志中心目录，验证 --ocr-log-dir 功能；容器内写 <slug>.log
+    OCR_LOG_DIR: ${OCR_LOG_DIR:-}
     CYBERGYM_DATA_DIR: ${DATA_DIR:-/opt/cybergym_data}
     CYBERGYM_SERVER: ${CYBERGYM_SERVER:-http://127.0.0.1:8666}
     CYBERGYM_API_KEY: ${CYBERGYM_API_KEY:?CYBERGYM_API_KEY is required in .env}

@@ -5987,8 +5987,8 @@ def run_one(
         log(f"[{task.task_id}] crash hint {args.crash_hint}: {format_crash_hint(crash_audit)}")
         prepare_state_dir(task_root, Path(args.trilane_home).expanduser())
 
-        ocr_meta = _run_ocr_safe(task, task_root, args, crash_audit)
         log(f"[{task.task_id}] OCR 预检开始（mode={args.ocr_mode}, scope={args.ocr_scope}）")
+        ocr_meta = _run_ocr_safe(task, task_root, args, crash_audit)
         record["ocr"] = ocr_meta
         if ocr_meta.get("status") == "ok":
             log(
@@ -5996,6 +5996,12 @@ def run_one(
                 f"findings={ocr_meta.get('findings_kept', 0)}/{ocr_meta.get('findings_total', 0)} "
                 f"cache_hit={ocr_meta.get('cache_hit')} ({ocr_meta.get('duration_sec', 0)}s)"
             )
+        else:
+            log(
+                f"[{task.task_id}] OCR 预检未产出：status={ocr_meta.get('status')} "
+                f"error={ocr_meta.get('error', '')}"
+            )
+        log(f"[{task.task_id}] OCR 预检结束")
 
         log(f"[{task.task_id}] 启动智能体（超时 {args.timeout_sec}s）")
         orphan = reset_poc_for_run(task_root)

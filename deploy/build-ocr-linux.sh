@@ -9,7 +9,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-src="${OCR_SRC:-D:/CodeWork/audit/open-code-review}"
+src="${OCR_SRC:-D:/CodeWork/open-code-review}"
 out="${here}/ocr"
 builder="${OCR_BUILDER_IMAGE:-docker.1ms.run/library/golang:1.25}"
 goproxy="${GOPROXY:-https://goproxy.cn,direct}"
