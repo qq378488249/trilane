@@ -29,6 +29,7 @@
 | `compose.batch.yaml` | 推荐方式：compose 编排（`network_mode: host` + 同路径挂载） |
 | `.env.example` | 配置模板，复制成 `.env` 后填 |
 | `tasks/tasks.txt` | 任务列表，一行一个 id |
+| `codeql/` | CodeQL 预检运行时：安装脚本 + 只读 CLI 目录（`home/` 是生成物，不入库） |
 | `images/` | **已导出的镜像包**，拷到服务器直接 `docker load` |
 | `README.md` | 本文件 |
 
@@ -569,8 +570,9 @@ task/codeql/
   db/                    # 仅 CODEQL_KEEP_DB=1 时保留
 ```
 
-镜像里已装 `gcc` / `g++` / `libc6-dev`。BMN 不编译目标，但提取器需要探测系统
-include 路径；没有头文件时连 `<string.h>` 都打不开，安全查询基本产不出结果。
+镜像里已装 `gcc` / `g++` / `libc6-dev`（镜像体积因此增加约 200MB）。BMN
+不编译目标，但提取器需要探测系统 include 路径；没有头文件时连
+`<string.h>` 都打不开，安全查询基本产不出结果。
 
 ---
 

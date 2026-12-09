@@ -10,8 +10,8 @@ codeql database analyze <suite> --format=sarif-latest
 结果过滤/排序后写成 `task/codeql/CODEQL_BRIEF.md`，追加到 `TASK.md`。
 
 CodeQL CLI 体积很大（Linux 包约 418MB zip、解包约 745MB，查询包约 53MB），
-**不打进
-`trilane-batch-runner` 镜像**，而是放在本目录的 `home/`，由 compose 只读挂载：
+**不打进 `trilane-batch-runner` 镜像**，而是放在本目录的 `home/`，由 compose
+只读挂载：
 
 ```yaml
 - ${CODEQL_HOME:-./codeql/home}:/opt/codeql:ro
@@ -33,6 +33,12 @@ CodeQL CLI 体积很大（Linux 包约 418MB zip、解包约 745MB，查询包�
 ```bash
 # 默认 v2.27.6；网络慢时支持断点续传，中断后重跑同一条命令即可
 bash deploy/codeql/build-codeql-linux.sh
+
+# 有代理
+https_proxy=http://127.0.0.1:7897 bash deploy/codeql/build-codeql-linux.sh
+# 宿主不是 Linux 时查询包通过 Docker 下载，需要让容器访问宿主代理：
+CODEQL_PACK_PROXY=http://host.docker.internal:7897 \
+  bash deploy/codeql/build-codeql-linux.sh
 
 # 镜像/内网制品库
 CODEQL_URL=https://your-mirror/codeql-linux64.zip \

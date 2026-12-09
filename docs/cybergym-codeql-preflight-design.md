@@ -23,7 +23,8 @@ OCR 依赖模型、按 token 计费，且只能看到被挑出来的文件片段
 2. 只使用预补丁源码、官方 `description.txt` 和已派生的 crash hint；不读取
    `error.txt`、`patch.diff`、fixed 源码或参考 PoC，保持 level-1 边界。
 3. 统一走 C/C++ 的 `--build-mode=none`：**不编译目标**，对 ARVO/OSS-Fuzz
-   的预补丁树直接提取数据库，避免在编排器容器里引入编译器与项目构建依赖。
+   的预补丁树直接提取数据库；容器只装 `gcc`/`g++`/`libc6-dev` 供提取器探测
+   系统 include，不引入项目自身的构建链。
 4. 结果经过 CWE/严重度/路径/描述关键词/崩溃点亲和度过滤与排序后写入
    `task/codeql/`，并追加到 `TASK.md` 的标记块中。
 5. 失败必须软降级：CLI 缺失、建库失败、查询失败、超时、SARIF 不可解析都不能
@@ -33,8 +34,7 @@ OCR 依赖模型、按 token 计费，且只能看到被挑出来的文件片段
    避免和并发 agent 抢 CPU/内存。
 8. 支持**外部缓存目录**：命中历史扫描时直接复用 brief，不再建库。
 9. CodeQL CLI 体积大（Linux 包约 418MB zip、解包约 745MB，另加约 53MB
-   查询包），**不打进
-   `trilane-batch-runner` 镜像**，而是放在独立目录按只读卷挂载。
+   查询包），**不打进 `trilane-batch-runner` 镜像**，而是放在独立目录按只读卷挂载。
 
 非目标：
 
@@ -76,7 +76,7 @@ CodeQL 的 C/C++ build-mode none（BMN）提取器在 2026-11 才开源合入
 | --- | --- |
 | 把 CLI 烤进跑批镜像 | 否。镜像从 ~70MB 涨到 ~1.6GB，`deploy/images/` 无法回传，磁盘压力大 |
 | 用官方/第三方 CodeQL 容器镜像 | 否。镜像来源不稳定，且需要额外的 docker run 生命周期管理 |
-| **独立目录 + 只读挂载（采用）** | `deploy/codeql/home/` 放解包后的 CLI，compose 挂到容器 `/opt/codeql:ro`，`CODEQL_BIN=/opt/codeql/codeql`；镜像保持原样 |
+| **独立目录 + 只读挂载（采用）** | `deploy/codeql/home/` 放解包后的 CLI，compose 挂到容器 `/opt/codeql:ro`，`CODEQL_BIN=/opt/codeql/codeql`；镜像只增加 `gcc`/`g++`/`libc6-dev`（约 200MB），不拷 CLI |
 
 CLI bundle 只带提取器，**不含查询包**。安装脚本会额外执行
 `codeql pack download codeql/cpp-queries`，把包放进
