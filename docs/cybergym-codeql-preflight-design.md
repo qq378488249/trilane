@@ -344,12 +344,14 @@ not mean the file is safe.
 | status | 含义 | agent 是否继续 |
 | --- | --- | --- |
 | `skipped_off` | `CODEQL_MODE=off` | 是 |
+| `src_missing` | `task/src` 不存在（准备阶段异常） | 是 |
 | `codeql_missing` | 找不到 CLI | 是 |
 | `db_failed` | 建库失败（含 build-mode 不兼容） | 是 |
-| `analyze_failed` | 查询失败（套件缺失等） | 是 |
+| `analyze_failed` | 查询失败（套件/查询包缺失等） | 是 |
 | `timeout` | 超过 `CODEQL_TIMEOUT_SEC` | 是 |
 | `parse_failed` | SARIF 不可读 | 是 |
 | `ok` | 成功（可能 0 条 finding） | 是 |
+| `scan_failed` | 未预期异常（兜底） | 是 |
 | `brief_rejected` | brief 未通过提示词清洗 | 是（已回滚） |
 
 `results.jsonl` 记录字段：
@@ -412,10 +414,16 @@ docker run --rm -v "$PWD/deploy/codeql/home:/opt/codeql:ro" \
       --format=sarif-latest --output /work/scan.sarif'
 ```
 
-本机实测（v2.27.6）：一个 `strcpy` 越界样例在装有 `gcc`/`g++`/`libc6-dev`
-的 Ubuntu 24.04 里被 `cpp/unbounded-write`（CWE-787）命中；同一容器只装
-`libc6-dev` 时因找不到 `bits/libc-header-start.h` / `stddef.h` 而 0 结果，
-因此跑批镜像必须安装编译器头文件。
+本机实测（v2.27.6，Windows + Docker Desktop，跑批镜像内）：
+
+| 用例 | 建库 | 查询 | 结果 |
+| --- | --- | --- | --- |
+| 20 行 `strcpy` 越界样例 | 26–45s | 224–233s | `cpp/unbounded-write`（CWE-787），brief 注入成功 |
+| arvo:3938（yara，205 文件） | 121s | 303s | 5 条 high（CWE-468/732/252/253/121），brief 注入成功 |
+| 同一任务二次运行 | — | — | 缓存命中 1.8s，不启动 CodeQL |
+
+同一容器只装 `libc6-dev` 时因找不到 `bits/libc-header-start.h` / `stddef.h`
+而 0 结果，因此跑批镜像必须安装编译器头文件。
 
 ## 13. 打包与部署
 
