@@ -3490,7 +3490,7 @@ def _codeql_keywords(description: str, crash_audit: dict | None) -> set[str]:
             for part in re.split(r"[_\-]", word):
                 if len(part) >= 4 and part.lower() not in _CODEQL_STOPWORDS:
                     words.add(part.lower())
-    return set(list(words)[:64])
+    return set(sorted(words)[:64])
 
 
 def _codeql_expected_cwes(crash_audit: dict | None) -> set[str]:
