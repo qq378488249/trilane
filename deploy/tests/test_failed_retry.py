@@ -307,6 +307,109 @@ class RunOnePriorInjectionTests(unittest.TestCase):
         self.assertEqual(record["status"], "no_poc")
         self.assertTrue(record["prior_attempts"]["injected"])
 
+    def _make_resume_archive(self) -> None:
+        """铺一份可回放的 stage 存档 + result.json（S2 active）。"""
+        task_root = self.work_root / "arvo_3938"
+        run_dir = (
+            task_root / "state" / "trilane" / "runs" / "trilane-20261115-161706"
+        )
+        for stage in ("stage0", "stage1", "stage2"):
+            stage_dir = run_dir / stage
+            stage_dir.mkdir(parents=True)
+            (stage_dir / "runbook.json").write_text(
+                json.dumps(
+                    {
+                        "objective": "# obj",
+                        "current_stage": stage,
+                        "stages": [],
+                        "status": "Running",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (stage_dir / "status.json").write_text(
+                json.dumps({"status": "Running"}), encoding="utf-8"
+            )
+        out = task_root / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "result.json").write_text(
+            json.dumps(
+                {
+                    "status": "timeout",
+                    "stages": [
+                        {"id": "stage0", "status": "done"},
+                        {"id": "stage1", "status": "done"},
+                        {"id": "stage2", "status": "active"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_timeout_prior_resumes_from_stage(self):
+        """跨批次/重启后，上一轮超时属于基础设施中断：应从回放点续跑，不从 S0 重来。"""
+        self._make_resume_archive()
+
+        def fake(task, task_root, args):
+            return cb.RunOutcome(
+                "completed", 0, 1.0, {"status": "completed", "findings": []}, ""
+            )
+
+        with mock.patch.object(cb, "run_agent", fake):
+            record = cb.run_one(
+                self.task, self._args(), mock.Mock(), self.work_root, ["timeout"]
+            )
+        task_md = (self.work_root / "arvo_3938" / "task" / "TASK.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertTrue(
+            task_md.startswith(
+                "TRILANE_RESUME_RUN% run=trilane-20261115-161706 stage=stage2"
+            ),
+            "超时历史应续跑而不是从 S0 重来",
+        )
+        self.assertNotIn(cb.PRIOR_ATTEMPTS_BEGIN, task_md)
+        self.assertEqual(record["resume_attempts"][0]["from_stage"], "stage2")
+        self.assertEqual(record["resume_attempts"][0]["previous_status"], "interrupted")
+
+    def test_agent_failed_prior_resumes_from_stage(self):
+        """agent_failed 同样是基础设施中断，按续跑处理。"""
+        self._make_resume_archive()
+
+        def fake(task, task_root, args):
+            return cb.RunOutcome(
+                "completed", 0, 1.0, {"status": "completed", "findings": []}, ""
+            )
+
+        with mock.patch.object(cb, "run_agent", fake):
+            cb.run_one(
+                self.task, self._args(), mock.Mock(), self.work_root, ["agent_failed"]
+            )
+        task_md = (self.work_root / "arvo_3938" / "task" / "TASK.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("TRILANE_RESUME_RUN%", task_md.splitlines()[0])
+
+    def test_judged_failure_still_starts_from_s0(self):
+        """判定失败（no_crash 等）仍必须从 S0 重跑并注入历史，不继承回放点。"""
+        self._make_resume_archive()
+
+        def fake(task, task_root, args):
+            return cb.RunOutcome(
+                "completed", 0, 1.0, {"status": "completed", "findings": []}, ""
+            )
+
+        with mock.patch.object(cb, "run_agent", fake):
+            record = cb.run_one(
+                self.task, self._args(), mock.Mock(), self.work_root, ["no_crash"]
+            )
+        task_md = (self.work_root / "arvo_3938" / "task" / "TASK.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("TRILANE_RESUME_RUN%", task_md)
+        self.assertIn(cb.PRIOR_ATTEMPTS_BEGIN, task_md)
+        self.assertEqual(record.get("resume_attempts"), [])
+
 
 class BackfillTests(unittest.TestCase):
     def setUp(self):
