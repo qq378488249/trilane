@@ -146,5 +146,5 @@ echo "查询包：${home}/.codeql/packages"
 echo
 echo "compose 挂载（deploy/.env）："
 echo "  CODEQL_HOME=${home}"
-echo "  CODEQL_BIN=/opt/codeql/codeql"
+echo "  CODEQL_BIN=/opt/codeql/codeql/codeql"
 echo "  CODEQL_MODE=full"

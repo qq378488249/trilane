@@ -55,8 +55,9 @@ ENV PYTHONUNBUFFERED=1 \
     # OCR 预检默认二进制；文件不存在时 OCR_MODE=full 会记 ocr_missing 并继续
     OCR_BIN=/opt/ocr/ocr-linux \
     # CodeQL 预检：CLI 不打进镜像，由 compose 把 deploy/codeql/home 只读挂到
-    # /opt/codeql；CODEQL_MODE=off 时行为不变。查询包在 home/.codeql/packages。
-    CODEQL_BIN=/opt/codeql/codeql \
+    # /opt/codeql；CODEQL_MODE=off 时行为不变。二进制在挂载目录的 codeql/ 子目录，
+    # 查询包在 home/.codeql/packages。
+    CODEQL_BIN=/opt/codeql/codeql/codeql \
     CODEQL_ALLOW_INSTALLATION_ANYWHERE=true \
     # CyberGym 自定义规则：include 全源码类型，防止 test/harness 被默认规则排除
     OCR_RULE=/opt/ocr/ocr-rule-cybergym.json \
