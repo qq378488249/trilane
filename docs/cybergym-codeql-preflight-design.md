@@ -274,6 +274,28 @@ codeql database analyze <db> <suite> [<suite> ...] \
 - 因此聚合官方套件的正确做法是逗号分隔多个 suite，而不是写 `.qls`；
   自定义 `.qls` 只用于聚合自己目录下的 `.ql` 查询。
 
+### 7.1 套件与单查询混用
+
+`CODEQL_SUITE` 的每一项既可以是套件，也可以直接是单个 `.ql` 查询文件；
+两者可以混用，结果合并到同一份 SARIF：
+
+```bash
+CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,\
+/opt/codeql-custom/Critical/NotInitialised.ql
+```
+
+单查询文件不是 `pack:path` 引用，程序会自动把 `home/.codeql/packages`
+加入 `--search-path`；`.ql` 里 `import` 的库需能从 CLI bundle 或该搜索路径解析。
+
+验证结果（一次 analyze 混用套件 + 单查询，23 条 findings 合并输出）：
+
+| 规则 | 数量 | 来源 |
+| --- | --- | --- |
+| non-constant-format | 13 | security-extended 套件 |
+| uncontrolled-allocation-size | 6 | 套件 |
+| path-injection | 1 | 套件 |
+| not-initialised | 3 | 单独追加的 `Critical/NotInitialised.ql` |
+
 ## 8. SARIF 解析、过滤与排序
 
 ### 8.1 提取字段

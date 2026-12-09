@@ -101,6 +101,9 @@ HOME，把 `.codeql/packages` 符号链接过去，所以 `home/` 可以保持�
 CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,codeql/cpp-queries:codeql-suites/cpp-code-quality-extended.qls
 ```
 
+也可以把单个 `.ql` 查询文件混在列表里（如 `...,/opt/codeql-custom/Critical/NotInitialised.ql`），
+结果会合并到同一份 SARIF。
+
 自定义 `.qls` 只能聚合本目录的 `.ql` 查询：CodeQL 的 `queries:` 不接受
 包名，`queries: .` 还要求同目录有 `qlpack.yml`。模板见
 `custom-queries/`。如套件里用到 `from: codeql/suite-helpers`，把

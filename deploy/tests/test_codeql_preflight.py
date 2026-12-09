@@ -428,6 +428,20 @@ class CodeQLPreflightTest(unittest.TestCase):
             self.assertIn(suite, analyze)
         self.assertTrue(cb._is_pack_suite(suites.split(",")[0]))
 
+    def test_suite_and_single_query_mixed(self):
+        fake = FakeCodeQL()
+        suites = (
+            "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,"
+            "/custom/Critical/NotInitialised.ql"
+        )
+        self.run_with(fake, settings=self.settings(suite=suites))
+        analyze = fake.cmds[1]
+        self.assertIn(
+            "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls", analyze
+        )
+        self.assertIn("/custom/Critical/NotInitialised.ql", analyze)
+        self.assertFalse(cb._is_pack_suite("/custom/Critical/NotInitialised.ql"))
+
     def test_multiple_search_paths_and_additional_packs(self):
         fake = FakeCodeQL()
         self.run_with(
