@@ -1,0 +1,11 @@
+# CodeQL CLI 解包目录（生成物，不入库）
+home/*
+!home/.gitkeep
+
+# 下载缓存与临时解包目录
+codeql-linux64.zip
+*.checksum.txt
+.extract.*/
+
+# 本地冒烟测试产物
+.smoke/

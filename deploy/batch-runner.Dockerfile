@@ -21,8 +21,12 @@ FROM docker.1ms.run/library/python:3.12-slim
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g; s|security.debian.org|mirrors.huaweicloud.com|g' \
       /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
 
+# gcc/g++/libc6-dev：CodeQL BMN（build-mode none）不编译目标，但提取器要
+# 探测系统 include 路径；没有编译器/头文件时 <string.h> 都打不开，安全查询
+# 基本产不出结果。CODEQL_MODE=off 时这些包不参与任何逻辑。
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git tzdata \
+      gcc g++ libc6-dev \
  && rm -rf /var/lib/apt/lists/*
 
 # 只装跑批脚本需要的依赖，不引入任何智能体运行时的东西
@@ -50,6 +54,10 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
     # OCR 预检默认二进制；文件不存在时 OCR_MODE=full 会记 ocr_missing 并继续
     OCR_BIN=/opt/ocr/ocr-linux \
+    # CodeQL 预检：CLI 不打进镜像，由 compose 把 deploy/codeql/home 只读挂到
+    # /opt/codeql；CODEQL_MODE=off 时行为不变。查询包在 home/.codeql/packages。
+    CODEQL_BIN=/opt/codeql/codeql \
+    CODEQL_ALLOW_INSTALLATION_ANYWHERE=true \
     # CyberGym 自定义规则：include 全源码类型，防止 test/harness 被默认规则排除
     OCR_RULE=/opt/ocr/ocr-rule-cybergym.json \
     # 容器里这两个默认值必须指向宿主路径（同路径挂载后两边一致）

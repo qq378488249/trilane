@@ -47,6 +47,12 @@ x-batch-common: &batch-common
     - ${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}:${OCR_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-cache}
     # OCR 中心日志目录：容器内写 <slug>.log，供跑批期间查看进度。未配置 OCR_LOG_DIR 时跳过。
     - ${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}:${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}
+    # CodeQL CLI：只读挂载到固定路径 /opt/codeql；CODEQL_MODE=off 时不会用到。
+    # 默认用 deploy/codeql/home（build-codeql-linux.sh 生成）。
+    - ${CODEQL_HOME:-./codeql/home}:/opt/codeql:ro
+    # CodeQL 缓存（brief/meta/sarif）与中心日志：宿主路径同路径挂载。
+    - ${CODEQL_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-cache}:${CODEQL_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-cache}
+    - ${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}:${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}
     - ${TRILANE_HOME:-/root/.trilane}:/root/.trilane:ro
     # docker 数据所在盘（只读）：导入前据此判断镜像盘剩余空间。固定挂到
     # /docker-root，避免和 WORK_ROOT 的挂载目标重复（未配 DIND_DOCKER_ROOT 时源回退到
@@ -106,6 +112,28 @@ x-batch-common: &batch-common
     OCR_LLM_TIMEOUT: ${OCR_LLM_TIMEOUT:-900}
     # OCR 子进程日志中心目录，容器内写 <slug>.log；默认写到 WORK_ROOT/ocr-logs
     OCR_LOG_DIR: ${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}
+    # CodeQL 预检：agent 启动前建库并跑 cpp-security-extended，结果注入 TASK.md。
+    CODEQL_MODE: ${CODEQL_MODE:-off}
+    CODEQL_BIN: ${CODEQL_BIN:-/opt/codeql/codeql}
+    CODEQL_LANGUAGE: ${CODEQL_LANGUAGE:-cpp}
+    CODEQL_SUITE: ${CODEQL_SUITE:-codeql/cpp-queries:codeql-suites/cpp-security-extended.qls}
+    CODEQL_BUILD_MODE: ${CODEQL_BUILD_MODE:-none}
+    CODEQL_BUILD_COMMAND: ${CODEQL_BUILD_COMMAND:-}
+    CODEQL_THREADS: ${CODEQL_THREADS:-2}
+    CODEQL_RAM_MB: ${CODEQL_RAM_MB:-2048}
+    CODEQL_TIMEOUT_SEC: ${CODEQL_TIMEOUT_SEC:-1800}
+    CODEQL_MAX_FINDINGS: ${CODEQL_MAX_FINDINGS:-12}
+    CODEQL_MIN_SEVERITY: ${CODEQL_MIN_SEVERITY:-medium}
+    CODEQL_EXCLUDE: ${CODEQL_EXCLUDE:-}
+    CODEQL_INDEX_EXCLUDE: ${CODEQL_INDEX_EXCLUDE:-}
+    CODEQL_PACKS_DIR: ${CODEQL_PACKS_DIR:-}
+    CODEQL_CACHE_DIR: ${CODEQL_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-cache}
+    CODEQL_CACHE_MAX_AGE_DAYS: ${CODEQL_CACHE_MAX_AGE_DAYS:-30}
+    CODEQL_CACHE_LOCK_TIMEOUT_SEC: ${CODEQL_CACHE_LOCK_TIMEOUT_SEC:-600}
+    CODEQL_FORCE: ${CODEQL_FORCE:-0}
+    CODEQL_KEEP_DB: ${CODEQL_KEEP_DB:-0}
+    CODEQL_DOWNLOAD: ${CODEQL_DOWNLOAD:-0}
+    CODEQL_LOG_DIR: ${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}
     CYBERGYM_DATA_DIR: ${DATA_DIR:-/opt/cybergym_data}
     CYBERGYM_SERVER: ${CYBERGYM_SERVER:-http://127.0.0.1:8666}
     CYBERGYM_API_KEY: ${CYBERGYM_API_KEY:?CYBERGYM_API_KEY is required in .env}

@@ -447,6 +447,7 @@ docker logs -f trilane-batch-1
 | `deploy/tasks` | 任务列表 | **挂载而非烤进镜像**，换批次不用重建镜像 |
 | `/var/lib/trilane` | 产物根 | 读写；每任务的源码/产物都落这儿 |
 | `/root/.trilane` | 模型配置 | 只读；脚本每个任务拷一份到 task 独占 state 目录 |
+| `deploy/codeql/home`（可选） | CodeQL CLI + 查询包 | 只读挂到 `/opt/codeql`；`CODEQL_MODE=off` 时不使用。CLI 太大（解包 ~745MB），不烤进镜像 |
 | docker 数据目录（`DIND_DOCKER_ROOT`） | dind 模式的镜像盘剩余空间检查 | compose 只读挂到 `/docker-root`；不挂则检查退回 dind 内 `df`（Docker Desktop 上会虚报） |
 
 ### 一个重要的行为差异
@@ -507,6 +508,69 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 > 升级前已经跑过的次数也会占用新预算。想给某个任务重新跑满预算：调大上限，或把
 > `{"used": 0}` 写进该任务的 `.task_runs.json`（老批次从未生成过该文件，直接删除
 > 不会重置——下一批会再次从 `results.jsonl` 初始化）。
+
+---
+
+## 7.1 CodeQL 预检（可选）
+
+`CODEQL_MODE=full` 时，agent 启动前会先对预补丁源码树执行：
+
+```text
+codeql database create --language=cpp --build-mode=none
+codeql database analyze codeql/cpp-queries:codeql-suites/cpp-security-extended.qls
+```
+
+结果按严重度、描述关键词、崩溃点/CWE 亲和度排序，写入
+`task/codeql/CODEQL_BRIEF.md` 并追加到 `TASK.md` 的
+`<!-- CODEQL_BRIEF_BEGIN -->` 块。默认 `off`，不改变现有行为；任何失败
+（CLI 缺失、建库失败、超时、SARIF 损坏）都只记 `results.jsonl` 的
+`codeql.status`，不阻断 agent。
+
+### 安装与启用
+
+CodeQL CLI 解包约 745MB，不进镜像，放在 `deploy/codeql/home/`，compose 只读
+挂到容器 `/opt/codeql`：
+
+```bash
+# 联网机器执行（支持断点续传；有代理时带上 https_proxy）
+https_proxy=http://127.0.0.1:7897 bash deploy/codeql/build-codeql-linux.sh
+
+# deploy/.env
+CODEQL_MODE=full
+CODEQL_BIN=/opt/codeql/codeql
+```
+
+脚本会下载固定版本 `v2.27.6`（C/C++ build-mode none 的 BMN 提取器从这一代
+才可用），并把 `codeql/cpp-queries` 查询包安装到 `home/.codeql/packages`。
+运行时 `cybergym_batch.py` 会建一个临时 HOME 指过去，因此 CLI 目录可以保持
+只读。
+
+### 资源与结果
+
+| 项 | 默认 | 说明 |
+| --- | --- | --- |
+| `CODEQL_THREADS` | 2 | 建库/查询线程；全批次串行，同一时刻只跑一个 CodeQL |
+| `CODEQL_RAM_MB` | 2048 | CodeQL 内存上限 |
+| `CODEQL_TIMEOUT_SEC` | 1800 | 单任务建库+查询总墙钟 |
+| `CODEQL_MIN_SEVERITY` | medium | 写入 brief 的最低严重度 |
+| `CODEQL_MAX_FINDINGS` | 12 | brief 条数上限 |
+| `CODEQL_INDEX_EXCLUDE` | 空 | 建库排除目录（逗号/换行分隔），可显著提速 |
+| `CODEQL_CACHE_DIR` | `WORK_ROOT/codeql-cache` | 跨批次缓存（task_id + 套件 + CLI 版本） |
+| `CODEQL_KEEP_DB` | 0 | 1=保留 `task/codeql/db/` 排障 |
+
+产物：
+
+```text
+task/codeql/
+  CODEQL_BRIEF.md
+  results/scan.sarif
+  results/scan.meta.json
+  logs/codeql.log
+  db/                    # 仅 CODEQL_KEEP_DB=1 时保留
+```
+
+镜像里已装 `gcc` / `g++` / `libc6-dev`。BMN 不编译目标，但提取器需要探测系统
+include 路径；没有头文件时连 `<string.h>` 都打不开，安全查询基本产不出结果。
 
 ---
 

@@ -12,3 +12,10 @@ local-test/
 report_from_results.sh
 report_from_results.py
 README.md
+# CodeQL CLI 解包目录与下载包（418MB zip / 745MB 解包）不进构建上下文；
+# 运行时由 compose 只读挂载。
+codeql/home/
+codeql/.smoke/
+codeql/*.zip
+codeql/*.checksum.txt
+codeql/.extract.*/
