@@ -76,7 +76,7 @@ CodeQL 的 C/C++ build-mode none（BMN）提取器在 2026-11 才开源合入
 | --- | --- |
 | 把 CLI 烤进跑批镜像 | 否。镜像从 ~70MB 涨到 ~1.6GB，`deploy/images/` 无法回传，磁盘压力大 |
 | 用官方/第三方 CodeQL 容器镜像 | 否。镜像来源不稳定，且需要额外的 docker run 生命周期管理 |
-| **独立目录 + 只读挂载（采用）** | `deploy/codeql/home/` 放解包后的 CLI，compose 挂到容器 `/opt/codeql:ro`，`CODEQL_BIN=/opt/codeql/codeql`；镜像只增加 `gcc`/`g++`/`libc6-dev`（约 200MB），不拷 CLI |
+| **独立目录 + 只读挂载（采用）** | `deploy/codeql/home/` 放解包后的 CLI，compose 挂到容器 `/opt/codeql:ro`，`CODEQL_BIN=/opt/codeql/codeql/codeql`；镜像只增加 `gcc`/`g++`/`libc6-dev`（约 200MB），不拷 CLI |
 
 CLI bundle 只带提取器，**不含查询包**。安装脚本会额外执行
 `codeql pack download codeql/cpp-queries`，把包放进
@@ -198,9 +198,9 @@ CLI 参数全部有同名环境变量兜底；`CODEQL_MODE=off` 时除日志外�
 | CLI | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--codeql-mode` | `CODEQL_MODE` | `off` | `off` / `full` |
-| `--codeql-bin` | `CODEQL_BIN` | `codeql` | CLI 路径；镜像内固定 `/opt/codeql/codeql` |
+| `--codeql-bin` | `CODEQL_BIN` | `codeql` | CLI 路径；镜像内固定 `/opt/codeql/codeql/codeql` |
 | `--codeql-language` | `CODEQL_LANGUAGE` | `cpp` | 本阶段只支持 cpp |
-| `--codeql-suite` | `CODEQL_SUITE` | `codeql/cpp-queries:codeql-suites/cpp-security-extended.qls` | 查询套件 |
+| `--codeql-suite` | `CODEQL_SUITE` | `codeql/cpp-queries:codeql-suites/cpp-security-extended.qls` | 查询套件；多个用逗号分隔，作为多个位置参数传给 analyze |
 | `--codeql-build-mode` | `CODEQL_BUILD_MODE` | `none` | `none` / `autobuild` / `manual` |
 | `--codeql-build-command` | `CODEQL_BUILD_COMMAND` | 空 | 仅 `manual` 使用 |
 | `--codeql-threads` | `CODEQL_THREADS` | `2` | 建库/查询线程数 |
@@ -210,7 +210,8 @@ CLI 参数全部有同名环境变量兜底；`CODEQL_MODE=off` 时除日志外�
 | `--codeql-min-severity` | `CODEQL_MIN_SEVERITY` | `medium` | `low` / `medium` / `high` / `critical` |
 | `--codeql-exclude` | `CODEQL_EXCLUDE` | 空 | 逗号分隔的路径子串，命中即丢弃 |
 | `--codeql-index-exclude` | `CODEQL_INDEX_EXCLUDE` | 空 | 建库排除目录（传给 BMN 的 `LGTM_INDEX_EXCLUDE`） |
-| `--codeql-packs-dir` | `CODEQL_PACKS_DIR` | 空 | 额外查询包搜索目录（传给 analyze `--search-path`） |
+| `--codeql-packs-dir` | `CODEQL_PACKS_DIR` | 空 | 查询包搜索目录，多个用逗号/换行分隔，逐个传给 `--search-path` |
+| `--codeql-additional-packs` | `CODEQL_ADDITIONAL_PACKS` | 空 | 包依赖搜索目录，传给 `--additional-packs`；自定义 `.qls` 的 `from:` 依赖需要 |
 | `--codeql-cache-dir` | `CODEQL_CACHE_DIR` | 空 = 不复用 | 缓存根目录（宿主路径） |
 | `--codeql-cache-max-age-days` | `CODEQL_CACHE_MAX_AGE_DAYS` | `30` | `0` = 不过期 |
 | `--codeql-force` | `CODEQL_FORCE` | `0` | 忽略缓存 |
@@ -244,19 +245,34 @@ codeql database create <task>/codeql/db \
 ## 7. 查询
 
 ```bash
-codeql database analyze <db> <suite> \
+codeql database analyze <db> <suite> [<suite> ...] \
   --format=sarif-latest \
   --output <task>/codeql/results/scan.sarif \
+  [--search-path <dir> ...] \
+  [--additional-packs <dir> ...] \
   --threads=<CODEQL_THREADS> \
   --ram=<CODEQL_RAM_MB>
 ```
 
 - 默认套件 `cpp-security-extended.qls`，覆盖 CWE-119/120/125/190/416/476/787 等；
-- `CODEQL_SUITE` 可指向内置套件、自定义 `.qls` 或 `custom-queries/` 下的查询；
+- `CODEQL_SUITE` 支持逗号分隔多个套件，直接作为多个位置参数传给 analyze，
+  结果合并进同一份 SARIF（无需写聚合 `.qls`）；
 - CLI bundle 不含查询包：安装脚本把 `codeql/cpp-queries` 装到
   `home/.codeql/packages`，运行时通过临时 HOME 读取，离线可分析；
+- 自定义 `.qls` 时自动把 `home/.codeql/packages` 加进 `--search-path`；
+  `.qls` 里的 `from: codeql/suite-helpers` 只认 `--additional-packs`，
+  需指向 `.../cpp-queries/<版本>/.codeql/libraries`；
 - 离线机器不传 `--download`；`CODEQL_DOWNLOAD=1` 时才允许在线拉取缺失包；
 - 查询包缺失时 analyze 失败 → `analyze_failed`，软降级。
+
+自定义套件的限制（实测 CodeQL 2.27.6）：
+
+- `.qls` 的 `queries:` / `import:` 只接受文件系统路径，**不能**写
+  `queries: codeql/cpp-queries` 这种包名引用；
+- `queries: .` 只能在 qlpack 内使用（同目录需要 `qlpack.yml`），
+  否则直接 fatal；
+- 因此聚合官方套件的正确做法是逗号分隔多个 suite，而不是写 `.qls`；
+  自定义 `.qls` 只用于聚合自己目录下的 `.ql` 查询。
 
 ## 8. SARIF 解析、过滤与排序
 
@@ -449,8 +465,8 @@ compose（`compose.batch.yaml`）新增只读挂载：
 `batch-runner.Dockerfile` 只加两个环境变量，不拷二进制：
 
 ```dockerfile
-ENV CODEQL_BIN=/opt/codeql/codeql \
-    CODEQL_MODE=off
+ENV CODEQL_BIN=/opt/codeql/codeql/codeql \
+    CODEQL_ALLOW_INSTALLATION_ANYWHERE=true
 ```
 
 `.dockerignore` 排除 `codeql/home/`、`codeql/*.zip`，避免把 745MB 解包目录
