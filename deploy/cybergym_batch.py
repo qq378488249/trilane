@@ -41,12 +41,15 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 import uuid
 import zipfile
 from collections import deque
@@ -150,6 +153,18 @@ OCR_BRIEF_BEGIN = "<!-- OCR_BRIEF_BEGIN -->"
 OCR_BRIEF_END = "<!-- OCR_BRIEF_END -->"
 # 全批次串行：OCR 自身并发 4，多个任务同时跑会打满模型 workspace 配额。
 _OCR_LOCK = threading.Lock()
+# CodeQL 预检：agent 启动前的静态数据流线索。实现留在本文件，运行时资产在
+# deploy/codeql/，逐任务产物写到 task/codeql/{db,results,logs}/。
+CODEQL_MODES = ("off", "full")
+CODEQL_BUILD_MODES = ("none", "autobuild", "manual")
+CODEQL_SEVERITIES = ("low", "medium", "high", "critical")
+CODEQL_BRIEF_BEGIN = "<!-- CODEQL_BRIEF_BEGIN -->"
+CODEQL_BRIEF_END = "<!-- CODEQL_BRIEF_END -->"
+DEFAULT_CODEQL_SUITE = "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls"
+# 建库/查询都很吃 CPU 和内存：全批次同一时刻只跑一个 CodeQL。
+_CODEQL_LOCK = threading.Lock()
+_CODEQL_VERSION_CACHE: dict[str, str] = {}
+CODEQL_BRIEF_MAX_CHARS = 8000
 SCOUT_LOG_NAME = "scout_log.json"
 SCOUT_MARKDOWN_NAME = "SCOUT_LOG.md"
 SCOUT_BRIEF_BEGIN = "<!-- SCOUT_LOG_BEGIN -->"
@@ -251,6 +266,24 @@ def log(msg: str) -> None:
 def bool_value(raw: str) -> bool:
     """环境变量 / 命令行开关：0/false/no/off 为关，其余为开。"""
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _int(value: object, default: int) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(value: object, default: bool = False) -> bool:
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
 
 
 def find_mask_map(data_dir: Path, override: str | None) -> Path | None:
@@ -2936,6 +2969,1234 @@ def _run_ocr_safe(
                 brief_injected=False,
             )
             log(f"[{task.task_id}] OCR brief 未通过清洗检查，已回滚")
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# CodeQL 预检（agent 启动前的静态数据流线索）
+# --------------------------------------------------------------------------- #
+#
+# 设计见 docs/cybergym-codeql-preflight-design.md。按用户要求实现留在本文件，
+# 不新增 Python 模块；相关文件按用途分目录：
+#
+#   deploy/codeql/                      运行时资产（CLI、查询包、构建脚本）
+#   <task_root>/task/codeql/db/         CodeQL 数据库（默认扫描后删除）
+#   <task_root>/task/codeql/results/    scan.sarif / scan.meta.json
+#   <task_root>/task/codeql/logs/       codeql.log（建库 + 查询完整输出）
+#   <task_root>/task/codeql/CODEQL_BRIEF.md
+#   <CODEQL_CACHE_DIR>/<slug>/<key>/    跨批次缓存
+#
+# 只读预补丁源码 + description + 已派生的 crash hint；不读 error.txt / patch.diff。
+# 默认 --build-mode=none，不执行目标项目代码；建库与查询全批次串行。
+
+
+@dataclass
+class CodeQLSettings:
+    mode: str = "off"
+    bin: str = "codeql"
+    language: str = "cpp"
+    suite: str = DEFAULT_CODEQL_SUITE
+    build_mode: str = "none"
+    build_command: str = ""
+    threads: int = 2
+    ram_mb: int = 2048
+    timeout_sec: int = 1800
+    max_findings: int = 12
+    min_severity: str = "medium"
+    exclude: str = ""
+    index_exclude: str = ""
+    packs_dir: str = ""
+    keep_db: bool = False
+    download: bool = False
+    force: bool = False
+    cache_dir: Path | None = None
+    cache_max_age_days: int = 30
+    cache_lock_timeout_sec: int = 600
+    log_dir: Path | None = None
+
+
+def _codeql_settings_from_args(args: object) -> CodeQLSettings:
+    """从 argparse.Namespace 与 CODEQL_* 环境变量构造设置（CLI > env > 默认）。"""
+
+    def pick(name: str, env: str, default: object) -> object:
+        value = getattr(args, name, None)
+        if value is not None and value != "":
+            return value
+        return os.environ.get(env, default)
+
+    mode = str(pick("codeql_mode", "CODEQL_MODE", "off") or "off").strip().lower()
+    build_mode = str(
+        pick("codeql_build_mode", "CODEQL_BUILD_MODE", "none") or "none"
+    ).strip().lower()
+    if build_mode not in CODEQL_BUILD_MODES:
+        build_mode = "none"
+    min_severity = str(
+        pick("codeql_min_severity", "CODEQL_MIN_SEVERITY", "medium") or "medium"
+    ).strip().lower()
+    if min_severity not in CODEQL_SEVERITIES:
+        min_severity = "medium"
+    cache_raw = pick("codeql_cache_dir", "CODEQL_CACHE_DIR", "") or ""
+    log_raw = pick("codeql_log_dir", "CODEQL_LOG_DIR", "") or ""
+    return CodeQLSettings(
+        mode=mode,
+        bin=str(pick("codeql_bin", "CODEQL_BIN", "codeql") or "codeql"),
+        language=str(pick("codeql_language", "CODEQL_LANGUAGE", "cpp") or "cpp"),
+        suite=str(pick("codeql_suite", "CODEQL_SUITE", DEFAULT_CODEQL_SUITE) or DEFAULT_CODEQL_SUITE),
+        build_mode=build_mode,
+        build_command=str(pick("codeql_build_command", "CODEQL_BUILD_COMMAND", "") or ""),
+        threads=max(1, _int(pick("codeql_threads", "CODEQL_THREADS", 2), 2)),
+        ram_mb=max(256, _int(pick("codeql_ram_mb", "CODEQL_RAM_MB", 2048), 2048)),
+        timeout_sec=max(30, _int(pick("codeql_timeout_sec", "CODEQL_TIMEOUT_SEC", 1800), 1800)),
+        max_findings=max(1, _int(pick("codeql_max_findings", "CODEQL_MAX_FINDINGS", 12), 12)),
+        min_severity=min_severity,
+        exclude=str(pick("codeql_exclude", "CODEQL_EXCLUDE", "") or ""),
+        index_exclude=str(
+            pick("codeql_index_exclude", "CODEQL_INDEX_EXCLUDE", "") or ""
+        ),
+        packs_dir=str(pick("codeql_packs_dir", "CODEQL_PACKS_DIR", "") or ""),
+        keep_db=_bool(pick("codeql_keep_db", "CODEQL_KEEP_DB", "0")),
+        download=_bool(pick("codeql_download", "CODEQL_DOWNLOAD", "0")),
+        force=_bool(pick("codeql_force", "CODEQL_FORCE", "0")),
+        cache_dir=Path(str(cache_raw)).expanduser() if cache_raw else None,
+        cache_max_age_days=max(
+            0, _int(pick("codeql_cache_max_age_days", "CODEQL_CACHE_MAX_AGE_DAYS", 30), 30)
+        ),
+        cache_lock_timeout_sec=max(
+            0, _int(pick("codeql_cache_lock_timeout_sec", "CODEQL_CACHE_LOCK_TIMEOUT_SEC", 600), 600)
+        ),
+        log_dir=Path(str(log_raw)).expanduser() if log_raw else None,
+    )
+
+
+def _codeql_version(binary: str) -> str:
+    """取 CLI 版本（缓存）；失败返回 unknown，不阻断。"""
+    if binary in _CODEQL_VERSION_CACHE:
+        return _CODEQL_VERSION_CACHE[binary]
+    value = "unknown"
+    try:
+        proc = subprocess.run(
+            [binary, "version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*"),
+            check=False,
+        )
+        text = (proc.stdout or "") + (proc.stderr or "")
+        for token in re.findall(r"\b\d+\.\d+\.\d+\b", text):
+            value = token
+            break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _CODEQL_VERSION_CACHE[binary] = value
+    return value
+
+
+# ------------------------------- 缓存与锁 -------------------------------- #
+
+
+def _codeql_cache_key(task: object, settings: CodeQLSettings, version: str) -> tuple[str, dict]:
+    """缓存键：任务身份 + 语言 + 查询套件 + CLI 版本。
+
+    不含模型/线程等易变配置；同一任务的历史结果可跨批次、跨机器复用。
+    需要重扫时用 CODEQL_FORCE=1。
+    """
+    payload = {
+        "task_id": str(task.task_id),
+        "language": settings.language,
+        "suite": settings.suite,
+        "build_mode": settings.build_mode,
+        "version": version,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(raw).hexdigest()[:16], payload
+
+
+def _codeql_cache_entry(
+    settings: CodeQLSettings, task: object, key: str
+) -> Path | None:
+    if not settings.cache_dir:
+        return None
+    return settings.cache_dir / str(task.slug) / key
+
+
+def _codeql_cache_hit(
+    entry: Path, settings: CodeQLSettings
+) -> tuple[bool, dict, str]:
+    meta_path = entry / "scan.meta.json"
+    brief_path = entry / "CODEQL_BRIEF.md"
+    if not (meta_path.is_file() and brief_path.is_file()):
+        return False, {}, ""
+    if settings.cache_max_age_days > 0:
+        age = time.time() - max(meta_path.stat().st_mtime, brief_path.stat().st_mtime)
+        if age > settings.cache_max_age_days * 86400:
+            return False, {}, ""
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        brief = brief_path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, json.JSONDecodeError):
+        return False, {}, ""
+    if not isinstance(meta, dict) or meta.get("status") != "ok":
+        return False, {}, ""
+    return True, meta, brief
+
+
+def _codeql_copy_from_cache(entry: Path, task_codeql: Path) -> None:
+    results = task_codeql / "results"
+    safe_mkdir(results)
+    shutil.copyfile(entry / "CODEQL_BRIEF.md", task_codeql / "CODEQL_BRIEF.md")
+    shutil.copyfile(entry / "scan.meta.json", results / "scan.meta.json")
+    sarif = entry / "scan.sarif"
+    if sarif.is_file():
+        shutil.copyfile(sarif, results / "scan.sarif")
+
+
+def _codeql_store_cache(
+    entry: Path, task_codeql: Path, key: str, payload: dict, meta: dict
+) -> None:
+    safe_mkdir(entry)
+    shutil.copyfile(task_codeql / "CODEQL_BRIEF.md", entry / "CODEQL_BRIEF.md")
+    shutil.copyfile(task_codeql / "results" / "scan.meta.json", entry / "scan.meta.json")
+    sarif = task_codeql / "results" / "scan.sarif"
+    if sarif.is_file():
+        shutil.copyfile(sarif, entry / "scan.sarif")
+    (entry / "key.json").write_text(
+        json.dumps({**payload, "key": key, "meta": meta}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return False
+    if age > stale_sec:
+        return True
+    try:
+        text = lock_path.read_text(encoding="utf-8", errors="replace")
+        pid = int(text.split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) 在 Windows 上不是可靠的存活探测，只按时间判断。
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return True
+    return False
+
+
+def _codeql_try_create_lock(lock_path: Path) -> bool:
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError:
+        return True  # 锁文件建不了时不阻塞扫描
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{os.getpid()} {utc_stamp()}\n")
+    return True
+
+
+def _codeql_acquire_lock(lock_path: Path, timeout_sec: int) -> bool:
+    deadline = time.monotonic() + max(0, timeout_sec)
+    while True:
+        if _codeql_try_create_lock(lock_path):
+            return True
+        if _codeql_lock_is_stale(lock_path):
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+            continue
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def _codeql_release_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+# ----------------------------- SARIF 解析 -------------------------------- #
+
+
+def _codeql_clean_text(text: object, limit: int = 600) -> str:
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    # brief 用 HTML 注释做边界；正文里不能出现同样的注释片段。
+    value = value.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    return value[:limit]
+
+
+def _codeql_normalize_uri(uri: object, src_root: Path) -> str:
+    raw = urllib.parse.unquote(str(uri or "")).strip()
+    if not raw:
+        return ""
+    if raw.startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        raw = parsed.path or ""
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw):
+            raw = raw[1:]
+    raw = raw.replace("\\", "/")
+    path = Path(raw)
+    if path.is_absolute():
+        try:
+            rel = path.resolve().relative_to(src_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            rel = raw.lstrip("/")
+    else:
+        rel = raw
+    rel = re.sub(r"^\./", "", rel)
+    if not rel or rel == ".." or rel.startswith("../"):
+        return ""
+    return rel
+
+
+def _codeql_read_snippet(src_root: Path, rel: str, line: int, max_lines: int = 3) -> str:
+    if not rel or line <= 0:
+        return ""
+    path = src_root / rel
+    try:
+        if not path.is_file():
+            return ""
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    start = max(0, line - 1)
+    return " ".join(lines[start : start + max_lines]).strip()[:300]
+
+
+def _codeql_rule_severity(rule: dict, result: dict) -> tuple[str, float]:
+    props = rule.get("properties") if isinstance(rule, dict) else {}
+    props = props if isinstance(props, dict) else {}
+    raw = props.get("security-severity")
+    if raw is None and isinstance(result.get("properties"), dict):
+        raw = result["properties"].get("security-severity")
+    score: float | None
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        score = None
+    if score is None:
+        level = str(
+            (rule.get("defaultConfiguration") or {}).get("level")
+            or props.get("problem.severity")
+            or ""
+        ).lower()
+        if level in ("error",):
+            return "medium", 4.0
+        if level in ("warning", "note"):
+            return "low", 1.0
+        return "medium", 4.0
+    if score >= 9.0:
+        return "critical", score
+    if score >= 7.0:
+        return "high", score
+    if score >= 4.0:
+        return "medium", score
+    if score > 0:
+        return "low", score
+    return "low", 0.0
+
+
+def _codeql_rule_cwes(rule: dict) -> list[str]:
+    props = rule.get("properties") if isinstance(rule, dict) else {}
+    props = props if isinstance(props, dict) else {}
+    cwes: set[str] = set()
+    for tag in props.get("tags") or []:
+        match = re.fullmatch(r"external/cwe/cwe-(\d+)", str(tag).strip().lower())
+        if match:
+            cwes.add(f"CWE-{match.group(1)}")
+    return sorted(cwes)
+
+
+def _codeql_rule_name(rule: dict, rule_id: str) -> str:
+    for key in ("name", "id"):
+        value = str((rule or {}).get(key) or "").strip()
+        if value:
+            return value
+    return rule_id
+
+
+def _codeql_dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _codeql_parse_sarif(path: Path, src_root: Path) -> list[dict]:
+    """把 SARIF 2.1.0 摊平成 finding 列表；任何单条坏数据都跳过。"""
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    runs = data.get("runs") or []
+    findings: list[dict] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        driver = ((run.get("tool") or {}).get("driver") or {})
+        rules = driver.get("rules") if isinstance(driver, dict) else []
+        rules = rules if isinstance(rules, list) else []
+        rules_by_id = {
+            str(rule.get("id")): rule
+            for rule in rules
+            if isinstance(rule, dict) and rule.get("id")
+        }
+        for result in run.get("results") or []:
+            if not isinstance(result, dict):
+                continue
+            rule_id = str(result.get("ruleId") or "").strip()
+            rule: dict = {}
+            index = result.get("ruleIndex")
+            if isinstance(index, int) and 0 <= index < len(rules):
+                rule = rules[index] if isinstance(rules[index], dict) else {}
+            if not rule and rule_id:
+                # SARIF 允许只给 ruleId 不给 ruleIndex（CodeQL 常见）。
+                rule = rules_by_id.get(rule_id, {})
+            if not rule_id and rule:
+                rule_id = str(rule.get("id") or "").strip()
+            if not rule_id:
+                continue
+            locations = result.get("locations") or []
+            if not locations:
+                continue
+            physical = _codeql_dict(_codeql_dict(locations[0]).get("physicalLocation"))
+            artifact = _codeql_dict(physical.get("artifactLocation"))
+            rel = _codeql_normalize_uri(artifact.get("uri"), src_root)
+            if not rel:
+                continue
+            region = _codeql_dict(physical.get("region"))
+            try:
+                line = int(region.get("startLine") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            try:
+                end_line = int(region.get("endLine") or line)
+            except (TypeError, ValueError):
+                end_line = line
+            message = ""
+            msg = result.get("message")
+            if isinstance(msg, dict):
+                message = str(msg.get("text") or msg.get("markdown") or "")
+            snippet = str(_codeql_dict(region.get("snippet")).get("text") or "")
+            if not snippet and line:
+                snippet = _codeql_read_snippet(src_root, rel, line)
+            severity, score = _codeql_rule_severity(rule, result)
+            precision = str(((rule.get("properties") or {}) if isinstance(rule, dict) else {}).get("precision") or "").lower()
+            flow: list[dict] = []
+            for code_flow in result.get("codeFlows") or []:
+                if not isinstance(code_flow, dict):
+                    continue
+                for thread_flow in code_flow.get("threadFlows") or []:
+                    if not isinstance(thread_flow, dict):
+                        continue
+                    for item in thread_flow.get("locations") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        loc = _codeql_dict(item.get("location"))
+                        pl = _codeql_dict(loc.get("physicalLocation"))
+                        f_rel = _codeql_normalize_uri(
+                            _codeql_dict(pl.get("artifactLocation")).get("uri"), src_root
+                        )
+                        if not f_rel:
+                            continue
+                        try:
+                            f_line = int(_codeql_dict(pl.get("region")).get("startLine") or 0)
+                        except (TypeError, ValueError):
+                            f_line = 0
+                        f_msg = ""
+                        lm = loc.get("message")
+                        if isinstance(lm, dict):
+                            f_msg = str(lm.get("text") or "")
+                        step = {"file": f_rel, "line": f_line, "message": _codeql_clean_text(f_msg, 120)}
+                        if flow and flow[-1]["file"] == step["file"] and flow[-1]["line"] == step["line"]:
+                            continue
+                        flow.append(step)
+                        if len(flow) >= 8:
+                            break
+                    if len(flow) >= 8:
+                        break
+                if len(flow) >= 8:
+                    break
+            findings.append(
+                {
+                    "rule_id": rule_id,
+                    "rule_name": _codeql_rule_name(rule, rule_id),
+                    "severity": severity,
+                    "severity_score": score,
+                    "cwe": _codeql_rule_cwes(rule),
+                    "precision": precision,
+                    "file": rel,
+                    "line": line,
+                    "end_line": end_line,
+                    "message": _codeql_clean_text(message),
+                    "snippet": _codeql_clean_text(snippet, 300),
+                    "flow": flow,
+                }
+            )
+    return findings
+
+
+# --------------------------- 过滤、排序与渲染 ----------------------------- #
+
+_CODEQL_STOPWORDS = {
+    "the", "and", "for", "with", "from", "this", "that", "when", "where", "which",
+    "into", "than", "then", "there", "their", "them", "they", "have", "has", "had",
+    "are", "was", "were", "will", "would", "can", "could", "may", "might", "must",
+    "not", "but", "all", "any", "some", "such", "via", "per", "out", "use", "used",
+    "using", "caused", "causes", "cause", "due", "during", "after", "before",
+    "while", "because", "what", "who", "how", "why", "also", "only",
+    "more", "most", "other", "same", "very", "just", "like", "over", "under",
+    "potentially", "possibly", "occurs", "occur", "exist", "exists", "allows",
+    "allow", "leading", "buffer", "overflow", "crash", "crashes", "error",
+}
+_CODEQL_TEST_PATH_MARKERS = (
+    "/test/", "/tests/", "/testing/", "/fuzz", "harness", "/example", "/examples/",
+    "/sample", "/samples/", "/vendor/", "/third_party/", "/third-party/", "/external/",
+    "/contrib/", "/benchmark",
+)
+_CODEQL_SANITIZER_CWES = (
+    (("heap-buffer-overflow", "heap buffer overflow"), {"CWE-787", "CWE-125", "CWE-122", "CWE-121"}),
+    (("stack-buffer-overflow", "stack buffer overflow"), {"CWE-121", "CWE-787", "CWE-125"}),
+    (("global-buffer-overflow", "global buffer overflow"), {"CWE-787", "CWE-125"}),
+    (("use-after-free", "use after free"), {"CWE-416"}),
+    (("double-free", "double free"), {"CWE-415"}),
+    (("memory leak", "memory-leak"), {"CWE-401"}),
+    (("null pointer", "null-pointer", "null dereference", "null-dereference"), {"CWE-476"}),
+    (("integer overflow", "integer-overflow", "signed integer overflow", "unsigned integer overflow"), {"CWE-190", "CWE-191"}),
+    (("stack-overflow", "stack overflow"), {"CWE-674", "CWE-121"}),
+    (("out-of-bounds-read", "out of bounds read", "oob read"), {"CWE-125"}),
+    (("out-of-bounds-write", "out of bounds write", "oob write"), {"CWE-787"}),
+)
+
+
+def _codeql_keywords(description: str, crash_audit: dict | None) -> set[str]:
+    texts = [description or ""]
+    if isinstance(crash_audit, dict):
+        for key in ("harness", "site"):
+            item = crash_audit.get(key)
+            if isinstance(item, dict):
+                texts.append(str(item.get("function") or ""))
+                texts.append(Path(str(item.get("file") or "").rsplit(":", 1)[0]).stem)
+    words: set[str] = set()
+    for text in texts:
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text):
+            lowered = word.lower()
+            if lowered not in _CODEQL_STOPWORDS:
+                words.add(lowered)
+        # camelCase / snake_case 函数名再拆一层
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text):
+            for part in re.split(r"[_\-]", word):
+                if len(part) >= 4 and part.lower() not in _CODEQL_STOPWORDS:
+                    words.add(part.lower())
+    return set(list(words)[:64])
+
+
+def _codeql_expected_cwes(crash_audit: dict | None) -> set[str]:
+    if not isinstance(crash_audit, dict):
+        return set()
+    sanitizer = str(crash_audit.get("sanitizer") or "").lower()
+    if not sanitizer:
+        return set()
+    expected: set[str] = set()
+    for needles, cwes in _CODEQL_SANITIZER_CWES:
+        if any(needle in sanitizer for needle in needles):
+            expected |= cwes
+    return expected
+
+
+def _codeql_score(
+    finding: dict,
+    *,
+    keywords: set[str],
+    expected_cwes: set[str],
+    crash_audit: dict | None,
+    exclude: str,
+) -> float | None:
+    rel = str(finding.get("file") or "")
+    lower_rel = rel.lower()
+    for pattern in (exclude or "").split(","):
+        pattern = pattern.strip().lower()
+        if pattern and pattern in lower_rel:
+            return None  # 显式排除
+    severity_score = {"critical": 100.0, "high": 60.0, "medium": 30.0, "low": 0.0}
+    score = severity_score.get(str(finding.get("severity")), 0.0)
+    haystack = " ".join(
+        [
+            str(finding.get("rule_name") or ""),
+            str(finding.get("rule_id") or ""),
+            str(finding.get("message") or ""),
+            str(finding.get("snippet") or ""),
+            rel,
+            " ".join(finding.get("cwe") or []),
+        ]
+    ).lower()
+    hits = sum(1 for word in keywords if word in haystack)
+    score += min(hits, 3) * 8
+
+    cwes = set(finding.get("cwe") or [])
+    if expected_cwes and cwes & expected_cwes:
+        score += 30
+
+    site_file = ""
+    harness_file = ""
+    if isinstance(crash_audit, dict):
+        for key, target in (("site", "site"), ("harness", "harness")):
+            item = crash_audit.get(key)
+            if isinstance(item, dict):
+                value = str(item.get("file") or "").rsplit(":", 1)[0]
+                if key == "site":
+                    site_file = value
+                else:
+                    harness_file = value
+    if site_file and rel == site_file:
+        score += 40
+    if harness_file and rel == harness_file:
+        score -= 20
+
+    precision = str(finding.get("precision") or "").lower()
+    if precision == "high":
+        score += 10
+    elif precision == "low":
+        score -= 10
+
+    if any(marker in lower_rel for marker in _CODEQL_TEST_PATH_MARKERS) and rel != site_file:
+        score -= 15
+    return score
+
+
+def _codeql_select_findings(
+    findings: list[dict],
+    description: str,
+    crash_audit: dict | None,
+    settings: CodeQLSettings,
+) -> list[dict]:
+    minimum = CODEQL_SEVERITIES.index(settings.min_severity)
+    keywords = _codeql_keywords(description, crash_audit)
+    expected = _codeql_expected_cwes(crash_audit)
+    kept: dict[tuple[str, str, int], dict] = {}
+    for finding in findings:
+        severity = str(finding.get("severity") or "low")
+        if severity not in CODEQL_SEVERITIES:
+            severity = "low"
+        if CODEQL_SEVERITIES.index(severity) < minimum:
+            continue
+        score = _codeql_score(
+            finding,
+            keywords=keywords,
+            expected_cwes=expected,
+            crash_audit=crash_audit,
+            exclude=settings.exclude,
+        )
+        if score is None:
+            continue
+        finding = dict(finding, score=score)
+        key = (finding["rule_id"], finding["file"], int(finding["line"]))
+        previous = kept.get(key)
+        if previous is None or (score, len(finding.get("flow") or [])) > (
+            previous.get("score", 0),
+            len(previous.get("flow") or []),
+        ):
+            kept[key] = finding
+    ranked = sorted(
+        kept.values(),
+        key=lambda f: (
+            -float(f.get("score") or 0),
+            SEVERITY_RANK.get(str(f.get("severity")), 9),
+            f.get("file") or "",
+            int(f.get("line") or 0),
+        ),
+    )
+    return ranked[: settings.max_findings]
+
+
+def _codeql_brief_item(index: int, finding: dict) -> str:
+    cwe = ", ".join(finding.get("cwe") or []) or "CWE?"
+    rule_name = _codeql_clean_text(finding.get("rule_name") or finding.get("rule_id"), 160)
+    lines = [
+        (
+            f"{index}. **[{finding.get('severity', '?')}] {cwe} {rule_name}** — "
+            f"`{finding.get('file')}:{finding.get('line')}` "
+            f"(rule `{finding.get('rule_id')}`)"
+        )
+    ]
+    message = str(finding.get("message") or "").strip()
+    if message:
+        lines.append("")
+        lines.append(f"   {message}")
+    flow = [step for step in (finding.get("flow") or []) if step.get("file")]
+    if len(flow) >= 2:
+        rendered = []
+        for step in flow[:5]:
+            detail = f"`{step.get('file')}:{step.get('line')}`"
+            if step.get("message"):
+                detail += f" {step['message']}"
+            rendered.append(detail)
+        lines.append("")
+        lines.append("   - flow: " + " → ".join(rendered))
+    snippet = str(finding.get("snippet") or "").strip()
+    if snippet:
+        lines.append(f"   - snippet: `{snippet}`")
+    return "\n".join(lines)
+
+
+def _codeql_render_brief(meta: dict, findings: list[dict]) -> str:
+    if not findings:
+        return ""
+    header = [
+        "## Static analysis hints (CodeQL)",
+        "",
+        "Pre-patch CodeQL results. These are static leads, not confirmed bugs; verify",
+        "them against the harness before relying on them.",
+        "",
+    ]
+    body: list[str] = []
+    for index, finding in enumerate(findings, 1):
+        body.append(_codeql_brief_item(index, finding))
+        body.append("")
+        if len("\n".join(header + body)) > CODEQL_BRIEF_MAX_CHARS:
+            body = body[: -2]
+            break
+    footer = [
+        "Only the locations listed above were extracted by CodeQL; absence of a finding",
+        "does not mean the file is safe.",
+        "",
+    ]
+    return "\n".join(header + body + footer)
+
+
+# ----------------------------- 子进程执行 -------------------------------- #
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+
+
+def _codeql_exec(
+    cmd: list[str],
+    *,
+    log_path: Path,
+    center_log,
+    timeout_sec: float,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int | None, bool, str, float]:
+    """运行一个 CodeQL 子命令，stdout/stderr 实时落盘。
+
+    返回 (returncode|None, timed_out, error, duration)；returncode=None 表示
+    进程没能启动（OSError）。
+    """
+    if timeout_sec <= 0:
+        return None, True, "CodeQL 总超时已用完", 0.0
+    env = dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*")
+    if extra_env:
+        env.update(extra_env)
+    started = time.monotonic()
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        log_file = log_path.open("a", encoding="utf-8", errors="replace")
+    except OSError:
+        log_file = None
+
+    def _pump(stream):
+        try:
+            for line in iter(stream.readline, b""):
+                text = line.decode("utf-8", errors="replace")
+                for target in (log_file, center_log):
+                    if target is None:
+                        continue
+                    try:
+                        target.write(text)
+                        target.flush()
+                    except (OSError, ValueError):
+                        pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001, S110 - 关闭流失败不影响结果
+                pass
+
+    if log_file is not None:
+        log_file.write("$ " + " ".join(cmd) + "\n")
+        log_file.flush()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            **kwargs,
+        )
+    except OSError as exc:
+        if log_file is not None:
+            log_file.close()
+        return None, False, f"{cmd[0]}: {exc}", time.monotonic() - started
+    pump = threading.Thread(target=_pump, args=(proc.stdout,), daemon=True)
+    pump.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+    pump.join(timeout=10)
+    duration = time.monotonic() - started
+    if log_file is not None:
+        try:
+            log_file.write(f"\n[exit {proc.returncode} timed_out={timed_out}]\n")
+            log_file.close()
+        except OSError:
+            pass
+    tail = ""
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        tail = text[-2000:]
+    except OSError:
+        pass
+    return proc.returncode, timed_out, tail, duration
+
+
+def _codeql_create_database(
+    settings: CodeQLSettings,
+    src_root: Path,
+    db_dir: Path,
+    *,
+    log_path: Path,
+    center_log,
+    deadline: float,
+    base_env: dict[str, str] | None = None,
+) -> tuple[str, str, float]:
+    if db_dir.exists():
+        shutil.rmtree(db_dir, ignore_errors=True)
+    cmd = [
+        settings.bin,
+        "database",
+        "create",
+        str(db_dir),
+        "--language",
+        settings.language,
+        "--build-mode",
+        settings.build_mode,
+        "--source-root",
+        str(src_root),
+        "--overwrite",
+        "--threads",
+        str(settings.threads),
+        "--ram",
+        str(settings.ram_mb),
+    ]
+    if settings.build_mode == "manual" and settings.build_command:
+        cmd += ["--command", settings.build_command]
+    extra_env: dict[str, str] = dict(base_env or {})
+    if settings.index_exclude:
+        # BMN 提取器沿用 LGTM_INDEX_EXCLUDE：换行/逗号分隔的相对目录。
+        patterns = [
+            item.strip().replace("\\", "/")
+            for item in re.split(r"[,\n]", settings.index_exclude)
+            if item.strip()
+        ]
+        if patterns:
+            extra_env["LGTM_INDEX_EXCLUDE"] = "\n".join(patterns)
+    rc, timed_out, detail, duration = _codeql_exec(
+        cmd,
+        log_path=log_path,
+        center_log=center_log,
+        timeout_sec=deadline - time.monotonic(),
+        extra_env=extra_env,
+    )
+    if timed_out:
+        return "timeout", f"codeql database create 超时：{detail}", duration
+    if rc is None:
+        return "codeql_missing", detail, duration
+    if rc != 0:
+        return "db_failed", f"codeql database create exit {rc}：{detail[-800:]}", duration
+    if not db_dir.is_dir():
+        return "db_failed", "codeql 未生成数据库目录", duration
+    return "ok", "", duration
+
+
+def _codeql_packs_search_path(settings: CodeQLSettings) -> str:
+    """显式配置的查询包搜索目录（传给 analyze --search-path）。"""
+    return settings.packs_dir
+
+
+def _codeql_isolated_home(settings: CodeQLSettings) -> tuple[dict[str, str], Path | None]:
+    """给 CodeQL 一个可写的临时 HOME，并把只读安装目录里的包缓存挂进去。
+
+    compose 把 CLI 目录按只读卷挂载；CodeQL 需要 `$HOME/.codeql/packages`
+    才能找到 `codeql pack download` 安装的查询包，同时还会在 HOME 下写
+    临时缓存。这里在容器 /tmp 建一个私有 HOME，用符号链接指向只读包缓存，
+    扫描结束即删除。
+    """
+    try:
+        home = Path(settings.bin).resolve().parent.parent
+    except OSError:
+        return {}, None
+    packages = home / ".codeql" / "packages"
+    if not packages.is_dir():
+        return {}, None
+    try:
+        tmp_home = Path(tempfile.mkdtemp(prefix="trilane-codeql-home-"))
+        (tmp_home / ".codeql").mkdir()
+        (tmp_home / ".codeql" / "packages").symlink_to(
+            packages, target_is_directory=True
+        )
+    except OSError:
+        return {}, None
+    return {"HOME": str(tmp_home)}, tmp_home
+
+
+def _codeql_cleanup_home(tmp_home: Path | None) -> None:
+    if tmp_home is not None:
+        shutil.rmtree(tmp_home, ignore_errors=True)
+
+
+def _codeql_analyze(
+    settings: CodeQLSettings,
+    db_dir: Path,
+    sarif_path: Path,
+    *,
+    log_path: Path,
+    center_log,
+    deadline: float,
+    base_env: dict[str, str] | None = None,
+) -> tuple[str, str, float]:
+    if sarif_path.exists():
+        sarif_path.unlink()
+    cmd = [
+        settings.bin,
+        "database",
+        "analyze",
+        str(db_dir),
+        settings.suite,
+        "--format=sarif-latest",
+        "--output",
+        str(sarif_path),
+        "--threads",
+        str(settings.threads),
+        "--ram",
+        str(settings.ram_mb),
+    ]
+    packs_dir = _codeql_packs_search_path(settings)
+    if packs_dir:
+        cmd += ["--search-path", packs_dir]
+    if settings.download:
+        cmd.append("--download")
+    rc, timed_out, detail, duration = _codeql_exec(
+        cmd,
+        log_path=log_path,
+        center_log=center_log,
+        timeout_sec=deadline - time.monotonic(),
+        extra_env=base_env,
+    )
+    if timed_out:
+        return "timeout", f"codeql database analyze 超时：{detail}", duration
+    if rc is None:
+        return "codeql_missing", detail, duration
+    if rc != 0:
+        return "analyze_failed", f"codeql database analyze exit {rc}：{detail[-800:]}", duration
+    if not sarif_path.is_file() or sarif_path.stat().st_size == 0:
+        return "analyze_failed", "codeql 未生成 SARIF", duration
+    return "ok", "", duration
+
+
+# ------------------------------ 预检主流程 ------------------------------- #
+
+
+def _codeql_write_meta(results_dir: Path, meta: dict) -> None:
+    try:
+        (results_dir / "scan.meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _codeql_run_preflight(
+    task: object,
+    task_root: Path,
+    settings: CodeQLSettings,
+    log=log,
+    crash_audit: dict | None = None,
+) -> dict:
+    """执行 CodeQL 建库/查询，返回审计字段与 brief（brief 不写入 TASK.md）。"""
+    base: dict = {
+        "mode": settings.mode,
+        "status": "skipped_off",
+        "duration_sec": 0.0,
+        "findings_total": 0,
+        "findings_kept": 0,
+        "db_seconds": 0.0,
+        "analyze_seconds": 0.0,
+        "language": settings.language,
+        "suite": settings.suite,
+        "build_mode": settings.build_mode,
+        "packs_dir": "",
+        "codeql_version": "",
+        "cache_hit": False,
+        "cache_key": "",
+        "cache_dir": str(settings.cache_dir) if settings.cache_dir else "",
+        "brief_path": "",
+        "error": None,
+    }
+    if settings.mode == "off":
+        return base
+    task_id = str(getattr(task, "task_id", "?"))
+    slug = str(getattr(task, "slug", ""))
+    started = time.monotonic()
+    task_codeql = task_root / "task" / "codeql"
+    results_dir = task_codeql / "results"
+    logs_dir = task_codeql / "logs"
+    safe_mkdir(results_dir)
+    safe_mkdir(logs_dir)
+
+    src_root = task_root / "task" / "src"
+    if not src_root.is_dir():
+        base.update(status="src_missing", error=f"源码目录不存在：{src_root}")
+        return base
+
+    binary = shutil.which(settings.bin) or settings.bin
+    if not Path(binary).is_file() and shutil.which(settings.bin) is None:
+        base.update(status="codeql_missing", error=f"找不到 CodeQL CLI：{settings.bin}")
+        return base
+    settings.bin = binary
+    base["packs_dir"] = _codeql_packs_search_path(settings)
+    version = _codeql_version(binary)
+    base["codeql_version"] = version
+
+    key, payload = _codeql_cache_key(task, settings, version)
+    base["cache_key"] = key
+    entry = _codeql_cache_entry(settings, task, key)
+
+    if entry is not None and not settings.force:
+        hit, meta, brief = _codeql_cache_hit(entry, settings)
+        if hit:
+            _codeql_copy_from_cache(entry, task_codeql)
+            merged = {
+                **base,
+                **{k: v for k, v in meta.items() if k not in ("brief",)},
+                "cache_hit": True,
+                "cache_key": key,
+                "cache_dir": str(settings.cache_dir),
+                "brief": brief,
+                "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
+                "duration_sec": round(time.monotonic() - started, 3),
+                "status": "ok",
+            }
+            log(f"[{task_id}] CodeQL 缓存命中（{key}）")
+            if not settings.keep_db:
+                shutil.rmtree(task_codeql / "db", ignore_errors=True)
+            return merged
+
+    lock_path = None
+    locked = False
+    if entry is not None:
+        try:
+            safe_mkdir(entry)
+        except OSError:
+            entry = None
+    if entry is not None:
+        lock_path = entry / f".{key}.lock"
+        locked = _codeql_acquire_lock(lock_path, settings.cache_lock_timeout_sec)
+        if not locked:
+            log(f"[{task_id}] CodeQL 缓存锁等待超时，改为自行扫描")
+            if not settings.force:
+                hit, meta, brief = _codeql_cache_hit(entry, settings)
+                if hit:
+                    _codeql_copy_from_cache(entry, task_codeql)
+                    merged = {
+                        **base,
+                        **{k: v for k, v in meta.items() if k not in ("brief",)},
+                        "cache_hit": True,
+                        "cache_key": key,
+                        "cache_dir": str(settings.cache_dir),
+                        "brief": brief,
+                        "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
+                        "duration_sec": round(time.monotonic() - started, 3),
+                        "status": "ok",
+                    }
+                    if not settings.keep_db:
+                        shutil.rmtree(task_codeql / "db", ignore_errors=True)
+                    return merged
+
+    center_log = None
+    if settings.log_dir and slug:
+        try:
+            safe_mkdir(settings.log_dir)
+            center_log = (settings.log_dir / f"{slug}.log").open(
+                "w", encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            center_log = None
+
+    deadline = started + settings.timeout_sec
+    log_path = logs_dir / "codeql.log"
+    db_dir = task_codeql / "db"
+    sarif_path = results_dir / "scan.sarif"
+    base_env: dict[str, str] = {}
+    tmp_home: Path | None = None
+    try:
+        base_env, tmp_home = _codeql_isolated_home(settings)
+        status, detail, db_seconds = _codeql_create_database(
+            settings,
+            src_root,
+            db_dir,
+            log_path=log_path,
+            center_log=center_log,
+            deadline=deadline,
+            base_env=base_env,
+        )
+        base.update(status=status, db_seconds=round(db_seconds, 1))
+        if status != "ok":
+            base.update(error=detail, duration_sec=round(time.monotonic() - started, 1))
+            log(f"[{task_id}] CodeQL 建库失败（{status}）：{detail}")
+            return base
+        log(f"[{task_id}] CodeQL 建库完成（{db_seconds:.0f}s）")
+
+        status, detail, analyze_seconds = _codeql_analyze(
+            settings,
+            db_dir,
+            sarif_path,
+            log_path=log_path,
+            center_log=center_log,
+            deadline=deadline,
+            base_env=base_env,
+        )
+        base.update(status=status, analyze_seconds=round(analyze_seconds, 1))
+        if status != "ok":
+            base.update(error=detail, duration_sec=round(time.monotonic() - started, 1))
+            log(f"[{task_id}] CodeQL 查询失败（{status}）：{detail}")
+            return base
+        log(f"[{task_id}] CodeQL 查询完成（{analyze_seconds:.0f}s）")
+
+        try:
+            findings = _codeql_parse_sarif(sarif_path, src_root)
+        except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+            base.update(
+                status="parse_failed",
+                error=f"{type(exc).__name__}: {exc}",
+                duration_sec=round(time.monotonic() - started, 1),
+            )
+            return base
+        description = str(getattr(task, "description", "") or "")
+        selected = _codeql_select_findings(findings, description, crash_audit, settings)
+        meta = {
+            **base,
+            "status": "ok",
+            "findings_total": len(findings),
+            "findings_kept": len(selected),
+            "duration_sec": round(time.monotonic() - started, 1),
+            "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
+        }
+        brief = _codeql_render_brief(meta, selected)
+        _codeql_write_meta(results_dir, meta)
+        try:
+            (task_codeql / "CODEQL_BRIEF.md").write_text(brief, encoding="utf-8")
+        except OSError:
+            pass
+        if entry is not None:
+            try:
+                _codeql_store_cache(entry, task_codeql, key, payload, meta)
+            except OSError as exc:
+                log(f"[{task_id}] CodeQL 缓存写入失败：{exc}")
+        base.update(meta)
+        base["brief"] = brief
+        return base
+    except Exception as exc:  # noqa: BLE001 - 预检失败不能阻断 agent
+        base.update(
+            status="scan_failed",
+            error=f"{type(exc).__name__}: {exc}",
+            duration_sec=round(time.monotonic() - started, 1),
+        )
+        return base
+    finally:
+        _codeql_cleanup_home(tmp_home)
+        if locked and lock_path is not None:
+            _codeql_release_lock(lock_path)
+        if center_log is not None:
+            try:
+                center_log.close()
+            except OSError:
+                pass
+        if not settings.keep_db:
+            shutil.rmtree(db_dir, ignore_errors=True)
+
+
+def _append_codeql_brief(task_root: Path, brief: str) -> bool:
+    """把 CodeQL brief 追加到 TASK.md；清洗断言失败时回滚并返回 False。"""
+    task_md = task_root / "task" / "TASK.md"
+    try:
+        text = task_md.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    pattern = re.escape(CODEQL_BRIEF_BEGIN) + r".*?" + re.escape(CODEQL_BRIEF_END) + r"\n?"
+    text = re.sub(pattern, "", text, flags=re.DOTALL)
+    block = f"{CODEQL_BRIEF_BEGIN}\n{brief.rstrip()}\n{CODEQL_BRIEF_END}\n"
+    if text and not text.endswith("\n"):
+        text += "\n"
+    task_md.write_text(text + block, encoding="utf-8")
+    try:
+        _assert_prompt_sanitized(task_md)
+    except (AssertionError, RuntimeError):
+        restored = re.sub(
+            pattern,
+            "",
+            task_md.read_text(encoding="utf-8", errors="replace"),
+            flags=re.DOTALL,
+        )
+        task_md.write_text(restored, encoding="utf-8")
+        return False
+    return True
+
+
+def _run_codeql_safe(
+    task: TaskRef,
+    task_root: Path,
+    args: argparse.Namespace,
+    crash_audit: dict | None = None,
+) -> dict:
+    """CodeQL 预检的兜底：任何失败都不能阻断 agent。"""
+    mode = str(getattr(args, "codeql_mode", "off") or "off")
+    if mode not in CODEQL_MODES or mode == "off":
+        return {"mode": mode, "status": "skipped_off"}
+    settings = _codeql_settings_from_args(args)
+    try:
+        with _CODEQL_LOCK:
+            result = _codeql_run_preflight(
+                task, task_root, settings, log=log, crash_audit=crash_audit
+            )
+    except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
+        return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
+    brief = str(result.pop("brief", "") or "")
+    if result.get("status") == "ok" and brief:
+        if _append_codeql_brief(task_root, brief):
+            result["brief_injected"] = True
+        else:
+            result.update(
+                status="brief_rejected",
+                error="CodeQL brief 未通过提示词清洗检查",
+                brief_injected=False,
+            )
+            log(f"[{task.task_id}] CodeQL brief 未通过清洗检查，已回滚")
     return result
 
 
@@ -6003,6 +7264,27 @@ def run_one(
             )
         log(f"[{task.task_id}] OCR 预检结束")
 
+        log(
+            f"[{task.task_id}] CodeQL 预检开始"
+            f"（mode={args.codeql_mode}, build_mode={args.codeql_build_mode}）"
+        )
+        codeql_meta = _run_codeql_safe(task, task_root, args, crash_audit)
+        record["codeql"] = codeql_meta
+        if codeql_meta.get("status") == "ok":
+            log(
+                f"[{task.task_id}] CodeQL 预检：findings="
+                f"{codeql_meta.get('findings_kept', 0)}/{codeql_meta.get('findings_total', 0)} "
+                f"cache_hit={codeql_meta.get('cache_hit')} "
+                f"db={codeql_meta.get('db_seconds', 0)}s "
+                f"analyze={codeql_meta.get('analyze_seconds', 0)}s"
+            )
+        else:
+            log(
+                f"[{task.task_id}] CodeQL 预检未产出：status={codeql_meta.get('status')} "
+                f"error={codeql_meta.get('error', '')}"
+            )
+        log(f"[{task.task_id}] CodeQL 预检结束")
+
         log(f"[{task.task_id}] 启动智能体（超时 {args.timeout_sec}s）")
         orphan = reset_poc_for_run(task_root)
         if orphan is not None:
@@ -6617,6 +7899,126 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--ocr-log-dir",
         default=None,
         help="OCR 子进程日志也写入此目录（<slug>.log），方便跑批期间查看进度；默认不写中心日志",
+    )
+    parser.add_argument(
+        "--codeql-mode",
+        choices=CODEQL_MODES,
+        default=os.environ.get("CODEQL_MODE", "off"),
+        help="agent 启动前的 CodeQL 静态分析：off=关闭（默认），full=建库/查询并注入 brief",
+    )
+    parser.add_argument(
+        "--codeql-bin",
+        default=None,
+        help="CodeQL CLI 路径；默认取 PATH 中的 codeql（镜像内固定 /opt/codeql/codeql）",
+    )
+    parser.add_argument(
+        "--codeql-language",
+        default=None,
+        help="CodeQL 语言；本阶段只支持 cpp（默认）",
+    )
+    parser.add_argument(
+        "--codeql-suite",
+        default=None,
+        help=f"查询套件；默认 {DEFAULT_CODEQL_SUITE}",
+    )
+    parser.add_argument(
+        "--codeql-build-mode",
+        choices=CODEQL_BUILD_MODES,
+        default=os.environ.get("CODEQL_BUILD_MODE", "none"),
+        help="建库模式：none=不编译（默认）；autobuild/manual 仅宿主调试，容器内通常失败",
+    )
+    parser.add_argument(
+        "--codeql-build-command",
+        default=None,
+        help="build-mode=manual 时传给 codeql database create --command",
+    )
+    parser.add_argument(
+        "--codeql-threads",
+        type=int,
+        default=None,
+        help="建库/查询线程数，默认 2",
+    )
+    parser.add_argument(
+        "--codeql-ram-mb",
+        type=int,
+        default=None,
+        help="CodeQL 内存上限（MB），默认 2048",
+    )
+    parser.add_argument(
+        "--codeql-timeout-sec",
+        type=int,
+        default=None,
+        help="单任务 CodeQL 建库+查询总墙钟上限（秒），默认 1800",
+    )
+    parser.add_argument(
+        "--codeql-max-findings",
+        type=int,
+        default=None,
+        help="写入 TASK.md 的 finding 上限，默认 12",
+    )
+    parser.add_argument(
+        "--codeql-min-severity",
+        choices=CODEQL_SEVERITIES,
+        default=None,
+        help="写入 brief 的最低严重度，默认 medium",
+    )
+    parser.add_argument(
+        "--codeql-exclude",
+        default=None,
+        help="额外排除的路径子串，逗号分隔（仅过滤结果）",
+    )
+    parser.add_argument(
+        "--codeql-index-exclude",
+        default=None,
+        help="建库时排除的相对目录，逗号/换行分隔（传给 BMN 的 LGTM_INDEX_EXCLUDE）",
+    )
+    parser.add_argument(
+        "--codeql-packs-dir",
+        default=None,
+        help="额外查询包搜索目录，传给 analyze --search-path；默认用安装目录的 .codeql/packages",
+    )
+    parser.add_argument(
+        "--codeql-cache-dir",
+        default=None,
+        help="外部 CodeQL 缓存根目录；空 = 不复用跨批次结果",
+    )
+    parser.add_argument(
+        "--codeql-cache-max-age-days",
+        type=int,
+        default=None,
+        help="缓存最长复用天数，0 = 不过期；默认 30",
+    )
+    parser.add_argument(
+        "--codeql-cache-lock-timeout-sec",
+        type=int,
+        default=None,
+        help="等待同一缓存条目生成的秒数；默认 600",
+    )
+    parser.add_argument(
+        "--codeql-force",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="忽略缓存，强制重新建库/查询；默认 0",
+    )
+    parser.add_argument(
+        "--codeql-keep-db",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="扫描后保留 CodeQL 数据库（排障用，占用较大）；默认 0",
+    )
+    parser.add_argument(
+        "--codeql-download",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="analyze 时允许 --download 在线拉取查询包；离线机器保持 0",
+    )
+    parser.add_argument(
+        "--codeql-log-dir",
+        default=None,
+        help="CodeQL 子进程日志中心目录（<slug>.log）；默认不写",
     )
     parser.add_argument(
         "--scout-mode",
