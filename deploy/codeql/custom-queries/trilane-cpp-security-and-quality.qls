@@ -1,0 +1,26 @@
+# TriLane 自定义 C/C++ 查询套件（模板）
+#
+# 用法：把一个或多个 .ql 文件放在本目录，然后配置
+#   CODEQL_SUITE=/opt/codeql-custom/trilane-cpp-security-and-quality.qls
+# （compose 把 deploy/codeql/custom-queries 只读挂到 /opt/codeql-custom）
+#
+# 注意：`queries: .` 只能出现在 qlpack 内，所以本目录必须有 qlpack.yml。
+# 这也是为什么不能用 .qls 直接聚合官方套件——CodeQL 的 .qls 不接受
+# `queries: codeql/cpp-queries` 这种包名引用，只认文件系统路径。
+#
+# 想同时跑多个官方套件时，不要用本文件，直接逗号分隔：
+#   CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,\
+#   codeql/cpp-queries:codeql-suites/cpp-code-quality-extended.qls
+# 这两个套件会作为两个位置参数传给 `codeql database analyze`，结果合并。
+#
+# 如需附加官方 selectors（security-extended / code-quality-extended），
+# 取消下面两行注释，并配置：
+#   CODEQL_ADDITIONAL_PACKS=/opt/codeql/.codeql/packages/codeql/cpp-queries/<版本>/.codeql/libraries
+# 注意 <版本> 随查询包变化（当前 1.10.2）。
+
+- description: TriLane custom C/C++ queries
+- queries: .
+# - apply: security-extended-selectors.yml
+#   from: codeql/suite-helpers
+# - apply: code-quality-extended-selectors.yml
+#   from: codeql/suite-helpers

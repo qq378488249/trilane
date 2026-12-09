@@ -17,7 +17,7 @@ CodeQL CLI 体积很大（Linux 包约 418MB zip、解包约 745MB，查询包�
 - ${CODEQL_HOME:-./codeql/home}:/opt/codeql:ro
 ```
 
-容器内固定使用 `CODEQL_BIN=/opt/codeql/codeql`。
+容器内固定使用 `CODEQL_BIN=/opt/codeql/codeql/codeql`。
 
 ## 目录
 
@@ -92,8 +92,20 @@ HOME，把 `.codeql/packages` 符号链接过去，所以 `home/` 可以保持�
 `CODEQL_PACKS_DIR` / `CODEQL_SUITE` 指过去：
 
 ```bash
-/opt/codeql/codeql pack download <scope>/<pack>
+/opt/codeql/codeql/codeql pack download <scope>/<pack>
 ```
+
+多个官方套件直接逗号分隔，无需另写 `.qls`：
+
+```bash
+CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,codeql/cpp-queries:codeql-suites/cpp-code-quality-extended.qls
+```
+
+自定义 `.qls` 只能聚合本目录的 `.ql` 查询：CodeQL 的 `queries:` 不接受
+包名，`queries: .` 还要求同目录有 `qlpack.yml`。模板见
+`custom-queries/`。如套件里用到 `from: codeql/suite-helpers`，把
+`CODEQL_ADDITIONAL_PACKS` 指向
+`/opt/codeql/.codeql/packages/codeql/cpp-queries/<版本>/.codeql/libraries`。
 
 ## 版本与 build-mode
 
@@ -107,7 +119,7 @@ HOME，把 `.codeql/packages` 符号链接过去，所以 `home/` 可以保持�
 
 | 现象 | 检查 |
 | --- | --- |
-| `codeql_missing` | `CODEQL_BIN` 是否指向容器内 `/opt/codeql/codeql`；宿主 `CODEQL_HOME` 是否挂载成功 |
+| `codeql_missing` | `CODEQL_BIN` 是否指向容器内 `/opt/codeql/codeql/codeql`；宿主 `CODEQL_HOME` 是否挂载成功 |
 | `db_failed` | 看 `task/codeql/logs/codeql.log`；确认 CLI 版本 ≥ v2.27.6 |
 | `analyze_failed` | 套件名是否正确、`home/.codeql/packages` 里是否已安装 `codeql/cpp-queries` |
 | `timeout` | 调大 `CODEQL_TIMEOUT_SEC`；或缩小源码树（`CODEQL_INDEX_EXCLUDE`） |

@@ -1,0 +1,6 @@
+# 自定义查询包定义。suite 里的 `queries: .` 只有在这个 pack 内才允许使用。
+# 不声明 dependencies：避免 `codeql pack install` / lock 文件要求；
+# 需要官方 selectors 时用 CODEQL_ADDITIONAL_PACKS 指向 cpp-queries 的
+# .codeql/libraries，见下面的 suite 注释。
+name: trilane/cpp-custom-queries
+version: 0.1.0
