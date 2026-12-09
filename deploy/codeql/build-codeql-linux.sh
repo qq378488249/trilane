@@ -28,7 +28,13 @@ pack_image="${CODEQL_PACK_IMAGE:-ubuntu:24.04}"
 mkdir -p "${here}" "$(dirname "${zip}")"
 
 if [ -x "${home}/codeql/codeql" ]; then
-  installed="$(CODEQL_ALLOW_INSTALLATION_ANYWHERE=true "${home}/codeql/codeql" version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  if [ -f "${home}/.codeql-version" ]; then
+    installed="$(cat "${home}/.codeql-version" 2>/dev/null || true)"
+  elif [ "$(uname -s)" = "Linux" ]; then
+    installed="$(CODEQL_ALLOW_INSTALLATION_ANYWHERE=true "${home}/codeql/codeql" version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  else
+    installed="unknown"
+  fi
   wanted="${version#v}"
   if [ -n "${installed}" ] && [ "${installed}" = "${wanted}" ]; then
     echo "CodeQL ${version} 已安装：${home}/codeql/codeql"
@@ -92,6 +98,7 @@ if [ "${version_ok}" = "0" ]; then
   mkdir -p "${home}"
   mv "${tmp}/codeql" "${home}/codeql"
   touch "${home}/.gitkeep"
+  printf '%s\n' "${version#v}" > "${home}/.codeql-version"
   chmod +x "${home}/codeql/codeql" 2>/dev/null || true
 fi
 
@@ -102,7 +109,10 @@ fi
 # ------------------------------------------------------------------------- #
 packs=(codeql/cpp-queries)
 if [ "${CODEQL_DOWNLOAD_PACKS:-1}" = "1" ]; then
-  echo "安装查询包：${packs[*]}"
+  if [ -d "${home}/.codeql/packages/codeql/cpp-queries" ] && [ "${CODEQL_FORCE_PACKS:-0}" != "1" ]; then
+    echo "查询包已安装：${home}/.codeql/packages（CODEQL_FORCE_PACKS=1 可强制重装）"
+  else
+    echo "安装查询包：${packs[*]}"
   if [ -x "${home}/codeql/codeql" ] && [ "$(uname -s)" = "Linux" ]; then
     CODEQL_ALLOW_INSTALLATION_ANYWHERE=true HOME="${home}" \
       "${home}/codeql/codeql/codeql" pack download "${packs[@]}"
@@ -126,6 +136,7 @@ if [ "${CODEQL_DOWNLOAD_PACKS:-1}" = "1" ]; then
   else
     echo "警告：宿主机不是 Linux 且找不到 docker，跳过查询包安装" >&2
     echo "      联网机器可设置 CODEQL_PACK_PROXY 或手动执行 pack download" >&2
+  fi
   fi
 fi
 
