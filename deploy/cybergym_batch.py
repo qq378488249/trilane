@@ -3006,6 +3006,7 @@ class CodeQLSettings:
     exclude: str = ""
     index_exclude: str = ""
     packs_dir: str = ""
+    additional_packs: str = ""
     keep_db: bool = False
     download: bool = False
     force: bool = False
@@ -3054,6 +3055,9 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
             pick("codeql_index_exclude", "CODEQL_INDEX_EXCLUDE", "") or ""
         ),
         packs_dir=str(pick("codeql_packs_dir", "CODEQL_PACKS_DIR", "") or ""),
+        additional_packs=str(
+            pick("codeql_additional_packs", "CODEQL_ADDITIONAL_PACKS", "") or ""
+        ),
         keep_db=_bool(pick("codeql_keep_db", "CODEQL_KEEP_DB", "0")),
         download=_bool(pick("codeql_download", "CODEQL_DOWNLOAD", "0")),
         force=_bool(pick("codeql_force", "CODEQL_FORCE", "0")),
@@ -3833,9 +3837,70 @@ def _codeql_create_database(
     return "ok", "", duration
 
 
-def _codeql_packs_search_path(settings: CodeQLSettings) -> str:
-    """显式配置的查询包搜索目录（传给 analyze --search-path）。"""
-    return settings.packs_dir
+def _split_codeql_paths(raw: str) -> list[str]:
+    """拆分逗号/换行/平台路径分隔符分隔的目录列表，去重保序。"""
+    seen: set[str] = set()
+    result: list[str] = []
+    for chunk in re.split(r"[,\n]", raw or ""):
+        for item in chunk.split(os.pathsep):
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                result.append(item)
+    return result
+
+
+def _codeql_suite_list(raw: str) -> list[str]:
+    """拆分查询套件列表。
+
+    CODEQL_SUITE 支持逗号分隔多个套件，每个可以是 `pack:path` 或 .qls 路径；
+    它们会作为多个位置参数传给 `codeql database analyze`，结果合并到同一份 SARIF。
+    """
+    items = [s.strip() for s in re.split(r"[,\n]", raw or "") if s.strip()]
+    return items or [DEFAULT_CODEQL_SUITE]
+
+
+def _is_pack_suite(item: str) -> bool:
+    """判断套件是否是 `owner/name:path` 形式的查询包引用。"""
+    head, sep, _ = item.partition(":")
+    if not sep or "/" not in head:
+        return False
+    return not head.startswith(("/", "\\", "."))
+
+
+def _codeql_discovered_packs_dir(settings: CodeQLSettings) -> str:
+    """安装目录自带的查询包缓存（<cli-root>/.codeql/packages）。"""
+    try:
+        root = Path(settings.bin).resolve().parent.parent
+    except OSError:
+        return ""
+    candidate = root / ".codeql" / "packages"
+    return str(candidate) if candidate.is_dir() else ""
+
+
+def _codeql_packs_search_path(settings: CodeQLSettings) -> list[str]:
+    """传给 analyze 的 --search-path 目录列表。
+
+    - CODEQL_PACKS_DIR：显式配置，支持多目录（逗号/换行/平台分隔符）。
+    - 套件里含自定义 .qls（非 pack:path）时，追加安装目录的 .codeql/packages，
+      否则包外的 suite 找不到官方查询包。
+    默认套件且未配置时返回空，命令与旧版本完全一致。
+    """
+    paths = _split_codeql_paths(settings.packs_dir)
+    if any(not _is_pack_suite(item) for item in _codeql_suite_list(settings.suite)):
+        discovered = _codeql_discovered_packs_dir(settings)
+        if discovered and discovered not in paths:
+            paths.append(discovered)
+    return paths
+
+
+def _codeql_additional_packs(settings: CodeQLSettings) -> list[str]:
+    """传给 analyze 的 --additional-packs 目录列表。
+
+    自定义 .qls 里的 `from: codeql/suite-helpers` 等依赖只认这个选项，
+    不认 --search-path；需要时把查询包内的 .codeql/libraries 加进来。
+    """
+    return _split_codeql_paths(settings.additional_packs)
 
 
 def _codeql_isolated_home(settings: CodeQLSettings) -> tuple[dict[str, str], Path | None]:
@@ -3886,7 +3951,7 @@ def _codeql_analyze(
         "database",
         "analyze",
         str(db_dir),
-        settings.suite,
+        *_codeql_suite_list(settings.suite),
         "--format=sarif-latest",
         "--output",
         str(sarif_path),
@@ -3895,9 +3960,10 @@ def _codeql_analyze(
         "--ram",
         str(settings.ram_mb),
     ]
-    packs_dir = _codeql_packs_search_path(settings)
-    if packs_dir:
+    for packs_dir in _codeql_packs_search_path(settings):
         cmd += ["--search-path", packs_dir]
+    for additional in _codeql_additional_packs(settings):
+        cmd += ["--additional-packs", additional]
     if settings.download:
         cmd.append("--download")
     rc, timed_out, detail, duration = _codeql_exec(
@@ -7909,7 +7975,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--codeql-bin",
         default=None,
-        help="CodeQL CLI 路径；默认取 PATH 中的 codeql（镜像内固定 /opt/codeql/codeql）",
+        help="CodeQL CLI 路径；默认取 PATH 中的 codeql（镜像内固定 /opt/codeql/codeql/codeql）",
     )
     parser.add_argument(
         "--codeql-language",
@@ -7919,7 +7985,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--codeql-suite",
         default=None,
-        help=f"查询套件；默认 {DEFAULT_CODEQL_SUITE}",
+        help=(
+            "查询套件，多个用逗号分隔（如 a.qls,b.qls）；"
+            f"默认 {DEFAULT_CODEQL_SUITE}"
+        ),
     )
     parser.add_argument(
         "--codeql-build-mode",
@@ -7975,7 +8044,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--codeql-packs-dir",
         default=None,
-        help="额外查询包搜索目录，传给 analyze --search-path；默认用安装目录的 .codeql/packages",
+        help=(
+            "查询包搜索目录，多个用逗号/换行分隔，逐个传给 analyze --search-path；"
+            "默认只对自定义 .qls 自动加入安装目录的 .codeql/packages"
+        ),
+    )
+    parser.add_argument(
+        "--codeql-additional-packs",
+        default=None,
+        help=(
+            "传给 analyze --additional-packs 的目录，多个用逗号/换行分隔；"
+            "自定义 .qls 里 from: 的包依赖需要它"
+        ),
     )
     parser.add_argument(
         "--codeql-cache-dir",

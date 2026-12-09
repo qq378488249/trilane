@@ -409,6 +409,62 @@ class CodeQLPreflightTest(unittest.TestCase):
         analyze = fake.cmds[1]
         self.assertEqual(analyze[analyze.index("--search-path") + 1], "/packs")
 
+    def test_suite_list_parsing(self):
+        self.assertEqual(cb._codeql_suite_list(""), [cb.DEFAULT_CODEQL_SUITE])
+        self.assertEqual(
+            cb._codeql_suite_list(" a.qls, b.qls\nc.qls , "),
+            ["a.qls", "b.qls", "c.qls"],
+        )
+
+    def test_multiple_suites_are_positional_args(self):
+        fake = FakeCodeQL()
+        suites = (
+            "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,"
+            "codeql/cpp-queries:codeql-suites/cpp-code-quality-extended.qls"
+        )
+        self.run_with(fake, settings=self.settings(suite=suites))
+        analyze = fake.cmds[1]
+        for suite in suites.split(","):
+            self.assertIn(suite, analyze)
+        self.assertTrue(cb._is_pack_suite(suites.split(",")[0]))
+
+    def test_multiple_search_paths_and_additional_packs(self):
+        fake = FakeCodeQL()
+        self.run_with(
+            fake,
+            settings=self.settings(
+                packs_dir="/p1,/p2", additional_packs="/a1\n/a2"
+            ),
+        )
+        analyze = fake.cmds[1]
+        search = [
+            analyze[i + 1]
+            for i, item in enumerate(analyze)
+            if item == "--search-path"
+        ]
+        additional = [
+            analyze[i + 1]
+            for i, item in enumerate(analyze)
+            if item == "--additional-packs"
+        ]
+        self.assertEqual(search, ["/p1", "/p2"])
+        self.assertEqual(additional, ["/a1", "/a2"])
+
+    def test_custom_suite_adds_discovered_packs_dir(self):
+        tool = self.root / "tool"
+        bindir = tool / "codeql"
+        bindir.mkdir(parents=True)
+        binary = bindir / "codeql"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        packages = tool / ".codeql" / "packages"
+        packages.mkdir(parents=True)
+        settings = self.settings(bin=str(binary), suite="/custom/s.qls")
+        expected = str(tool.resolve() / ".codeql" / "packages")
+        self.assertEqual(cb._codeql_packs_search_path(settings), [expected])
+        # 官方 pack:path 套件且未显式配置时不加，保持旧命令不变
+        default_settings = self.settings(bin=str(binary))
+        self.assertEqual(cb._codeql_packs_search_path(default_settings), [])
+
     def test_min_severity_high(self):
         fake = FakeCodeQL()
         result = self.run_with(fake, settings=self.settings(min_severity="high"))
