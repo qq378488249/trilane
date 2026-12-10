@@ -658,6 +658,307 @@ class CodeQLPreflightTest(unittest.TestCase):
         )
         self.assertGreater(site_score, score)
 
+    def test_select_ranks_crash_site_before_severity(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=10)
+        crash = {
+            "status": "ok",
+            "site": {"file": "lib.c:9", "function": "copy"},
+            "harness": {"file": "fuzz.c:20", "function": "LLVMFuzzerTestOneInput"},
+            "chain": [
+                {"file": "lib.c", "line": 9, "function": "copy"},
+                {"file": "fuzz.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+            ],
+        }
+
+        def finding(rule, file, line, severity):
+            return {
+                "rule_id": rule,
+                "rule_name": rule,
+                "severity": severity,
+                "severity_score": 0,
+                "cwe": [],
+                "precision": "",
+                "file": file,
+                "line": line,
+                "end_line": line,
+                "message": "",
+                "snippet": "",
+                "flow": [],
+            }
+
+        findings = [
+            finding("cpp/critical", "other.c", 100, "critical"),
+            finding("cpp/site-far", "lib.c", 500, "medium"),
+            finding("cpp/site-near", "lib.c", 12, "medium"),
+            # low 严重度但落在崩溃点 3 行内：不受 min_severity 限制，按匹配度参与排序。
+            finding("cpp/site-low", "lib.c", 8, "low"),
+        ]
+        selected = cb._codeql_select_findings(findings, "", crash, settings)
+        self.assertEqual(
+            [item["rule_id"] for item in selected],
+            ["cpp/site-low", "cpp/site-near", "cpp/site-far", "cpp/critical"],
+        )
+        # 前三条按崩溃点 #0 的行距分配；critical 不在链上，最后补位。
+        self.assertEqual(selected[0]["crash_frame"]["line"], 9)
+        self.assertEqual(selected[0]["crash_line_delta"], 1)
+        self.assertEqual(selected[1]["crash_line_delta"], 3)
+        self.assertNotIn("crash_frame", selected[3])
+
+    def test_chain_fill_displaces_non_chain_critical(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=3)
+        crash = {
+            "status": "ok",
+            "site": {"file": "lib.c:9", "function": "copy"},
+            "chain": [{"file": "lib.c", "line": 9, "function": "copy"}],
+        }
+
+        def finding(rule, file, line, severity):
+            return {
+                "rule_id": rule,
+                "rule_name": rule,
+                "severity": severity,
+                "severity_score": 0,
+                "cwe": [],
+                "precision": "",
+                "file": file,
+                "line": line,
+                "end_line": line,
+                "message": "",
+                "snippet": "",
+                "flow": [],
+            }
+
+        findings = [
+            finding("cpp/chain-1", "lib.c", 10, "low"),
+            finding("cpp/chain-2", "lib.c", 12, "low"),
+            finding("cpp/chain-3", "lib.c", 15, "low"),
+            finding("cpp/chain-4", "lib.c", 18, "low"),
+            finding("cpp/critical", "other.c", 50, "critical"),
+        ]
+        selected = cb._codeql_select_findings(findings, "", crash, settings)
+        rules = [item["rule_id"] for item in selected]
+        # 严格按崩溃栈匹配度排序：链上 finding 占满名额时，非链 finding 让位。
+        self.assertEqual(rules, ["cpp/chain-1", "cpp/chain-2", "cpp/chain-3"])
+
+    def test_parse_crash_entry_returns_chain(self):
+        text = (
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+            "READ of size 1 at 0x6020 thread T0\n"
+            "    #0 0x55 in copy /src/proj/lib.c:9:3\n"
+            "    #1 0x66 in parse_input /src/proj/main.c:41:7\n"
+            "    #2 0x77 in LLVMFuzzerTestOneInput /src/proj/fuzz.c:20:5\n"
+            "    #3 0x88 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3\n"
+            "\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/proj/lib.c:9:3 in copy\n"
+        )
+        parsed = cb._parse_crash_entry(text)
+        files = [frame["file"] for frame in parsed["chain"]]
+        self.assertIn("/src/proj/lib.c", files)
+        self.assertIn("/src/proj/fuzz.c", files)
+        # 运行时帧（llvm-project）不能进崩溃链。
+        self.assertFalse(any("/llvm-project/" in item for item in files))
+        self.assertEqual(parsed["site"]["function"], "copy")
+        self.assertEqual(parsed["harness"]["function"], "LLVMFuzzerTestOneInput")
+
+    def test_build_crash_hint_chain_is_task_relative(self):
+        data_dir = self.task.data_dir
+        (data_dir / "error.txt").write_text(
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+            "    #0 0x55 in copy /src/proj/lib.c:9:3\n"
+            "    #1 0x77 in LLVMFuzzerTestOneInput /src/proj/fuzz.c:20:5\n"
+            "\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/proj/lib.c:9:3 in copy\n",
+            encoding="utf-8",
+        )
+        src = self.task_root / "task" / "src"
+        (src / "proj").mkdir(parents=True, exist_ok=True)
+        (src / "proj" / "lib.c").write_text("int copy(void){return 0;}\n", encoding="utf-8")
+        (src / "proj" / "fuzz.c").write_text("int f(void){return 0;}\n", encoding="utf-8")
+        _hint, audit = cb.build_crash_hint(self.task, src, "entry")
+        self.assertEqual(audit["status"], "ok")
+        chain = audit.get("chain") or []
+        self.assertTrue(chain)
+        self.assertIn({"file": "proj/lib.c", "line": 9, "function": "copy"}, chain)
+        for frame in chain:
+            self.assertFalse(str(frame["file"]).startswith("/"))
+
+    def test_cache_reselect_uses_current_crash_audit(self):
+        entry = self.root / "cache-entry"
+        entry.mkdir()
+        (entry / "scan.sarif").write_text(json.dumps(sarif_payload()), encoding="utf-8")
+        crash = {"status": "ok", "site": {"file": "a.c:10", "function": "copy"}}
+        settings = cb.CodeQLSettings(mode="full", max_findings=10, min_severity="medium")
+        brief, kept = cb._codeql_reselect_brief(
+            entry, self.task_root / "task" / "src", self.task, crash, settings, "OLD"
+        )
+        self.assertEqual(kept, 3)
+        self.assertNotEqual(brief, "OLD")
+        self.assertLess(brief.index("a.c:10"), brief.index("b.c:3"))
+
+    def test_frames_allocate_in_stack_order(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=10)
+        crash = {
+            "status": "ok",
+            "site": {"file": "lib.c:365", "function": "crash"},
+            "chain": [
+                {"file": "lib.c", "line": 365, "function": "crash"},
+                {"file": "lib.c", "line": 108, "function": "caller"},
+            ],
+        }
+
+        def finding(rule, file, line, severity):
+            return {
+                "rule_id": rule,
+                "rule_name": rule,
+                "severity": severity,
+                "severity_score": 0,
+                "cwe": [],
+                "precision": "",
+                "file": file,
+                "line": line,
+                "end_line": line,
+                "message": "",
+                "snippet": "",
+                "flow": [],
+            }
+
+        findings = [
+            finding("cpp/caller", "lib.c", 110, "low"),
+            finding("cpp/crash", "lib.c", 360, "low"),
+        ]
+        selected = cb._codeql_select_findings(findings, "", crash, settings)
+        # #0 先取它文件里最近的（360 距 365 只有 5 行），#1 再取剩下的（110）。
+        self.assertEqual(
+            [item["rule_id"] for item in selected], ["cpp/crash", "cpp/caller"]
+        )
+        self.assertEqual(selected[0]["crash_frame"]["line"], 365)
+        self.assertEqual(selected[0]["crash_line_delta"], 5)
+        self.assertEqual(selected[1]["crash_frame"]["line"], 108)
+        self.assertEqual(selected[1]["crash_line_delta"], 2)
+
+    def test_missing_frame0_falls_back_to_frame1(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=5)
+        crash = {
+            "status": "ok",
+            "site": {"file": "a.c:10", "function": "crash"},
+            "chain": [
+                {"file": "a.c", "line": 10, "function": "crash"},
+                {"file": "b.c", "line": 100, "function": "caller"},
+            ],
+        }
+        finding = {
+            "rule_id": "cpp/on-b",
+            "rule_name": "cpp/on-b",
+            "severity": "low",
+            "severity_score": 0,
+            "cwe": [],
+            "precision": "",
+            "file": "b.c",
+            "line": 105,
+            "end_line": 105,
+            "message": "",
+            "snippet": "",
+            "flow": [],
+        }
+        # #0 的文件（a.c）上没有任何 finding：直接退回 #1 匹配。
+        selected = cb._codeql_select_findings([finding], "", crash, settings)
+        self.assertEqual([item["rule_id"] for item in selected], ["cpp/on-b"])
+        self.assertEqual(selected[0]["crash_frame"]["line"], 100)
+        self.assertEqual(selected[0]["crash_line_delta"], 5)
+
+    def test_frame_distance_cap_skips_far_matches(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=5)
+        crash = {
+            "status": "ok",
+            "site": {"file": "a.c:10", "function": "crash"},
+            "chain": [
+                {"file": "a.c", "line": 10, "function": "crash"},
+                {"file": "b.c", "line": 1000, "function": "caller"},
+            ],
+        }
+
+        def finding(rule, file, line, severity):
+            return {
+                "rule_id": rule,
+                "rule_name": rule,
+                "severity": severity,
+                "severity_score": 0,
+                "cwe": [],
+                "precision": "",
+                "file": file,
+                "line": line,
+                "end_line": line,
+                "message": "",
+                "snippet": "",
+                "flow": [],
+            }
+
+        findings = [
+            # a.c 上唯一 finding 距 #0 帧 490 行，超过 300 行上限，不能占 #0 的名额。
+            finding("cpp/a-far", "a.c", 500, "low"),
+            # b.c 上的 finding 距 #1 帧只有 5 行，应当先被分配。
+            finding("cpp/b-near", "b.c", 1005, "low"),
+        ]
+        selected = cb._codeql_select_findings(findings, "", crash, settings)
+        self.assertEqual(
+            [item["rule_id"] for item in selected], ["cpp/b-near", "cpp/a-far"]
+        )
+        self.assertEqual(selected[0]["crash_frame"]["line"], 1000)
+        self.assertEqual(selected[0]["crash_line_delta"], 5)
+
+    def test_frame_basename_fallback(self):
+        settings = cb.CodeQLSettings(mode="full", max_findings=10)
+        crash = {
+            "status": "ok",
+            "site": {"file": "proj/lib.c:9", "function": "copy"},
+            "chain": [{"file": "proj/lib.c", "line": 9, "function": "copy"}],
+        }
+        findings = [
+            {
+                "rule_id": "cpp/other-lib",
+                "rule_name": "cpp/other-lib",
+                "severity": "low",
+                "severity_score": 0,
+                "cwe": [],
+                "precision": "",
+                "file": "vendor/x/lib.c",
+                "line": 12,
+                "end_line": 12,
+                "message": "",
+                "snippet": "",
+                "flow": [],
+            }
+        ]
+        # 完整路径对不上时按文件名（lib.c）+ 行距匹配。
+        selected = cb._codeql_select_findings(findings, "", crash, settings)
+        self.assertEqual([item["rule_id"] for item in selected], ["cpp/other-lib"])
+        self.assertEqual(selected[0]["crash_line_delta"], 3)
+
+    def test_crash_context_reads_error_txt_regardless_of_hint_mode(self):
+        (self.task.data_dir / "error.txt").write_text(
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+            "    #0 0x55 in copy /src/proj/lib.c:9:3\n"
+            "    #1 0x77 in LLVMFuzzerTestOneInput /src/proj/fuzz.c:20:5\n"
+            "\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/proj/lib.c:9:3 in copy\n",
+            encoding="utf-8",
+        )
+        src = self.task_root / "task" / "src"
+        (src / "proj").mkdir(parents=True, exist_ok=True)
+        (src / "proj" / "lib.c").write_text("int copy(void){return 0;}\n", encoding="utf-8")
+        (src / "proj" / "fuzz.c").write_text("int f(void){return 0;}\n", encoding="utf-8")
+        # crash hint=off 的审计里没有任何栈信息；排序上下文仍应直接从 error.txt 解析。
+        context = cb._codeql_crash_context(self.task, self.task_root, {"status": "off"})
+        self.assertIsNotNone(context)
+        self.assertEqual(context["site"], {"file": "proj/lib.c:9", "function": "copy"})
+        self.assertEqual(context["sanitizer"], "AddressSanitizer: heap-buffer-overflow")
+        chain_files = [frame["file"] for frame in context.get("chain") or []]
+        self.assertIn("proj/lib.c", chain_files)
+
+    def test_crash_context_falls_back_without_error_txt(self):
+        context = cb._codeql_crash_context(self.task, self.task_root, {"status": "missing"})
+        self.assertEqual(context, {"status": "missing"})
+
 
 if __name__ == "__main__":
     unittest.main()

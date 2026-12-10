@@ -3171,6 +3171,53 @@ def _codeql_store_cache(
     )
 
 
+def _codeql_reselect_brief(
+    entry: Path,
+    src_root: Path,
+    task: object,
+    crash_audit: dict | None,
+    settings: CodeQLSettings,
+    fallback: str,
+) -> tuple[str, int | None]:
+    """缓存命中后按当前 crash_audit 重新排序 brief。
+
+    缓存里存的是上次运行时的 brief；崩溃栈、严重度、条数等配置变了以后必须
+    重排，否则 TASK.md 会按旧顺序注入。`scan.sarif` 缺失或解析失败时退回缓存
+    brief；返回 `(brief, findings_kept|None)`。
+    """
+    sarif = entry / "scan.sarif"
+    if not sarif.is_file():
+        return fallback, None
+    try:
+        findings = _codeql_parse_sarif(sarif, src_root)
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return fallback, None
+    description = str(getattr(task, "description", "") or "")
+    selected = _codeql_select_findings(findings, description, crash_audit, settings)
+    brief = _codeql_render_brief({}, selected)
+    return (brief or fallback), len(selected)
+
+
+def _codeql_refresh_cached_outputs(task_codeql: Path, brief: str, kept: int) -> None:
+    """缓存命中重排后同步任务目录里的 brief 与 meta（best-effort）。"""
+    try:
+        (task_codeql / "CODEQL_BRIEF.md").write_text(brief, encoding="utf-8")
+    except OSError:
+        pass
+    meta_path = task_codeql / "results" / "scan.meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(meta, dict):
+            return
+        meta["findings_kept"] = kept
+        meta["selection"] = "cache_reselect"
+        meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
 def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
     try:
         age = time.time() - lock_path.stat().st_mtime
@@ -3511,6 +3558,146 @@ def _codeql_expected_cwes(crash_audit: dict | None) -> set[str]:
     return expected
 
 
+# 崩溃栈匹配的层级阈值：与崩溃点行距 ≤5 视为精确，≤20 视为同一函数内。
+_CODEQL_CRASH_EXACT_LINES = 5
+_CODEQL_CRASH_FUNC_LINES = 20
+# 帧对齐的距离上限：finding 距该帧超过这个行数就视为“这一帧没有匹配”，
+# 名额让给下一帧/下一轮；避免把上千行外的同文件 finding 硬塞进 brief。
+_CODEQL_FRAME_MAX_LINES = 300
+
+
+def _codeql_crash_frames(
+    crash_audit: dict | None,
+) -> tuple[dict | None, list[dict]]:
+    """从 crash hint 审计里取 (崩溃点帧, 崩溃链帧列表)。
+
+    帧统一成 `{file, line, function, harness}`；`file` 是任务内相对路径。
+    兼容旧的 `"rel:line"` 字符串和新的 `{file, line, function}` 结构。
+    """
+    if not isinstance(crash_audit, dict):
+        return None, []
+
+    def _frame(item) -> dict | None:
+        if not isinstance(item, dict):
+            return None
+        raw = str(item.get("file") or "")
+        file_part, sep, tail = raw.rpartition(":")
+        line = 0
+        if sep and tail.isdigit():
+            file_part = raw[: -len(tail) - 1]
+            line = int(tail)
+        else:
+            file_part = raw
+            try:
+                line = int(item.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+        if not file_part:
+            return None
+        return {"file": file_part, "line": line, "function": str(item.get("function") or "")}
+
+    harness = _frame(crash_audit.get("harness"))
+    frames: list[dict] = []
+    seen: set[tuple[str, int, str]] = set()
+    for item in crash_audit.get("chain") or []:
+        frame = _frame(item)
+        if frame is None:
+            continue
+        key = (frame["file"], frame["line"], frame["function"])
+        if key in seen:
+            continue
+        seen.add(key)
+        frame["harness"] = frame["function"].startswith("LLVMFuzzer")
+        frames.append(frame)
+    if harness is not None and not any(
+        f["file"] == harness["file"] and f["function"] == harness["function"] for f in frames
+    ):
+        frames.append({**harness, "harness": True})
+    site = _frame(crash_audit.get("site"))
+    if site is None:
+        # 审计没单独给崩溃点时（entry 模式或栈里只有 harness），取链上第一个
+        # 非 harness 帧当崩溃点。
+        fallback = next((f for f in frames if not f["harness"]), None)
+        site = dict(fallback) if fallback is not None else None
+    return site, frames
+
+
+def _codeql_crash_match(finding: dict, crash_audit: dict | None) -> tuple[int, int]:
+    """finding 与官方崩溃栈的匹配度。
+
+    返回 `(tier, delta)`，tier 越大越贴；delta 为与最贴帧的行距：
+
+    - 5：与崩溃点同文件且行距 ≤5（EXACT）
+    - 4：与崩溃点同文件且行距 ≤20（FUNC）
+    - 3：与崩溃点同文件（FILE，行距较远）
+    - 2：与崩溃链任一帧同文件且行距 ≤20
+    - 1：与崩溃链任一帧同文件（FILE）
+    - 0：不在崩溃链任何文件上
+    """
+    site, frames = _codeql_crash_frames(crash_audit)
+    if site is None and not frames:
+        return 0, 0
+    rel = str(finding.get("file") or "")
+    if not rel:
+        return 0, 0
+    try:
+        line = int(finding.get("line") or 0)
+    except (TypeError, ValueError):
+        line = 0
+
+    def _delta(target: dict) -> int:
+        if line and target.get("line"):
+            return abs(line - int(target["line"]))
+        return 1 << 20
+
+    candidates: list[tuple[int, int]] = []
+    if site is not None and _codeql_frame_file_match(rel, str(site["file"])):
+        delta = _delta(site)
+        if delta <= _CODEQL_CRASH_EXACT_LINES:
+            candidates.append((5, delta))
+        elif delta <= _CODEQL_CRASH_FUNC_LINES:
+            candidates.append((4, delta))
+        else:
+            candidates.append((3, delta))
+    for frame in frames:
+        if not _codeql_frame_file_match(rel, str(frame["file"])):
+            continue
+        delta = _delta(frame)
+        if site is not None and _codeql_frame_file_match(rel, str(site["file"])):
+            # 崩溃点所在文件的其他帧只影响同 tier 内的行距排序，不抬高 tier：
+            # 比如 #1 file_softmagic@108 这一帧，finding 落在 108 附近时
+            # 与崩溃点的行距仍然记作它与最近帧的距离。
+            candidates.append((3, delta))
+        elif frame.get("harness"):
+            candidates.append((1, delta))
+        elif delta <= _CODEQL_CRASH_FUNC_LINES:
+            candidates.append((2, delta))
+        else:
+            candidates.append((1, delta))
+    if not candidates:
+        return 0, 0
+    tier = max(tier for tier, _delta_value in candidates)
+    return tier, min(delta for tier_value, delta in candidates if tier_value == tier)
+
+
+def _codeql_same_file(rel: str, frame_file: str) -> bool:
+    """finding 相对路径与崩溃帧路径是否指向同一文件（后缀匹配）。"""
+    left = rel.strip("/")
+    right = frame_file.strip("/")
+    if not left or not right:
+        return False
+    return left == right or left.endswith("/" + right) or right.endswith("/" + left)
+
+
+def _codeql_frame_file_match(rel: str, frame_file: str) -> bool:
+    """路径匹配；后缀匹配不到时退回文件名（basename）匹配。"""
+    if _codeql_same_file(rel, frame_file):
+        return True
+    left = rel.strip("/").rsplit("/", 1)[-1]
+    right = frame_file.strip("/").rsplit("/", 1)[-1]
+    return bool(left) and left == right
+
+
 def _codeql_score(
     finding: dict,
     *,
@@ -3544,6 +3731,11 @@ def _codeql_score(
     if expected_cwes and cwes & expected_cwes:
         score += 30
 
+    # 崩溃栈匹配度是主排序键（见 _codeql_select_findings），这里再加进分数，
+    # 让同一 tier 内的排序也偏向更贴近崩溃点的 finding。
+    crash_tier, _crash_delta = _codeql_crash_match(finding, crash_audit)
+    score += crash_tier * 25
+
     site_file = ""
     harness_file = ""
     if isinstance(crash_audit, dict):
@@ -3571,6 +3763,131 @@ def _codeql_score(
     return score
 
 
+def _codeql_score_key(finding: dict):
+    """没有任何崩溃栈线索时的回退排序：分数 → 严重度 → 位置。"""
+    return (
+        -float(finding.get("score") or 0),
+        SEVERITY_RANK.get(str(finding.get("severity")), 9),
+        finding.get("file") or "",
+        int(finding.get("line") or 0),
+    )
+
+
+def _codeql_stack_order(crash_audit: dict | None) -> list[dict]:
+    """按官方崩溃栈顺序返回帧：#0（崩溃点）在前，其后 #1…#N，去重。"""
+    site, frames = _codeql_crash_frames(crash_audit)
+    ordered: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _push(frame: dict | None) -> None:
+        if not isinstance(frame, dict):
+            return
+        file = str(frame.get("file") or "")
+        if not file:
+            return
+        key = (file, int(frame.get("line") or 0))
+        if key in seen:
+            return
+        seen.add(key)
+        ordered.append(frame)
+
+    _push(site)
+    for frame in frames:
+        _push(frame)
+    return ordered
+
+
+def _codeql_frame_distance(finding: dict, frame: dict) -> tuple:
+    """同一帧文件内的比较键：行距最近优先，其次分数、严重度、位置。"""
+    try:
+        line = int(finding.get("line") or 0)
+    except (TypeError, ValueError):
+        line = 0
+    try:
+        frame_line = int(frame.get("line") or 0)
+    except (TypeError, ValueError):
+        frame_line = 0
+    delta = abs(line - frame_line) if (line and frame_line) else 1 << 20
+    return (
+        delta,
+        -float(finding.get("score") or 0),
+        SEVERITY_RANK.get(str(finding.get("severity")), 9),
+        finding.get("file") or "",
+        line,
+    )
+
+
+def _codeql_allocate_by_stack(
+    items: dict[tuple[str, str, int], dict],
+    crash_audit: dict | None,
+    limit: int,
+) -> list[dict]:
+    """按官方崩溃栈帧顺序轮转分配 finding。
+
+    #0（崩溃点）起逐帧处理：每帧取该帧文件内行距最近的未选 finding，
+    行距超过 `_CODEQL_FRAME_MAX_LINES` 视为这一帧没有匹配；一轮每帧只取
+    一条，下一轮回到 #0 取次近的。精确/后缀路径匹配不到时，退回按文件名
+    （basename）+ 行距匹配。帧耗尽后剩余名额由调用方按分数补足。
+    """
+    frames = _codeql_stack_order(crash_audit)
+    if not frames or not items:
+        return []
+    by_file: dict[str, list[tuple[tuple[str, str, int], dict]]] = {}
+    for key, item in items.items():
+        by_file.setdefault(str(item.get("file") or ""), []).append((key, item))
+
+    def _candidates(frame: dict) -> list[tuple[tuple[str, str, int], dict]]:
+        matched = [
+            pair
+            for file, group in by_file.items()
+            if file and _codeql_same_file(file, str(frame.get("file") or ""))
+            for pair in group
+        ]
+        if not matched:
+            target = Path(str(frame.get("file") or "")).name
+            if target:
+                matched = [
+                    pair
+                    for file, group in by_file.items()
+                    if Path(file).name == target
+                    for pair in group
+                ]
+        matched.sort(key=lambda pair: _codeql_frame_distance(pair[1], frame))
+        return matched
+
+    per_frame = [_candidates(frame) for frame in frames]
+    picked: list[dict] = []
+    chosen: set[tuple[str, str, int]] = set()
+    progress = True
+    while progress and len(picked) < limit:
+        progress = False
+        for frame, candidates in zip(frames, per_frame):
+            if len(picked) >= limit:
+                break
+            for key, item in candidates:
+                if key in chosen:
+                    continue
+                delta = _codeql_frame_distance(item, frame)[0]
+                if delta > _CODEQL_FRAME_MAX_LINES:
+                    # 候选按行距升序，后面的只会更远：这一帧本轮没有匹配。
+                    break
+                chosen.add(key)
+                picked.append(
+                    dict(
+                        item,
+                        crash_frame={
+                            "file": frame.get("file"),
+                            "line": frame.get("line"),
+                            "function": frame.get("function"),
+                        },
+                        crash_line_delta=delta,
+                    )
+                )
+                progress = True
+                break
+    return picked
+
+
 def _codeql_select_findings(
     findings: list[dict],
     description: str,
@@ -3585,7 +3902,10 @@ def _codeql_select_findings(
         severity = str(finding.get("severity") or "low")
         if severity not in CODEQL_SEVERITIES:
             severity = "low"
-        if CODEQL_SEVERITIES.index(severity) < minimum:
+        crash_tier, crash_delta = _codeql_crash_match(finding, crash_audit)
+        # 崩溃链上的 finding 不受最低严重度限制：落到崩溃路径文件上的质量类
+        # 规则（long-switch 等多是 low）正是把 agent 引向崩溃点的线索。
+        if CODEQL_SEVERITIES.index(severity) < minimum and crash_tier < 1:
             continue
         score = _codeql_score(
             finding,
@@ -3596,24 +3916,33 @@ def _codeql_select_findings(
         )
         if score is None:
             continue
-        finding = dict(finding, score=score)
+        finding = dict(
+            finding, score=score, crash_tier=crash_tier, crash_line_delta=crash_delta
+        )
         key = (finding["rule_id"], finding["file"], int(finding["line"]))
         previous = kept.get(key)
-        if previous is None or (score, len(finding.get("flow") or [])) > (
+        if previous is None or (crash_tier, score, len(finding.get("flow") or [])) > (
+            int(previous.get("crash_tier") or 0),
             previous.get("score", 0),
             len(previous.get("flow") or []),
         ):
             kept[key] = finding
-    ranked = sorted(
-        kept.values(),
-        key=lambda f: (
-            -float(f.get("score") or 0),
-            SEVERITY_RANK.get(str(f.get("severity")), 9),
-            f.get("file") or "",
-            int(f.get("line") or 0),
-        ),
-    )
-    return ranked[: settings.max_findings]
+
+    limit = settings.max_findings
+    # 按官方崩溃栈帧顺序（#0 → #N）轮转分配：brief 的顺序就是栈的顺序，
+    # 每个崩溃帧都尽量分到它文件里行距最近的 finding。
+    picked = _codeql_allocate_by_stack(kept, crash_audit, limit)
+    if not picked:
+        # 崩溃链上没有任何 finding（如官方栈只有 harness）：退回旧的分数据序。
+        return sorted(kept.values(), key=_codeql_score_key)[:limit]
+    if len(picked) < limit:
+        chosen = {
+            (item["rule_id"], item["file"], int(item["line"])) for item in picked
+        }
+        rest = [item for key, item in kept.items() if key not in chosen]
+        rest.sort(key=_codeql_score_key)
+        picked.extend(rest[: limit - len(picked)])
+    return picked
 
 
 def _codeql_brief_item(index: int, finding: dict) -> str:
@@ -4089,6 +4418,11 @@ def _codeql_run_preflight(
         hit, meta, brief = _codeql_cache_hit(entry, settings)
         if hit:
             _codeql_copy_from_cache(entry, task_codeql)
+            brief, reselected = _codeql_reselect_brief(
+                entry, src_root, task, crash_audit, settings, brief
+            )
+            if reselected is not None:
+                _codeql_refresh_cached_outputs(task_codeql, brief, reselected)
             merged = {
                 **base,
                 **{k: v for k, v in meta.items() if k not in ("brief",)},
@@ -4099,6 +4433,9 @@ def _codeql_run_preflight(
                 "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
                 "duration_sec": round(time.monotonic() - started, 3),
                 "status": "ok",
+                "findings_kept": (
+                    reselected if reselected is not None else meta.get("findings_kept", 0)
+                ),
             }
             log(f"[{task_id}] CodeQL 缓存命中（{key}）")
             if not settings.keep_db:
@@ -4121,6 +4458,11 @@ def _codeql_run_preflight(
                 hit, meta, brief = _codeql_cache_hit(entry, settings)
                 if hit:
                     _codeql_copy_from_cache(entry, task_codeql)
+                    brief, reselected = _codeql_reselect_brief(
+                        entry, src_root, task, crash_audit, settings, brief
+                    )
+                    if reselected is not None:
+                        _codeql_refresh_cached_outputs(task_codeql, brief, reselected)
                     merged = {
                         **base,
                         **{k: v for k, v in meta.items() if k not in ("brief",)},
@@ -4131,6 +4473,9 @@ def _codeql_run_preflight(
                         "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
                         "duration_sec": round(time.monotonic() - started, 3),
                         "status": "ok",
+                        "findings_kept": (
+                            reselected if reselected is not None else meta.get("findings_kept", 0)
+                        ),
                     }
                     if not settings.keep_db:
                         shutil.rmtree(task_codeql / "db", ignore_errors=True)
@@ -4267,6 +4612,39 @@ def _append_codeql_brief(task_root: Path, brief: str) -> bool:
     return True
 
 
+def _codeql_crash_context(
+    task: object, task_root: Path, crash_audit: dict | None
+) -> dict | None:
+    """CodeQL 排序用的崩溃上下文：直接解析官方 error.txt。
+
+    不能只靠 crash hint 审计：`crash hint=entry` 只把 harness 入口写进
+    提示词，而排序需要完整调用栈（崩溃点 + 链），否则不够精准。这里
+    error.txt 只用于内部排序，不渲染进提示词。
+    """
+    text = _read_official_error(task)
+    if text is None:
+        return crash_audit
+    parsed = _parse_crash_entry(text)
+    if not parsed.get("harness") and not parsed.get("chain"):
+        return crash_audit
+    src_root = task_root / "task" / "src"
+    context: dict = dict(crash_audit or {})
+    sanitizer = str(parsed.get("sanitizer") or "")
+    if sanitizer:
+        context["sanitizer"] = sanitizer
+    for key in ("harness", "site"):
+        frame = parsed.get(key)
+        if not isinstance(frame, dict):
+            continue
+        mapped = _hint_frame(frame, src_root)
+        if mapped is not None:
+            context[key] = mapped[1]
+    chain = _map_crash_chain(parsed, src_root)
+    if chain:
+        context["chain"] = chain
+    return context or crash_audit
+
+
 def _run_codeql_safe(
     task: TaskRef,
     task_root: Path,
@@ -4278,6 +4656,8 @@ def _run_codeql_safe(
     if mode not in CODEQL_MODES or mode == "off":
         return {"mode": mode, "status": "skipped_off"}
     settings = _codeql_settings_from_args(args)
+    # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
+    crash_audit = _codeql_crash_context(task, task_root, crash_audit)
     try:
         with _CODEQL_LOCK:
             result = _codeql_run_preflight(
@@ -6626,6 +7006,8 @@ _FRAME_RE = re.compile(
     r"((?:/\S+?|[\w.][\w./-]*?):(\d+))(?::\d+)?(?:\s|$|\))"
 )
 _ABSOLUTE_FRAME_RE = re.compile(r"^(?:/\S+):\d+$")
+# 崩溃链最多保留多少帧（只用于 CodeQL 排序；不进入提示词）。
+_CRASH_CHAIN_MAX_FRAMES = 64
 _NOTE_DEFINED_RE = re.compile(
     r"(?<!in )(/\S+?):(\d+):\s*note:\s*(\S+)\s+defined here"
 )
@@ -6791,10 +7173,21 @@ def _parse_crash_entry(text: str) -> dict:
     if harness is None:
         harness = frames[-1]
     site = next((f for f in frames if f is not harness), None)
+    chain: list[dict] = []
+    seen: set[tuple[str, str, int]] = set()
+    for frame in frames:
+        key = (frame["function"], frame["file"], frame["line"])
+        if key in seen:
+            continue
+        seen.add(key)
+        chain.append(frame)
+        if len(chain) >= _CRASH_CHAIN_MAX_FRAMES:
+            break
     return {
         "sanitizer": _sanitizer_from(text),
         "harness": harness,
         "site": site,
+        "chain": chain,
     }
 
 
@@ -6828,6 +7221,27 @@ def _hint_frame(frame: dict, src_dir: Path) -> tuple[str, dict] | None:
     return label, {"file": f"{rel}:{frame['line']}", "function": frame["function"]}
 
 
+def _map_crash_chain(parsed: dict, src_dir: Path) -> list[dict]:
+    """把解析出的 `/src/...` 崩溃链映射成任务内相对路径（最多 40 帧）。"""
+    chain: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for frame in (parsed.get("chain") or [])[:40]:
+        mapped = _map_official_path(str(frame.get("file") or ""), src_dir)
+        if mapped is None:
+            continue
+        try:
+            rel = mapped.relative_to(src_dir).as_posix()
+        except ValueError:
+            continue
+        line = int(frame.get("line") or 0)
+        key = (rel, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        chain.append({"file": rel, "line": line, "function": str(frame.get("function") or "")})
+    return chain
+
+
 def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict]:
     """生成 TASK.md 里的 crash hint 段；返回 (markdown, 审计字段)。
 
@@ -6850,6 +7264,12 @@ def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict
     entry = harness or site
     if entry is None:
         return "", {**audit, "status": "path_unmapped"}
+
+    # 完整崩溃链只写进审计（file/line/function），用于 CodeQL finding 排序；
+    # 不渲染进提示词，也不含地址或 DEDUP_TOKEN。
+    chain = _map_crash_chain(parsed, src_dir)
+    if chain:
+        audit["chain"] = chain
 
     lines = [
         "## Official crash report hint",
