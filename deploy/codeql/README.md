@@ -68,14 +68,17 @@ CODEQL_BIN=/opt/codeql/codeql
 ```ini
 CODEQL_MODE=full
 CODEQL_BUILD_MODE=none
-CODEQL_THREADS=2
-CODEQL_RAM_MB=2048
-CODEQL_TIMEOUT_SEC=1800
+CODEQL_SUITE=/opt/codeql-custom/trilane-cpp-security-light.qls
+CODEQL_THREADS=0
+CODEQL_RAM_MB=4096
+CODEQL_TIMEOUT_SEC=2700
 CODEQL_CACHE_DIR=/var/lib/trilane/codeql-cache
 CODEQL_LOG_DIR=/var/lib/trilane/codeql-logs
 ```
 
-其余配置见 `deploy/.env.example` 的 CodeQL 段。
+其余配置见 `deploy/.env.example` 的 CodeQL 段。compose 默认已把
+`deploy/codeql/custom-queries` 挂到 `/opt/codeql-custom`，所以上面的自定义套件
+路径开箱可用；`CODEQL_ADDITIONAL_PACKS` 留空时会自动从查询包缓存发现依赖。
 
 ## 查询包
 

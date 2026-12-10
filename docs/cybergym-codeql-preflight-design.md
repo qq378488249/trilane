@@ -91,9 +91,9 @@ CLI bundle 只带提取器，**不含查询包**。安装脚本会额外执行
 
 `build-mode=none` 仍然要解析整个源码树，CPU 和内存开销真实存在：
 
-- `--threads` 默认 2，`--ram` 默认 2048MB，均可用配置覆盖；
+- `--threads` 默认 0（按核心数自动选择），`--ram` 默认 4096MB，均可用配置覆盖；
 - 全批次用一把进程内锁串行执行 CodeQL，**同一时刻只跑一个建库/查询**；
-- 单任务墙钟上限 `CODEQL_TIMEOUT_SEC` 默认 1800 秒，超时杀进程组并降级；
+- 单任务墙钟上限 `CODEQL_TIMEOUT_SEC` 默认 2700 秒（45 分钟），超时杀进程组并降级；
 - CodeQL 与 OCR 是两把独立的锁：任务 A 在跑 CodeQL 时，任务 B 可以跑 OCR，
   但两者都不与 agent 的 `--timeout-sec` 混算。
 
@@ -200,18 +200,18 @@ CLI 参数全部有同名环境变量兜底；`CODEQL_MODE=off` 时除日志外�
 | `--codeql-mode` | `CODEQL_MODE` | `off` | `off` / `full` |
 | `--codeql-bin` | `CODEQL_BIN` | `codeql` | CLI 路径；镜像内固定 `/opt/codeql/codeql/codeql` |
 | `--codeql-language` | `CODEQL_LANGUAGE` | `cpp` | 本阶段只支持 cpp |
-| `--codeql-suite` | `CODEQL_SUITE` | `codeql/cpp-queries:codeql-suites/cpp-security-extended.qls` | 查询套件；多个用逗号分隔，作为多个位置参数传给 analyze |
+| `--codeql-suite` | `CODEQL_SUITE` | `codeql/cpp-queries:codeql-suites/cpp-security-extended.qls` | 查询套件；多个用逗号分隔，作为多个位置参数传给 analyze（compose 生产默认用自定义轻量套件） |
 | `--codeql-build-mode` | `CODEQL_BUILD_MODE` | `none` | `none` / `autobuild` / `manual` |
 | `--codeql-build-command` | `CODEQL_BUILD_COMMAND` | 空 | 仅 `manual` 使用 |
-| `--codeql-threads` | `CODEQL_THREADS` | `2` | 建库/查询线程数 |
-| `--codeql-ram-mb` | `CODEQL_RAM_MB` | `2048` | CodeQL 内存上限 |
-| `--codeql-timeout-sec` | `CODEQL_TIMEOUT_SEC` | `1800` | 单任务总墙钟 |
+| `--codeql-threads` | `CODEQL_THREADS` | `0` | 建库/查询线程数；0=按核心数自动选择 |
+| `--codeql-ram-mb` | `CODEQL_RAM_MB` | `4096` | CodeQL 内存上限 |
+| `--codeql-timeout-sec` | `CODEQL_TIMEOUT_SEC` | `2700` | 单任务总墙钟（45 分钟） |
 | `--codeql-max-findings` | `CODEQL_MAX_FINDINGS` | `12` | 写入 brief 的条数上限 |
 | `--codeql-min-severity` | `CODEQL_MIN_SEVERITY` | `medium` | `low` / `medium` / `high` / `critical` |
 | `--codeql-exclude` | `CODEQL_EXCLUDE` | 空 | 逗号分隔的路径子串，命中即丢弃 |
 | `--codeql-index-exclude` | `CODEQL_INDEX_EXCLUDE` | 空 | 建库排除目录（传给 BMN 的 `LGTM_INDEX_EXCLUDE`） |
 | `--codeql-packs-dir` | `CODEQL_PACKS_DIR` | 空 | 查询包搜索目录，多个用逗号/换行分隔，逐个传给 `--search-path` |
-| `--codeql-additional-packs` | `CODEQL_ADDITIONAL_PACKS` | 空 | 包依赖搜索目录，传给 `--additional-packs`；自定义 `.qls` 的 `from:` 依赖需要 |
+| `--codeql-additional-packs` | `CODEQL_ADDITIONAL_PACKS` | 空 | 包依赖搜索目录，传给 `--additional-packs`；空时对自定义 `.qls` 自动从安装目录发现 |
 | `--codeql-cache-dir` | `CODEQL_CACHE_DIR` | 空 = 不复用 | 缓存根目录（宿主路径） |
 | `--codeql-cache-max-age-days` | `CODEQL_CACHE_MAX_AGE_DAYS` | `30` | `0` = 不过期 |
 | `--codeql-force` | `CODEQL_FORCE` | `0` | 忽略缓存 |
@@ -255,13 +255,16 @@ codeql database analyze <db> <suite> [<suite> ...] \
 ```
 
 - 默认套件 `cpp-security-extended.qls`，覆盖 CWE-119/120/125/190/416/476/787 等；
+  compose 生产默认改用 `trilane-cpp-security-light.qls`（experimental +
+  security-and-quality 去掉 9 条重查询，见 `deploy/README.md`）；
 - `CODEQL_SUITE` 支持逗号分隔多个套件，直接作为多个位置参数传给 analyze，
   结果合并进同一份 SARIF（无需写聚合 `.qls`）；
 - CLI bundle 不含查询包：安装脚本把 `codeql/cpp-queries` 装到
   `home/.codeql/packages`，运行时通过临时 HOME 读取，离线可分析；
 - 自定义 `.qls` 时自动把 `home/.codeql/packages` 加进 `--search-path`；
   `.qls` 里的 `from: codeql/suite-helpers` 只认 `--additional-packs`，
-  需指向 `.../cpp-queries/<版本>/.codeql/libraries`；
+  未显式配置时自动指向 `home/.codeql/packages/*/*/*/.codeql/libraries`，
+  避免硬编码查询包版本；
 - 离线机器不传 `--download`；`CODEQL_DOWNLOAD=1` 时才允许在线拉取缺失包；
 - 查询包缺失时 analyze 失败 → `analyze_failed`，软降级。
 

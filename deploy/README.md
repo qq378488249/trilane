@@ -517,8 +517,8 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 `CODEQL_MODE=full` 时，agent 启动前会先对预补丁源码树执行：
 
 ```text
-codeql database create --language=cpp --build-mode=none
-codeql database analyze codeql/cpp-queries:codeql-suites/cpp-security-extended.qls
+codeql database create --language=cpp --build-mode=none --threads=0
+codeql database analyze <db> /opt/codeql-custom/trilane-cpp-security-light.qls --threads=0
 ```
 
 结果按严重度、描述关键词、崩溃点/CWE 亲和度排序，写入
@@ -550,14 +550,34 @@ CODEQL_BIN=/opt/codeql/codeql
 
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
-| `CODEQL_THREADS` | 2 | 建库/查询线程；全批次串行，同一时刻只跑一个 CodeQL |
-| `CODEQL_RAM_MB` | 2048 | CodeQL 内存上限 |
-| `CODEQL_TIMEOUT_SEC` | 1800 | 单任务建库+查询总墙钟 |
+| `CODEQL_THREADS` | 0 | 建库/查询线程；0=按核心数自动选择；全批次串行，同一时刻只跑一个 CodeQL |
+| `CODEQL_RAM_MB` | 4096 | CodeQL 内存上限（2048 在内存紧张时会查询级 OOM） |
+| `CODEQL_TIMEOUT_SEC` | 2700 | 单任务建库+查询总墙钟（45 分钟） |
 | `CODEQL_MIN_SEVERITY` | medium | 写入 brief 的最低严重度 |
 | `CODEQL_MAX_FINDINGS` | 12 | brief 条数上限 |
 | `CODEQL_INDEX_EXCLUDE` | 空 | 建库排除目录（逗号/换行分隔），可显著提速 |
 | `CODEQL_CACHE_DIR` | `WORK_ROOT/codeql-cache` | 跨批次缓存（task_id + 套件 + CLI 版本） |
 | `CODEQL_KEEP_DB` | 0 | 1=保留 `task/codeql/db/` 排障 |
+
+### 生产套件
+
+默认套件是 `deploy/codeql/custom-queries/trilane-cpp-security-light.qls`
+（compose 挂到 `/opt/codeql-custom`）。它是 `cpp-security-experimental` +
+`cpp-security-and-quality` 的并集，排除两类查询：
+
+- 官方 `exclude-slow-queries.yml` 里的 6 条大项目不可计算查询（文件/内存泄漏类）；
+- 实测在 1.3k～5k 文件仓库上卡死或超时的 3 条：
+  `InvalidPointerDeref`、`MistypedFunctionArguments`、`ArrayAccessProductFlow`。
+
+取舍：排除后约 180 条查询。真正损失的漏洞覆盖只有 `InvalidPointerDeref`
+（CWE-193 off-by-one）；`ArrayAccessProductFlow` 与保留的 `Overrun*ProductFlow`
+重叠，`MistypedFunctionArguments` 属质量类。换来的是 10400/47101 这类大仓库从
+数小时降到数分钟。
+
+自定义 `.qls` 的 `from: codeql/suite-helpers` 依赖只认 `--additional-packs`。
+`cybergym_batch.py` 会在套件不是 `pack:path` 形式时自动从
+`<CLI>/.codeql/packages/*/*/*/.codeql/libraries` 发现并传入，因此不需要在配置里
+硬编码查询包版本号；显式设置 `CODEQL_ADDITIONAL_PACKS` 时以配置为准。
 
 产物：
 
