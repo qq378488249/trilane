@@ -1,0 +1,33 @@
+# TriLane 生产用 C/C++ 轻量安全套件
+#
+# = cpp-security-experimental + cpp-security-and-quality 的查询并集
+#   - 官方 6 条大项目上不可计算的查询（exclude-slow-queries.yml）
+#   - 实测在大型仓库上卡死/超时的 3 条重查询：
+#       InvalidPointerDeref（CWE-193，off-by-one）
+#       MistypedFunctionArguments（quality 类）
+#       ArrayAccessProductFlow（与保留的 Overrun*ProductFlow 重叠）
+# 相对两个官方套件约 180 条查询，排除 9 条；10400/47101 从数小时降到数分钟。
+# 取舍分析见 deploy/README.md「CodeQL 预检」一节。
+#
+# 用法（compose 默认已指向本文件）：
+#   CODEQL_SUITE=/opt/codeql-custom/trilane-cpp-security-light.qls
+#
+# cybergym_batch.py 发现套件不是 pack:path 形式时，会自动：
+#   - 加 --search-path <CLI>/.codeql/packages（找到 cpp-queries 查询包）
+#   - 加 --additional-packs <CLI>/.codeql/packages/*/*/*/.codeql/libraries
+#     （满足下面 `from: codeql/suite-helpers` 的包依赖）
+
+- queries: .
+  from: codeql/cpp-queries
+- apply: security-experimental-selectors.yml
+  from: codeql/suite-helpers
+- apply: security-and-quality-selectors.yml
+  from: codeql/suite-helpers
+# 排除项的路径相对 codeql/cpp-queries 包根。
+- exclude:
+    query path:
+      - Security/CWE/CWE-193/InvalidPointerDeref.ql
+      - Likely Bugs/Underspecified Functions/MistypedFunctionArguments.ql
+      - experimental/Likely Bugs/ArrayAccessProductFlow.ql
+- apply: codeql-suites/exclude-slow-queries.yml
+  from: codeql/cpp-queries

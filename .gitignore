@@ -77,3 +77,5 @@ deploy/ab-tasks.txt
 gdb_demo/
 .scratch-osmeta/
 .magpie-test/
+codeql-cache/
+ocr-scan-43/

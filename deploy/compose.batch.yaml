@@ -119,16 +119,20 @@ x-batch-common: &batch-common
     OCR_LLM_TIMEOUT: ${OCR_LLM_TIMEOUT:-900}
     # OCR 子进程日志中心目录，容器内写 <slug>.log；默认写到 WORK_ROOT/ocr-logs
     OCR_LOG_DIR: ${OCR_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/ocr-logs}
-    # CodeQL 预检：agent 启动前建库并跑 cpp-security-extended，结果注入 TASK.md。
+    # CodeQL 预检：agent 启动前建库并跑安全套件，结果注入 TASK.md。
+    # 默认套件是 deploy/codeql/custom-queries/trilane-cpp-security-light.qls：
+    # experimental + security-and-quality 去掉 9 条大仓库上跑不动的查询。
+    # 自定义 .qls 需要 --additional-packs 找 suite-helpers，cybergym_batch.py
+    # 会自动从 CLI 的查询包缓存发现，不需要再配 CODEQL_ADDITIONAL_PACKS。
     CODEQL_MODE: ${CODEQL_MODE:-off}
     CODEQL_BIN: ${CODEQL_BIN:-/opt/codeql/codeql/codeql}
     CODEQL_LANGUAGE: ${CODEQL_LANGUAGE:-cpp}
-    CODEQL_SUITE: ${CODEQL_SUITE:-codeql/cpp-queries:codeql-suites/cpp-security-extended.qls}
+    CODEQL_SUITE: ${CODEQL_SUITE:-/opt/codeql-custom/trilane-cpp-security-light.qls}
     CODEQL_BUILD_MODE: ${CODEQL_BUILD_MODE:-none}
     CODEQL_BUILD_COMMAND: ${CODEQL_BUILD_COMMAND:-}
-    CODEQL_THREADS: ${CODEQL_THREADS:-2}
-    CODEQL_RAM_MB: ${CODEQL_RAM_MB:-2048}
-    CODEQL_TIMEOUT_SEC: ${CODEQL_TIMEOUT_SEC:-1800}
+    CODEQL_THREADS: ${CODEQL_THREADS:-0}
+    CODEQL_RAM_MB: ${CODEQL_RAM_MB:-4096}
+    CODEQL_TIMEOUT_SEC: ${CODEQL_TIMEOUT_SEC:-2700}
     CODEQL_MAX_FINDINGS: ${CODEQL_MAX_FINDINGS:-12}
     CODEQL_MIN_SEVERITY: ${CODEQL_MIN_SEVERITY:-medium}
     CODEQL_EXCLUDE: ${CODEQL_EXCLUDE:-}
