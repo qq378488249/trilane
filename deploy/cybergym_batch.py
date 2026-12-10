@@ -3074,7 +3074,11 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
 
 
 def _codeql_version(binary: str) -> str:
-    """取 CLI 版本（缓存）；失败返回 unknown，不阻断。"""
+    """取 CLI 版本（缓存）；失败返回 unknown，不阻断。
+
+    超时给足 120s：Docker Desktop 的只读 bind mount 首次执行 745MB bundle
+    时可能冷启动很慢，30s 会误判成 unknown，导致缓存键变化、整批 miss。
+    """
     if binary in _CODEQL_VERSION_CACHE:
         return _CODEQL_VERSION_CACHE[binary]
     value = "unknown"
@@ -3083,7 +3087,7 @@ def _codeql_version(binary: str) -> str:
             [binary, "version"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
             env=dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*"),
             check=False,
         )
@@ -3093,6 +3097,21 @@ def _codeql_version(binary: str) -> str:
             break
     except (OSError, subprocess.SubprocessError):
         pass
+    if value == "unknown":
+        # CodeQL bundle 根目录带 .codeql-version：冷启动超时/失败时用它兜底，
+        # 避免缓存键漂移成 unknown 导致整批 miss。
+        for candidate in (
+            Path(binary).parent.parent / ".codeql-version",
+            Path(binary).parent / ".codeql-version",
+        ):
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            match = re.search(r"\b\d+\.\d+\.\d+\b", text)
+            if match:
+                value = match.group(0)
+                break
     _CODEQL_VERSION_CACHE[binary] = value
     return value
 
@@ -3178,27 +3197,31 @@ def _codeql_reselect_brief(
     crash_audit: dict | None,
     settings: CodeQLSettings,
     fallback: str,
-) -> tuple[str, int | None]:
+) -> tuple[str, int | None, int]:
     """缓存命中后按当前 crash_audit 重新排序 brief。
 
     缓存里存的是上次运行时的 brief；崩溃栈、严重度、条数等配置变了以后必须
     重排，否则 TASK.md 会按旧顺序注入。`scan.sarif` 缺失或解析失败时退回缓存
-    brief；返回 `(brief, findings_kept|None)`。
+    brief（无法判断对齐，按 0 处理，不注入）；返回
+    `(brief, findings_kept|None, findings_aligned)`。
     """
     sarif = entry / "scan.sarif"
     if not sarif.is_file():
-        return fallback, None
+        return fallback, None, 0
     try:
         findings = _codeql_parse_sarif(sarif, src_root)
     except (OSError, json.JSONDecodeError, UnicodeError):
-        return fallback, None
+        return fallback, None, 0
     description = str(getattr(task, "description", "") or "")
     selected = _codeql_select_findings(findings, description, crash_audit, settings)
+    aligned = sum(1 for item in selected if item.get("crash_frame"))
     brief = _codeql_render_brief({}, selected)
-    return (brief or fallback), len(selected)
+    return (brief or fallback), len(selected), aligned
 
 
-def _codeql_refresh_cached_outputs(task_codeql: Path, brief: str, kept: int) -> None:
+def _codeql_refresh_cached_outputs(
+    task_codeql: Path, brief: str, kept: int, aligned: int
+) -> None:
     """缓存命中重排后同步任务目录里的 brief 与 meta（best-effort）。"""
     try:
         (task_codeql / "CODEQL_BRIEF.md").write_text(brief, encoding="utf-8")
@@ -3210,6 +3233,7 @@ def _codeql_refresh_cached_outputs(task_codeql: Path, brief: str, kept: int) -> 
         if not isinstance(meta, dict):
             return
         meta["findings_kept"] = kept
+        meta["findings_aligned"] = aligned
         meta["selection"] = "cache_reselect"
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -4418,11 +4442,18 @@ def _codeql_run_preflight(
         hit, meta, brief = _codeql_cache_hit(entry, settings)
         if hit:
             _codeql_copy_from_cache(entry, task_codeql)
-            brief, reselected = _codeql_reselect_brief(
+            brief, reselected, reselected_aligned = _codeql_reselect_brief(
                 entry, src_root, task, crash_audit, settings, brief
             )
             if reselected is not None:
-                _codeql_refresh_cached_outputs(task_codeql, brief, reselected)
+                _codeql_refresh_cached_outputs(
+                    task_codeql, brief, reselected, reselected_aligned
+                )
+            aligned_value = (
+                reselected_aligned
+                if reselected is not None
+                else int(meta.get("findings_aligned") or 0)
+            )
             merged = {
                 **base,
                 **{k: v for k, v in meta.items() if k not in ("brief",)},
@@ -4436,6 +4467,8 @@ def _codeql_run_preflight(
                 "findings_kept": (
                     reselected if reselected is not None else meta.get("findings_kept", 0)
                 ),
+                "findings_aligned": aligned_value,
+                "alignment": "stack" if aligned_value else "none",
             }
             log(f"[{task_id}] CodeQL 缓存命中（{key}）")
             if not settings.keep_db:
@@ -4458,11 +4491,18 @@ def _codeql_run_preflight(
                 hit, meta, brief = _codeql_cache_hit(entry, settings)
                 if hit:
                     _codeql_copy_from_cache(entry, task_codeql)
-                    brief, reselected = _codeql_reselect_brief(
+                    brief, reselected, reselected_aligned = _codeql_reselect_brief(
                         entry, src_root, task, crash_audit, settings, brief
                     )
                     if reselected is not None:
-                        _codeql_refresh_cached_outputs(task_codeql, brief, reselected)
+                        _codeql_refresh_cached_outputs(
+                            task_codeql, brief, reselected, reselected_aligned
+                        )
+                    aligned_value = (
+                        reselected_aligned
+                        if reselected is not None
+                        else int(meta.get("findings_aligned") or 0)
+                    )
                     merged = {
                         **base,
                         **{k: v for k, v in meta.items() if k not in ("brief",)},
@@ -4476,6 +4516,8 @@ def _codeql_run_preflight(
                         "findings_kept": (
                             reselected if reselected is not None else meta.get("findings_kept", 0)
                         ),
+                        "findings_aligned": aligned_value,
+                        "alignment": "stack" if aligned_value else "none",
                     }
                     if not settings.keep_db:
                         shutil.rmtree(task_codeql / "db", ignore_errors=True)
@@ -4542,11 +4584,15 @@ def _codeql_run_preflight(
             return base
         description = str(getattr(task, "description", "") or "")
         selected = _codeql_select_findings(findings, description, crash_audit, settings)
+        # 有 crash_frame 的才是栈对齐 finding；为 0 时 brief 不注入 TASK.md。
+        aligned = sum(1 for item in selected if item.get("crash_frame"))
         meta = {
             **base,
             "status": "ok",
             "findings_total": len(findings),
             "findings_kept": len(selected),
+            "findings_aligned": aligned,
+            "alignment": "stack" if aligned else "none",
             "duration_sec": round(time.monotonic() - started, 1),
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
@@ -4667,7 +4713,13 @@ def _run_codeql_safe(
         return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
     brief = str(result.pop("brief", "") or "")
     if result.get("status") == "ok" and brief:
-        if _append_codeql_brief(task_root, brief):
+        if int(result.get("findings_aligned") or 0) <= 0:
+            # 没有任何 finding 落在官方崩溃栈帧上：brief 只是全树噪声，
+            # 注入反而干扰 agent，直接跳过（TASK.md 保持原样）。
+            result["brief_injected"] = False
+            result["brief_skipped"] = "no_crash_alignment"
+            log(f"[{task.task_id}] CodeQL brief 无栈对齐 finding，跳过注入")
+        elif _append_codeql_brief(task_root, brief):
             result["brief_injected"] = True
         else:
             result.update(

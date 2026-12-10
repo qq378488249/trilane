@@ -582,16 +582,41 @@ class CodeQLPreflightTest(unittest.TestCase):
             codeql_bin=str(self.fake_bin),
             codeql_cache_dir=str(self.cache),
         )
+        crash = {
+            "status": "ok",
+            "site": {"file": "a.c:10", "function": "copy"},
+            "chain": [{"file": "a.c", "line": 10, "function": "copy"}],
+        }
         fake = FakeCodeQL()
         with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
             cb.subprocess, "run", side_effect=fake.run
         ):
-            result = cb._run_codeql_safe(self.task, self.task_root, args)
+            result = cb._run_codeql_safe(self.task, self.task_root, args, crash_audit=crash)
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result.get("brief_injected"))
+        self.assertEqual(result.get("alignment"), "stack")
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertIn(cb.CODEQL_BRIEF_BEGIN, text)
         self.assertIn("Static analysis hints (CodeQL)", text)
+
+    def test_run_safe_skips_brief_without_crash_alignment(self):
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            # 没有崩溃栈上下文：finding 全部不在栈上，brief 不应注入 TASK.md。
+            result = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result.get("brief_injected"))
+        self.assertEqual(result.get("brief_skipped"), "no_crash_alignment")
+        self.assertEqual(result.get("alignment"), "none")
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.CODEQL_BRIEF_BEGIN, text)
 
     def test_run_safe_off(self):
         args = SimpleNamespace(codeql_mode="off")
@@ -788,10 +813,11 @@ class CodeQLPreflightTest(unittest.TestCase):
         (entry / "scan.sarif").write_text(json.dumps(sarif_payload()), encoding="utf-8")
         crash = {"status": "ok", "site": {"file": "a.c:10", "function": "copy"}}
         settings = cb.CodeQLSettings(mode="full", max_findings=10, min_severity="medium")
-        brief, kept = cb._codeql_reselect_brief(
+        brief, kept, aligned = cb._codeql_reselect_brief(
             entry, self.task_root / "task" / "src", self.task, crash, settings, "OLD"
         )
         self.assertEqual(kept, 3)
+        self.assertGreaterEqual(aligned, 1)
         self.assertNotEqual(brief, "OLD")
         self.assertLess(brief.index("a.c:10"), brief.index("b.c:3"))
 
@@ -933,6 +959,21 @@ class CodeQLPreflightTest(unittest.TestCase):
         selected = cb._codeql_select_findings(findings, "", crash, settings)
         self.assertEqual([item["rule_id"] for item in selected], ["cpp/other-lib"])
         self.assertEqual(selected[0]["crash_line_delta"], 3)
+
+    def test_version_falls_back_to_bundle_file(self):
+        bundle = self.root / "bundle"
+        (bundle / "codeql").mkdir(parents=True)
+        binary = bundle / "codeql" / "codeql"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        (bundle / ".codeql-version").write_text("2.27.6\n", encoding="utf-8")
+        with mock.patch.object(
+            cb.subprocess, "run", side_effect=subprocess.TimeoutExpired("codeql", 1)
+        ):
+            cb._CODEQL_VERSION_CACHE.pop(str(binary), None)
+            try:
+                self.assertEqual(cb._codeql_version(str(binary)), "2.27.6")
+            finally:
+                cb._CODEQL_VERSION_CACHE.pop(str(binary), None)
 
     def test_crash_context_reads_error_txt_regardless_of_hint_mode(self):
         (self.task.data_dir / "error.txt").write_text(

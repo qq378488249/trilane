@@ -20,8 +20,10 @@ OCR 依赖模型、按 token 计费，且只能看到被挑出来的文件片段
 
 1. 在 `cybergym_batch.py` 的逐任务准备阶段增加 CodeQL 扫描，位置在源码解包
    之后、agent 启动之前，与 OCR 预检并列。
-2. 只使用预补丁源码、官方 `description.txt` 和已派生的 crash hint；不读取
-   `error.txt`、`patch.diff`、fixed 源码或参考 PoC，保持 level-1 边界。
+2. 只使用预补丁源码、官方 `description.txt` 和官方 `error.txt` 的崩溃栈
+   （仅用于内部排序：`file/line/function`，从不原样写进提示词）；不读取
+   `patch.diff`、fixed 源码或参考 PoC。`error.txt` 的原文、地址、完整栈文本
+   都不进入 TASK.md，保持 level-1 边界。
 3. 统一走 C/C++ 的 `--build-mode=none`：**不编译目标**，对 ARVO/OSS-Fuzz
    的预补丁树直接提取数据库；容器只装 `gcc`/`g++`/`libc6-dev` 供提取器探测
    系统 include，不引入项目自身的构建链。
@@ -379,7 +381,12 @@ score = severity_score                      # critical 100 / high 60 / medium 30
 - sanitizer → CWE 亲和表：heap-buffer-overflow → 787/125/122/121、
   use-after-free → 416、double-free → 415、stack-overflow → 121/674、
   integer-overflow → 190/191、null-deref → 476、memory-leak → 401 等；
-- 取前 `CODEQL_MAX_FINDINGS` 条写入 brief。
+- 取前 `CODEQL_MAX_FINDINGS` 条写入 brief；
+- **没有任何栈对齐 finding 时不注入**：官方栈只有 harness 帧、或链上文件在
+  距离上限内没有 finding 时，brief 只是全树噪声，注入会误导 agent。此时
+  `status=ok`，`alignment=none`、`brief_injected=false`、
+  `brief_skipped=no_crash_alignment`，`TASK.md` 保持原样（SARIF/meta 仍落盘
+  供审计）。
 
 ## 9. TASK.md brief
 
@@ -418,9 +425,11 @@ not mean the file is safe.
 - 拿不到锁（等待超时）时再查一次缓存，仍未命中则自行扫描，不阻塞批次；
 - 命中时把 `CODEQL_BRIEF.md`、`scan.meta.json`、`scan.sarif` 拷回
   `task/codeql/`，`status=ok, cache_hit=true`；
-- 命中时若 `scan.sarif` 还在，会按**当次** crash hint 审计重新选 finding
+- 命中时若 `scan.sarif` 还在，会按**当次** crash 上下文重新选 finding
   并渲染 brief（缓存里存的是上次的排序），保证 TASK.md 的顺序跟当前
-  崩溃栈一致；`scan.sarif` 缺失或解析失败时退回缓存 brief；
+  崩溃栈一致，并重新判定 `findings_aligned`；没有栈对齐 finding 时同样
+  不注入。`scan.sarif` 缺失或解析失败时退回缓存 brief（对齐数按 0 处理，
+  不注入）；
 - 缓存写入失败只记日志，不影响本次结果。
 
 ## 11. 失败降级与状态
@@ -434,9 +443,14 @@ not mean the file is safe.
 | `analyze_failed` | 查询失败（套件/查询包缺失等） | 是 |
 | `timeout` | 超过 `CODEQL_TIMEOUT_SEC` | 是 |
 | `parse_failed` | SARIF 不可读 | 是 |
-| `ok` | 成功（可能 0 条 finding） | 是 |
+| `ok` | 成功（可能 0 条 finding；无栈对齐时不注入，见下） | 是 |
 | `scan_failed` | 未预期异常（兜底） | 是 |
 | `brief_rejected` | brief 未通过提示词清洗 | 是（已回滚） |
+
+`ok` 下再按 `alignment` 区分：`stack` = brief 至少有一条 finding 落在官方
+崩溃栈帧上，正常注入；`none` = 没有任何栈对齐 finding，`brief_injected=false`、
+`brief_skipped=no_crash_alignment`，TASK.md 不注入（扫描与 SARIF/meta 照常
+落盘）。
 
 `results.jsonl` 记录字段：
 
@@ -448,6 +462,9 @@ not mean the file is safe.
     "duration_sec": 123.4,
     "findings_total": 87,
     "findings_kept": 12,
+    "findings_aligned": 12,
+    "alignment": "stack",
+    "brief_skipped": null,
     "db_seconds": 90.1,
     "analyze_seconds": 33.3,
     "language": "cpp",
@@ -545,7 +562,8 @@ ENV CODEQL_BIN=/opt/codeql/codeql/codeql \
 - 默认 `build-mode=none`，不执行目标项目的构建脚本/代码；
 - `autobuild` / `manual` 会执行目标构建命令，属于非沙箱执行，只在受信宿主机
   调试时使用，文档里明确标注；
-- CodeQL 只读源码树和 `description.txt`；不读取 `error.txt`、`patch.diff`、
+- CodeQL 只读源码树、`description.txt` 和官方 `error.txt` 的崩溃栈（仅
+  `file/line/function` 用于内部排序，不渲染进提示词）；不读取 `patch.diff`、
   fixed 源码，brief 注入前的清洗断言与 OCR 共用；
 - 查询包与 CLI 由固定版本下载并校验 checksum，不使用运行时自动更新；
 - 挂载的 `deploy/codeql/home` 只读；运行时临时 HOME 里的包缓存是符号链接，
