@@ -2998,9 +2998,9 @@ class CodeQLSettings:
     suite: str = DEFAULT_CODEQL_SUITE
     build_mode: str = "none"
     build_command: str = ""
-    threads: int = 2
-    ram_mb: int = 2048
-    timeout_sec: int = 1800
+    threads: int = 0
+    ram_mb: int = 4096
+    timeout_sec: int = 2700
     max_findings: int = 12
     min_severity: str = "medium"
     exclude: str = ""
@@ -3045,9 +3045,10 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
         suite=str(pick("codeql_suite", "CODEQL_SUITE", DEFAULT_CODEQL_SUITE) or DEFAULT_CODEQL_SUITE),
         build_mode=build_mode,
         build_command=str(pick("codeql_build_command", "CODEQL_BUILD_COMMAND", "") or ""),
-        threads=max(1, _int(pick("codeql_threads", "CODEQL_THREADS", 2), 2)),
-        ram_mb=max(256, _int(pick("codeql_ram_mb", "CODEQL_RAM_MB", 2048), 2048)),
-        timeout_sec=max(30, _int(pick("codeql_timeout_sec", "CODEQL_TIMEOUT_SEC", 1800), 1800)),
+        # threads=0 表示由 CodeQL 按核心数自动选择；不要夹成 1，否则大仓库建库会慢数倍。
+        threads=max(0, _int(pick("codeql_threads", "CODEQL_THREADS", 0), 0)),
+        ram_mb=max(256, _int(pick("codeql_ram_mb", "CODEQL_RAM_MB", 4096), 4096)),
+        timeout_sec=max(30, _int(pick("codeql_timeout_sec", "CODEQL_TIMEOUT_SEC", 2700), 2700)),
         max_findings=max(1, _int(pick("codeql_max_findings", "CODEQL_MAX_FINDINGS", 12), 12)),
         min_severity=min_severity,
         exclude=str(pick("codeql_exclude", "CODEQL_EXCLUDE", "") or ""),
@@ -3878,6 +3879,29 @@ def _codeql_discovered_packs_dir(settings: CodeQLSettings) -> str:
     return str(candidate) if candidate.is_dir() else ""
 
 
+def _codeql_discovered_libraries_dirs(settings: CodeQLSettings) -> list[str]:
+    """安装目录里各查询包携带的依赖包目录（.../<pack>/<ver>/.codeql/libraries）。
+
+    自定义 .qls 里 `apply: ... from: codeql/suite-helpers` 这类包引用只认
+    --additional-packs，不认 --search-path。查询包缓存里 suite-helpers 等依赖
+    放在 cpp-queries/<版本>/.codeql/libraries 下，这里自动找出来，避免在配置里
+    硬编码查询包版本号。
+    """
+    try:
+        packages = Path(settings.bin).resolve().parent.parent / ".codeql" / "packages"
+    except OSError:
+        return []
+    if not packages.is_dir():
+        return []
+    found: list[str] = []
+    for libraries in sorted(packages.glob("*/*/*/.codeql/libraries")):
+        if libraries.is_dir():
+            text = str(libraries)
+            if text not in found:
+                found.append(text)
+    return found
+
+
 def _codeql_packs_search_path(settings: CodeQLSettings) -> list[str]:
     """传给 analyze 的 --search-path 目录列表。
 
@@ -3899,8 +3923,17 @@ def _codeql_additional_packs(settings: CodeQLSettings) -> list[str]:
 
     自定义 .qls 里的 `from: codeql/suite-helpers` 等依赖只认这个选项，
     不认 --search-path；需要时把查询包内的 .codeql/libraries 加进来。
+    未显式配置 CODEQL_ADDITIONAL_PACKS 时，从安装目录自动发现，避免硬编码
+    查询包版本（如 cpp-queries/1.10.2）。官方 pack:path 套件不需要，保持旧命令不变。
     """
-    return _split_codeql_paths(settings.additional_packs)
+    paths = _split_codeql_paths(settings.additional_packs)
+    if not paths and any(
+        not _is_pack_suite(item) for item in _codeql_suite_list(settings.suite)
+    ):
+        for libraries in _codeql_discovered_libraries_dirs(settings):
+            if libraries not in paths:
+                paths.append(libraries)
+    return paths
 
 
 def _codeql_isolated_home(settings: CodeQLSettings) -> tuple[dict[str, str], Path | None]:
@@ -8005,19 +8038,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--codeql-threads",
         type=int,
         default=None,
-        help="建库/查询线程数，默认 2",
+        help="建库/查询线程数，0=自动（默认 0）",
     )
     parser.add_argument(
         "--codeql-ram-mb",
         type=int,
         default=None,
-        help="CodeQL 内存上限（MB），默认 2048",
+        help="CodeQL 内存上限（MB），默认 4096",
     )
     parser.add_argument(
         "--codeql-timeout-sec",
         type=int,
         default=None,
-        help="单任务 CodeQL 建库+查询总墙钟上限（秒），默认 1800",
+        help="单任务 CodeQL 建库+查询总墙钟上限（秒），默认 2700",
     )
     parser.add_argument(
         "--codeql-max-findings",

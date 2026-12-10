@@ -345,6 +345,17 @@ class CodeQLPreflightTest(unittest.TestCase):
         self.assertEqual(create[create.index("--ram") + 1], "1024")
         self.assertIn("--source-root", create)
 
+    def test_threads_zero_is_preserved(self):
+        # 0 表示让 CodeQL 按核心数自动选择，不能被夹成 1。
+        settings = cb._codeql_settings_from_args(SimpleNamespace(codeql_threads=0))
+        self.assertEqual(settings.threads, 0)
+        fake = FakeCodeQL()
+        self.run_with(fake, settings=self.settings(threads=0))
+        create = fake.cmds[0]
+        analyze = fake.cmds[1]
+        self.assertEqual(create[create.index("--threads") + 1], "0")
+        self.assertEqual(analyze[analyze.index("--threads") + 1], "0")
+
     def test_missing_cli_is_soft(self):
         result = cb._codeql_run_preflight(
             self.task,
@@ -478,6 +489,36 @@ class CodeQLPreflightTest(unittest.TestCase):
         # 官方 pack:path 套件且未显式配置时不加，保持旧命令不变
         default_settings = self.settings(bin=str(binary))
         self.assertEqual(cb._codeql_packs_search_path(default_settings), [])
+
+    def test_custom_suite_discovers_additional_packs(self):
+        tool = self.root / "tool"
+        bindir = tool / "codeql"
+        bindir.mkdir(parents=True)
+        binary = bindir / "codeql"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        libraries = (
+            tool
+            / ".codeql"
+            / "packages"
+            / "codeql"
+            / "cpp-queries"
+            / "1.10.2"
+            / ".codeql"
+            / "libraries"
+        )
+        libraries.mkdir(parents=True)
+        settings = self.settings(bin=str(binary), suite="/custom/s.qls")
+        self.assertEqual(
+            cb._codeql_additional_packs(settings), [str(libraries.resolve())]
+        )
+        # 显式配置优先，不再自动发现
+        explicit = self.settings(
+            bin=str(binary), suite="/custom/s.qls", additional_packs="/a1"
+        )
+        self.assertEqual(cb._codeql_additional_packs(explicit), ["/a1"])
+        # 官方 pack:path 套件不自动加，保持旧命令不变
+        default_settings = self.settings(bin=str(binary))
+        self.assertEqual(cb._codeql_additional_packs(default_settings), [])
 
     def test_min_severity_high(self):
         fake = FakeCodeQL()
