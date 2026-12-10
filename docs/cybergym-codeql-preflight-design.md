@@ -319,21 +319,61 @@ CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,\
 
 - 无文件位置、文件不在 `task/src` 内：丢弃；
 - 路径命中 `CODEQL_EXCLUDE`：丢弃；
-- 严重度低于 `CODEQL_MIN_SEVERITY`：丢弃；
+- 严重度低于 `CODEQL_MIN_SEVERITY`：丢弃，但**命中崩溃链文件的 finding 例外**
+  （质量类规则多是 `low`，落在崩溃路径上时正是有用的导航线索）；
 - 同一 `(rule, file, line)` 去重（保留数据流更长的一条）；
 - 规则 precision 为 `low` 的降权而不是直接丢弃。
 
-### 8.3 排序
+### 8.3 排序与栈对齐分配
+
+brief 的顺序**就是官方崩溃栈的顺序**。选取不是全局打分排序，而是按帧
+轮转分配：
+
+```text
+帧顺序:  #0 崩溃点 → #1 → #2 → … → 最后一个源码帧
+         （去重；llvm-project / compiler-rt / libfuzzer 等运行时帧已剔除）
+
+每轮按帧顺序，每帧取该帧文件内“行距最近”的未选 finding：
+  第 1 轮: #0 取最近 → #1 取最近 → … → #N 取最近
+  第 2 轮: #0 取次近 → #1 取次近 → …（仍有名额时）
+  …
+单帧距离上限: 行距 > 300 行视为“这一帧没有匹配”，名额让给下一帧
+帧耗尽后剩余名额按 score 补足；整条链上没有任何 finding 时退回 score 排序。
+
+文件匹配: 先精确/后缀路径匹配；对不上时退回文件名（basename）+ 行距。
+```
+
+这样 1065 的 brief 会是：`#0 match@365` 取到 `softmagic.c:444`（79 行）、
+`#2 mget@1560` 取到 `softmagic.c:1496`（64 行）、`#3 match@295` 取到
+`softmagic.c:453`（158 行）、`#5 magic_buffer@547` 取到 `magic.c:592`
+（45 行）……`#1 file_softmagic@108` 附近 300 行内没有 finding，本轮跳过，
+名额让给别的帧——每一帧都能在 brief 里看到它附近的线索，而不是只围着
+崩溃点文件堆满，也不会把上千行外的 finding 硬塞进来。
+
+崩溃链由 CodeQL 预检在排序前**直接解析官方 `error.txt`**（
+`_codeql_crash_context()`），与 crash hint 模式无关：`crash hint=entry`
+只把 harness 入口写进提示词，`off` 模式下提示词里完全没有栈信息，但排序
+仍然使用完整调用栈（崩溃点 + 各帧）。解析时去掉运行时帧，只保留
+`/src/...` 下的源码帧；只把 `file/line/function` 用于内部排序；
+**不渲染进提示词**，也不含地址或 `DEDUP_TOKEN`。
+
+分数（用于帧内行距相同时的取舍，以及帧耗尽后的补位排序）：
 
 ```text
 score = severity_score                      # critical 100 / high 60 / medium 30 / low 0
       + description_keyword_hits * 8        # 最多 24
       + cwe_affinity_bonus                  # 与 sanitizer 对应的 CWE：+30
+      + crash_tier * 25                     # 与崩溃栈的匹配档次（见下）
       + crash_site_file_match               # 文件 == crash hint site 文件：+40
       - harness_file_penalty                # 文件 == harness 入口文件：-20
       + precision_bonus                     # high +10 / low -10
       - test_path_penalty                   # test/fuzz/harness/example/vendor 路径：-15
 ```
+
+`crash_tier` 仍用于**最低严重度豁免**和分数加权（tier 5 与崩溃点同文件
+≤5 行、4 同文件 ≤20 行、3 同文件、2 链帧同文件 ≤20 行、1 链帧同文件、
+0 不在链上）：落在崩溃链文件上的 low 严重度质量类 finding 不会被
+`CODEQL_MIN_SEVERITY` 过滤。
 
 - 关键词来自 `description.txt`（去停用词），以及 crash hint 里的函数名；
 - sanitizer → CWE 亲和表：heap-buffer-overflow → 787/125/122/121、
@@ -378,6 +418,9 @@ not mean the file is safe.
 - 拿不到锁（等待超时）时再查一次缓存，仍未命中则自行扫描，不阻塞批次；
 - 命中时把 `CODEQL_BRIEF.md`、`scan.meta.json`、`scan.sarif` 拷回
   `task/codeql/`，`status=ok, cache_hit=true`；
+- 命中时若 `scan.sarif` 还在，会按**当次** crash hint 审计重新选 finding
+  并渲染 brief（缓存里存的是上次的排序），保证 TASK.md 的顺序跟当前
+  崩溃栈一致；`scan.sarif` 缺失或解析失败时退回缓存 brief；
 - 缓存写入失败只记日志，不影响本次结果。
 
 ## 11. 失败降级与状态
