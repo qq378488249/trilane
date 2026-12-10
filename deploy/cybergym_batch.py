@@ -3234,6 +3234,7 @@ def _codeql_refresh_cached_outputs(
             return
         meta["findings_kept"] = kept
         meta["findings_aligned"] = aligned
+        meta["alignment"] = "stack" if aligned else "none"
         meta["selection"] = "cache_reselect"
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -4469,6 +4470,11 @@ def _codeql_run_preflight(
                 ),
                 "findings_aligned": aligned_value,
                 "alignment": "stack" if aligned_value else "none",
+                "crash_chain_frames": (
+                    len((crash_audit or {}).get("chain") or [])
+                    if isinstance(crash_audit, dict)
+                    else int(meta.get("crash_chain_frames") or 0)
+                ),
             }
             log(f"[{task_id}] CodeQL 缓存命中（{key}）")
             if not settings.keep_db:
@@ -4586,6 +4592,7 @@ def _codeql_run_preflight(
         selected = _codeql_select_findings(findings, description, crash_audit, settings)
         # 有 crash_frame 的才是栈对齐 finding；为 0 时 brief 不注入 TASK.md。
         aligned = sum(1 for item in selected if item.get("crash_frame"))
+        chain_frames = len((crash_audit or {}).get("chain") or []) if isinstance(crash_audit, dict) else 0
         meta = {
             **base,
             "status": "ok",
@@ -4593,6 +4600,7 @@ def _codeql_run_preflight(
             "findings_kept": len(selected),
             "findings_aligned": aligned,
             "alignment": "stack" if aligned else "none",
+            "crash_chain_frames": chain_frames,
             "duration_sec": round(time.monotonic() - started, 1),
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
