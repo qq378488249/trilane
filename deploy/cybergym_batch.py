@@ -7786,12 +7786,21 @@ def run_one(
         return record
     try:
         prior_block = ""
-        if prior_statuses:
+        # 只有"判定失败"（no_poc/no_crash/fix_also_crashes/...）才注入上一轮
+        # 错误方向并强制从 S0 重来；基础设施中断（timeout/agent_failed/error/
+        # container_failed/disk_space）保留了 stage 存档，跨批次/进程重启后
+        # 应与批内重试一致，从回放点续跑。
+        judgement_prior = [
+            status
+            for status in (prior_statuses or [])
+            if status in JUDGEMENT_FAILURE_STATUSES
+        ]
+        if judgement_prior:
             # 失败重试：把上一轮排查过但没产出 PoC 的入口、以及已被拒的候选
             # 写进 TASK.md，让这一轮避开同样的方向。渲染失败不影响跑批。
             try:
                 prior_block, prior_audit = render_prior_attempts_block(
-                    task_root, prior_statuses
+                    task_root, judgement_prior
                 )
                 record["prior_attempts"] = prior_audit
             except Exception as exc:  # noqa: BLE001 - 历史注入失败不能阻断
@@ -7872,11 +7881,12 @@ def run_one(
         # 进程被重启（compose down/up、宿主重启、手动重跑）时，results.jsonl 里
         # 可能根本没有这条记录，重试循环不会触发。这里在**首轮之前**也查一次
         # 回放点，让手动重启同样能接着上次的 stage 跑。
-        # 判定失败重试（prior_statuses 非空）不继承回放点：必须从 S0 重跑，
-        # 先把首轮可能写下的续跑指令剥掉。
-        if prior_statuses:
+        # 判定失败重试（judgement_prior 非空）不继承回放点：必须从 S0 重跑，
+        # 先把首轮可能写下的续跑指令剥掉。基础设施中断不算判定失败：保留
+        # 回放点直接续跑，与批内超时/容器失败重试的语义保持一致。
+        if judgement_prior:
             strip_resume_directive(task_root)
-        if args.resume != "off" and not prior_statuses:
+        if args.resume != "off" and not judgement_prior:
             # 带上上次的 result.json：它记录了各 stage 的状态，比只看目录可靠。
             point = find_resume_point(task_root, _last_result(task_root))
             if point is not None:
