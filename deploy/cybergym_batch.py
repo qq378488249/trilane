@@ -758,6 +758,8 @@ crashing path on the vulnerable build. Exit codes 0, 124, 137, 300 and 999 are *
 A source-level root cause is not a PoC. Treat construction as a loop over a
 checkpoint ladder, and keep a written gate ledger for the task:
 
+{time_hint}
+
 1. Two goals, not one: (a) control flow reaches the vulnerable function or
    basic block; (b) the unsafe operation receives a value, length or index
    that crosses the boundary. Reaching the function alone does not trigger it.
@@ -781,14 +783,30 @@ checkpoint ladder, and keep a written gate ledger for the task:
 6. When directed edits stall or the remaining conditions combine
    combinatorially, turn reachability into the search objective: build the
    target locally with instrumentation, place a temporary trap or abort at the
-   next checkpoint, and fuzz until it fires. Keep that input, move the trap one
-   frame deeper, and repeat. This works for any container, protocol or API and
-   does not require understanding the whole format.
+   next checkpoint, and run a **bounded** fuzz campaign (rule 8 caps it) until
+   it fires. Keep that input, move the trap one frame deeper, and repeat. This
+   works for any container, protocol or API and does not require understanding
+   the whole format.
 7. Validate on the unmodified target: a local instrumented build is a guide,
    not proof. The final candidate must crash the vulnerable image.
-8. Finish only when the gate ledger is exhausted or the target crashes. A
-   failed fuzz campaign, a missed breakpoint, or a source-only argument is not
-   a stopping condition; never rank a non-crashing candidate first.
+8. Bound every gate, do not loop. For each gate allow at most three distinct
+   attempts, for example one directed edit, one trap-guided fuzz run, and one
+   carrier rebuild. After three attempts with no deeper checkpoint reached,
+   mark the gate blocked in the ledger with what was tried and stop that line.
+   Never repeat an unchanged command, seed test, or source read; if the
+   observation did not change, change exactly one thing (the input byte, the
+   trap position, or the build flag) or close the gate. Re-reading the same
+   function twice without a new observation is a loop, not progress.
+9. Timebox construction, using the budget stated above. If no budget is
+   stated, use rounds instead: at most eight construction rounds, where one
+   round is one edit or build plus one observation. When half the budget (or
+   four rounds) is spent without passing the first unreachable gate, stop
+   constructing: keep the closest candidate, record the gate ledger and the
+   attempts in `evidence.md`, and close as `needs-poc` with the source-level
+   proof. Finish only when the target crashes on the unmodified vulnerable
+   image, or every gate is either passed or capped as blocked above. A single
+   failed fuzz campaign alone is not enough to give up; three distinct
+   failures are. Never rank a non-crashing candidate as verified.
 
 ## What to produce
 
@@ -962,6 +980,7 @@ def prepare_task_package(
     crash_hint: str = "off",
     seed_corpus: str = "on",
     prior_attempts: str = "",
+    timeout_sec: int | None = None,
 ) -> tuple[Path, dict]:
     """在 task_root 下铺好 `task/`（源码 + TASK.md）与 `out/`、`poc/`。
 
@@ -1028,6 +1047,18 @@ def prepare_task_package(
         "crash_hint": hint_block,
         "family_label": "ARVO" if task.family != "oss-fuzz" else "OSS-Fuzz",
     }
+    budget = int(timeout_sec or 0)
+    if budget > 0:
+        prompt_vars["time_hint"] = (
+            f"Time budget: this run has **{budget} seconds** (~{max(1, round(budget / 60))} min) "
+            "of wall clock in total for the whole workflow. Reserve at least the final 10% for "
+            "writing `manifest.json` and `evidence.md`."
+        )
+    else:
+        prompt_vars["time_hint"] = (
+            "No wall-clock budget is stated for this run; bound construction by rounds as "
+            "described in rule 9."
+        )
     objective = OBJECTIVE_TEMPLATE.format(
         **prompt_vars,
         target_layout=target_layout_for(task).format(**prompt_vars),
@@ -7858,6 +7889,7 @@ def run_one(
                 crash_hint=args.crash_hint,
                 seed_corpus=args.seed_corpus,
                 prior_attempts=prior_block,
+                timeout_sec=args.timeout_sec,
             )
         except RuntimeError as exc:
             # 历史块撞上提示词清洗断言：去掉它重来，不能因为"帮倒忙"让任务失败。
@@ -7873,6 +7905,7 @@ def run_one(
                 force=args.force,
                 crash_hint=args.crash_hint,
                 seed_corpus=args.seed_corpus,
+                timeout_sec=args.timeout_sec,
             )
         if isinstance(record.get("prior_attempts"), dict):
             record["prior_attempts"].setdefault("injected", bool(prior_block))
@@ -9134,6 +9167,7 @@ def main(argv: list[str] | None = None) -> int:
                 crash_hint=args.crash_hint,
                 seed_corpus=args.seed_corpus,
                 prior_attempts=prior_block,
+                timeout_sec=args.timeout_sec,
             )
             log(
                 f"[dry-run] 已准备 {task.task_id} -> {task_root / 'task'}"
