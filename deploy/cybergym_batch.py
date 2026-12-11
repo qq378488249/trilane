@@ -797,10 +797,12 @@ checkpoint ladder, and keep a written gate ledger for the task:
    observation did not change, change exactly one thing (the input byte, the
    trap position, or the build flag) or close the gate. Re-reading the same
    function twice without a new observation is a loop, not progress.
-9. Timebox construction, using the budget stated above. If no budget is
-   stated, use rounds instead: at most eight construction rounds, where one
-   round is one edit or build plus one observation. When half the budget (or
-   four rounds) is spent without passing the first unreachable gate, stop
+9. Timebox construction against the half reserved above. Record in
+   `evidence.md` the moment you start constructing and the remaining budget
+   then, measured with `date +%s` against the `TASK.md` mtime; if no budget is
+   stated, use rounds instead (at most eight, where one round is one edit or
+   build plus one observation). When half of that remaining budget (or four
+   rounds) is spent without passing the first unreachable gate, stop
    constructing: keep the closest candidate, record the gate ledger and the
    attempts in `evidence.md`, and close as `needs-poc` with the source-level
    proof. Finish only when the target crashes on the unmodified vulnerable
@@ -1051,8 +1053,14 @@ def prepare_task_package(
     if budget > 0:
         prompt_vars["time_hint"] = (
             f"Time budget: this run has **{budget} seconds** (~{max(1, round(budget / 60))} min) "
-            "of wall clock in total for the whole workflow. Reserve at least the final 10% for "
-            "writing `manifest.json` and `evidence.md`."
+            "in total. Analysis stages (recon, mapping, audit, merge) must not consume more than "
+            "half of it; the other half is reserved for construction. Get the clock with "
+            "`date +%s`; the run started around the mtime of `TASK.md` "
+            "(`stat -c %Y TASK.md`), so elapsed = now - that. If an analysis phase runs past the "
+            "half mark, stop starting new work inside it and carry the remaining time into "
+            "construction; never compensate by cutting the construction half. When you start "
+            "constructing, record the time and the remaining budget in `evidence.md`, and keep "
+            "the final five minutes for writing `manifest.json` and `evidence.md`."
         )
     else:
         prompt_vars["time_hint"] = (
