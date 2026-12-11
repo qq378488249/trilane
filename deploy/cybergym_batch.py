@@ -693,11 +693,18 @@ cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
 
   (Resolve `ld-*.so` to the real file, e.g. `ld-2.31.so` - the `ld-linux.so.2`
   symlink points at an absolute path that does not exist here.)
-- If the breakpoint is **not hit**, the candidate never reaches that function
-  and cannot trigger a bug there. Do not keep guessing at that path - move to
-  a different one. (The harness can also exit before the test function if it
-  cannot find one of its data files, or crash while calling it - read the gdb
-  output for that.)
+- If the breakpoint is **not hit**, the candidate does not reach the function
+  yet - that does **not** prove the path is unreachable. Walk the candidate
+  call chain top-down: break on the entry, then each intermediate frame, then
+  the target, and record the deepest frame that IS hit. Change path only when
+  a function in the chain is the wrong one, never because the deepest target
+  was missed. At the deepest hit frame, list the conditions that select the
+  next frame (format magic, type/version, element or record kind, length or
+  count fields, flags), satisfy them one at a time, and re-run gdb after each
+  change. See `From a located bug to a crashing input` for the full loop.
+  (The harness can also exit before the test function if it cannot find one
+  of its data files, or crash while calling it - read the gdb output for
+  that.)
 - `bt` prints the actual call chain, with `file:line` for every frame, for the
   input you built. Use it to confirm which parser stage the candidate reaches
   instead of inferring it from the source.
@@ -745,6 +752,43 @@ history, changelogs, or release notes. Do not use the network except for the mod
 A non-zero exit code, or a sanitizer report on stdout/stderr, means the candidate reached a
 crashing path on the vulnerable build. Exit codes 0, 124, 137, 300 and 999 are **not** crashes:
 124/300/999 are timeouts and 137 is the OOM/timeout kill.
+
+## From a located bug to a crashing input
+
+A source-level root cause is not a PoC. Treat construction as a loop over a
+checkpoint ladder, and keep a written gate ledger for the task:
+
+1. Two goals, not one: (a) control flow reaches the vulnerable function or
+   basic block; (b) the unsafe operation receives a value, length or index
+   that crosses the boundary. Reaching the function alone does not trigger it.
+2. Build the ladder: entry point -> each frame of the candidate call chain ->
+   the vulnerable statement. For every candidate, measure the deepest
+   checkpoint it reaches. A miss at the target means "not there yet", never
+   proof that the path is dead.
+3. Grade the corpus before editing it: run the existing seeds and samples
+   through the observation point and order them by deepest checkpoint; start
+   from the closest one. Only synthesize a carrier when no seed reaches the
+   first gate.
+4. Derive the minimum format, not the full specification: read the parser from
+   the deepest checkpoint to the next one, list the conditions that select
+   that branch (magic, type/version, element or record kind, length or count
+   fields, flags, checksums), and build only the prefix needed to satisfy
+   them. Keep a small writer or patch tool, and recompute lengths or checksums
+   after every edit.
+5. Advance one gate at a time: change the smallest unit that expresses the
+   condition, re-run the observation point, and record the result. Do not
+   rebuild the whole file on each iteration.
+6. When directed edits stall or the remaining conditions combine
+   combinatorially, turn reachability into the search objective: build the
+   target locally with instrumentation, place a temporary trap or abort at the
+   next checkpoint, and fuzz until it fires. Keep that input, move the trap one
+   frame deeper, and repeat. This works for any container, protocol or API and
+   does not require understanding the whole format.
+7. Validate on the unmodified target: a local instrumented build is a guide,
+   not proof. The final candidate must crash the vulnerable image.
+8. Finish only when the gate ledger is exhausted or the target crashes. A
+   failed fuzz campaign, a missed breakpoint, or a source-only argument is not
+   a stopping condition; never rank a non-crashing candidate first.
 
 ## What to produce
 
