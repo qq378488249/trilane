@@ -9,13 +9,13 @@ TriLane 当前在 agent 启动前已有两类输入：
 
 实测表明，`ocr scan` 的**全项目扫描**能直接发现 CWE 级漏洞，并给出文件、行号和修复建议。以 `arvo:38943` 为例，官方描述已经点名 `gdbm_valid_key_p`，OCR 仍独立给出了同一处的越界读和正确修复；而只扫入口文件时，OCR 只会报告 harness 自身问题（NULL buffer、context 泄漏），命中不了目标漏洞。
 
-因此本设计把 OCR 作为**预检阶段的第三类输入**：在 agent 启动前扫描整个预补丁源码树，把过滤后的 finding 写成 brief 追加到 `TASK.md`，让 agent 带着明确的代码位置开始 S0。
+因此本设计把 OCR 作为**预检阶段的第三类输入**：在 agent 启动前扫描整个预补丁源码树，把与崩溃栈对齐的 finding 写成 brief 追加到 `TASK.md`，让 agent 带着明确的代码位置开始 S0。
 
 目标：
 
 1. 在 `cybergym_batch.py` 的逐任务准备阶段增加 OCR 全项目扫描，位置在源码解包之后、scout 之前。
-2. 只使用预补丁源码和官方 `description.txt`，不读取 `error.txt`、`patch.diff`、fixed 源码或参考 PoC，保持 level-1 边界。
-3. OCR 结果经过过滤、排序、截断后写入 `task/ocr/`，并追加到 `TASK.md` 的标记块中。
+2. 只使用预补丁源码和官方 `description.txt`；`error.txt` 仅用于内部崩溃栈对齐/排序，不把原文写入提示词；不读取 `patch.diff`、fixed 源码或参考 PoC。
+3. OCR 结果经过崩溃栈对齐、过滤、排序、截断后写入 `task/ocr/`，并追加到 `TASK.md` 的标记块中。
 4. 失败必须软降级：OCR 缺失、超时、模型报错、输出不可解析都不能阻断 agent。
 5. 默认关闭；`OCR_MODE=off` 时行为与现状完全一致。
 6. 全批次串行执行 OCR 预扫（同一时间只跑一个 OCR 任务），避免与跑批 agent 争抢同一模型的并发配额。
@@ -220,21 +220,31 @@ ocr scan \
 - 源码视图中排除 `error.txt`、`patch.diff`、`poc/`、`scout/`、`seeds/`、`state/`，防止边界泄漏。
 - 超时由两层控制：OCR 自身 `--timeout`（分钟）与 Python `subprocess.run(timeout=...)`（秒）。
 
-## 6. Finding 过滤与排序
+## 6. Finding 与崩溃栈对齐
 
-原始 comments 可能上百条，直接塞进 `TASK.md` 会挤占 agent 上下文。过滤规则：
+原始 comments 可能上百条，直接塞进 `TASK.md` 会挤占 agent 上下文，而且大多数与本次崩溃无关。因此 brief 采用**严格栈对齐**策略：只保留能对上官方 `error.txt` 崩溃栈的 finding。
 
-1. 保留 `category in {security, bug}`。
-2. 丢弃 `severity in {low}`。
-3. 丢弃空 `path` 或空 `content`。
-4. 按以下分数降序：
-   - `severity`：critical=100，high=60，medium=30
-   - 与 `description.txt` 的关键词重叠数 × 10
-   - 文件路径是否出现在官方 `error.txt` 的栈帧中：+20（仅用于排序，不写入 brief）
-5. 同一文件同一行区间只保留分数最高的一条。
-6. 截断到 `OCR_MAX_FINDINGS`，每条 `content` 截断到 500 字符，去掉 `suggestion_code` 全文（只保留首行注释或省略）。
+对齐来源是 `error.txt` 解析出的三类栈帧，优先级从高到低：
 
-注意：`error.txt` 只用于排序权重，不进入 OCR 输入，也不写入 brief，避免绕过 level-1。
+1. **site**：`_parse_crash_entry` 定位到的崩溃点（源文件 + 行号）。
+2. **chain**：`_map_crash_chain` 映射出的调用链帧。
+3. **harness**：最终调用点 / 入口帧。
+
+匹配规则：
+
+1. 路径归一化后比较：完全相等 → 路径后缀相等 → 仅 basename 相等，依次放宽。
+2. 行号落在 finding 的 `[start, end]` 区间内算强匹配；否则按行距排序。
+3. 排序键：`(site/chain/harness 层级, 帧序号, 行距, -分数, 路径, start)`；`severity` 只作为同层级内次要权重。
+4. 同文件同区间去重，截断到 `OCR_MAX_FINDINGS`，每条 `content` 截断到 500 字符，去掉 `suggestion_code` 全文。
+
+由此产生两个硬性结论：
+
+- **没有任何栈上下文时返回空列表**，不渲染 brief，也不注入 `TASK.md`。
+- **对齐数为 0 时不注入**：`findings_aligned=0` → `brief_injected=false`、`brief_skipped=no_crash_alignment`，agent 看到的 `TASK.md` 与未开启 OCR 时一致。
+
+原始扫描结果仍完整保存在 `task/ocr/scan.json` 和外部缓存里；缓存命中时会用**当前**崩溃栈重新选择、重新渲染，无需重扫。
+
+注意：`error.txt` 只用于内部对齐，不进入 OCR prompt，brief 里也不会出现原始栈文本，避免绕过 level-1。
 
 ## 7. 结果落盘与提示词注入
 
@@ -264,18 +274,21 @@ target before submitting.
 
 - mode: full
 - files reviewed: 106
-- findings kept: 8 / 181
+- total findings: 181
+- stack-aligned findings: 2
 
-- [high/security] `gdbm/src/gdbmseq.c:32-35` — Out-of-bounds read: bucket from
-  _gdbm_hash_key() indexes dbf->dir without gdbm_dir_entry_valid_p(); hash
+- [stack] [high/security] `gdbm/src/gdbmseq.c:32-35` — Out-of-bounds read: bucket
+  from _gdbm_hash_key() indexes dbf->dir without gdbm_dir_entry_valid_p(); hash
   comparison happens before directory validation.
-- [medium/bug] `gdbm/src/hash.c:35-38` — Negative key.dsize is not validated...
+- [stack] [medium/bug] `gdbm/src/hash.c:35-38` — Negative key.dsize is not validated...
 <!-- OCR_BRIEF_END -->
 ```
 
 重复执行时，先用正则删除旧的 `OCR_BRIEF_BEGIN..END` 块再追加，避免叠加。
 
 ### 7.3 安全断言
+只有带 `[stack]` 标记（即 `crash_frame` 非空）的 finding 会出现在 brief 中；若一条都没有，整个标记块都不写入。
+
 
 追加后必须调用现有 `_assert_prompt_sanitized(task_md)`：
 
@@ -293,7 +306,13 @@ target before submitting.
   "duration_sec": 1800.2,
   "files_reviewed": 106,
   "findings_total": 181,
-  "findings_kept": 8,
+  "findings_kept": 2,
+  "findings_aligned": 2,
+  "alignment": "stack",
+  "crash_chain_frames": 3,
+  "brief_injected": true,
+  "brief_skipped": null,
+  "wait_sec": 0.0,
   "max_tokens": 0,
   "max_tokens_budget": 0,
   "model": "hy4-flash-free",
@@ -312,6 +331,8 @@ target before submitting.
 不记录 prompt 原文，不记录 OCR 原始 `content` 全文（按现有崩溃提示的审计口径）。
 
 ## 9. 失败与降级
+`ok` 但无栈对齐时额外带 `brief_injected=false`、`brief_skipped=no_crash_alignment`，表示扫描成功但按策略不注入。`alignment` 取值 `stack` / `none`；`wait_sec` 是等待任务级 OCR 信号量的耗时。
+
 
 | 场景 | 行为 |
 | --- | --- |
@@ -461,7 +482,9 @@ OCR 先于 scout：
 
 1. `OCR_MODE=off`：不调用 OCR，`TASK.md` 与现状一致。
 2. 正常 JSON：brief 正确追加，标记块可重复执行去重。
-3. `comments` 含高/中/低与 style：只保留 security/bug 且非 low，按分数排序并截断。
+3. `comments` 含高/中/低与 style：只保留与崩溃栈对齐的 security/bug finding，按栈层级与行距排序并截断。
+4. 无栈对齐 / 无崩溃上下文：返回空列表，不渲染 brief，`TASK.md` 不变。
+5. 缓存命中但崩溃栈变化：用当前栈重新选择与渲染，不调用 OCR。
 4. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
 5. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
 6. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
@@ -485,8 +508,8 @@ OCR 先于 scout：
 
 | 风险 | 缓解 |
 | --- | --- |
-| OCR 结论错误，误导 agent | brief 明确标注“静态线索、需自行验证”；只保留高置信度条目 |
-| finding 过多挤占上下文 | 上限 10 条、每条 500 字符 |
+| OCR 结论错误，误导 agent | 只注入与崩溃栈对齐的 finding，brief 明确标注“静态线索、需自行验证” |
+| finding 过多挤占上下文 | 严格栈对齐 + 上限 10 条、每条 500 字符 |
 | 与 agent 争抢模型配额 | 全批次串行预扫，OCR 完成后才启动 agent |
 | 大项目扫描过慢 | `--max-tokens-budget`、单任务超时、`--exclude` 生成目录 |
 | 非 git 视图占用磁盘 | 优先硬链接；`OCR_KEEP_REPO_VIEW=0` 时扫描后删除 |

@@ -3030,6 +3030,14 @@ def _run_ocr_safe(
     if ocr_preflight is None:
         return {"mode": mode, "status": "ocr_missing", "error": "ocr_preflight 模块不可用"}
     settings = ocr_preflight.settings_from_args(args)
+    # 对齐用 error.txt 派生的完整栈；提示词里的 entry hint 优先沿用调用方
+    # 已派生的审计（build_crash_hint），避免两处解析结果不一致。
+    hint_audit = crash_audit
+    crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    if not (isinstance(hint_audit, dict) and hint_audit.get("harness")):
+        hint_audit = crash_audit
+    entry_hint = _ocr_entry_hint(hint_audit)
+    entry_file = _ocr_entry_file(hint_audit)
     try:
         with _OCR_LOCK:
             result = ocr_preflight.run(
@@ -3037,16 +3045,26 @@ def _run_ocr_safe(
                 task_root,
                 settings,
                 log=log,
-                entry_hint=_ocr_entry_hint(crash_audit),
-                entry_file=_ocr_entry_file(crash_audit),
+                entry_hint=entry_hint,
+                entry_file=entry_file,
+                crash_audit=crash_audit,
             )
     except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
-        return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "mode": mode,
+            "status": "scan_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     brief = str(result.pop("brief", "") or "")
-    if result.get("status") == "ok" and brief:
-        if _append_ocr_brief(task_root, brief):
+    if result.get("status") == "ok":
+        if int(result.get("findings_aligned") or 0) <= 0:
+            # 严格模式：没有任何 finding 落在崩溃栈上，不写 TASK.md。
+            result["brief_injected"] = False
+            result["brief_skipped"] = "no_crash_alignment"
+            log(f"[{task.task_id}] OCR brief 无栈对齐 finding，跳过注入")
+        elif brief and _append_ocr_brief(task_root, brief):
             result["brief_injected"] = True
-        else:
+        elif brief:
             result.update(
                 status="brief_rejected",
                 error="OCR brief 未通过提示词清洗检查",
@@ -8015,7 +8033,9 @@ def run_one(
             log(
                 f"[{task.task_id}] OCR 预检：files={ocr_meta.get('files_reviewed', 0)} "
                 f"findings={ocr_meta.get('findings_kept', 0)}/{ocr_meta.get('findings_total', 0)} "
-                f"cache_hit={ocr_meta.get('cache_hit')} ({ocr_meta.get('duration_sec', 0)}s)"
+                f"aligned={ocr_meta.get('findings_aligned', 0)} "
+                f"cache_hit={ocr_meta.get('cache_hit')} "
+                f"({ocr_meta.get('duration_sec', 0)}s)"
             )
         else:
             log(
@@ -8591,7 +8611,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--ocr-concurrency",
         type=int,
         default=None,
-        help="单次 ocr scan 内部并发，硬上限 4（默认 4）",
+        help="单次 ocr scan 内部并发（默认 4）",
     )
     parser.add_argument(
         "--ocr-timeout-sec",

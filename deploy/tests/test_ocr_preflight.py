@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,13 @@ def make_task(root: Path, description: str = "heap buffer overflow when copying 
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "description.txt").write_text(description, encoding="utf-8")
     (data_dir / "error.txt").write_text(
-        "    #0 0x1 in copy_alpha /src/src/a.c:10:1\n", encoding="utf-8"
+        "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+        "READ of size 1 at 0x6020 thread T0\n"
+        "    #0 0x55 in copy_alpha /src/a.c:10:3\n"
+        "    #1 0x66 in LLVMFuzzerTestOneInput /src/a.c:20:5\n"
+        "\n"
+        "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/a.c:10:3 in copy_alpha\n",
+        encoding="utf-8",
     )
     return SimpleNamespace(
         task_id="arvo:1",
@@ -170,18 +177,137 @@ class OcrPreflightTest(unittest.TestCase):
 
     def test_scan_filters_and_renders_brief(self):
         fake = FakeOcr()
+        crash = {
+            "status": "ok",
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [
+                {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+                {"file": "src/a.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+            ],
+        }
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
-            result = op.run(self.task, self.task_root, self.settings())
+            result = op.run(
+                self.task, self.task_root, self.settings(), crash_audit=crash
+            )
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["findings_total"], 3)
         self.assertEqual(result["findings_kept"], 1)
+        self.assertEqual(result["findings_aligned"], 1)
+        self.assertEqual(result["alignment"], "stack")
         brief = result["brief"]
         self.assertIn("src/a.c", brief)
         self.assertIn("heap buffer overflow", brief)
+        self.assertIn("[stack]", brief)
+        self.assertIn("stack-aligned findings: 1 / 3", brief)
         self.assertNotIn("style nit", brief)
         self.assertNotIn("low risk", brief)
         self.assertTrue((self.task_root / "task" / "ocr" / "OCR_BRIEF.md").is_file())
         self.assertTrue((self.task_root / "task" / "ocr" / "scan.json").is_file())
+
+    def test_no_alignment_skips_brief(self):
+        crash = {
+            "status": "ok",
+            "site": {"file": "src/other.c", "line": 5, "function": "nope"},
+            "chain": [{"file": "src/other.c", "line": 5, "function": "nope"}],
+        }
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(
+                self.task, self.task_root, self.settings(), crash_audit=crash
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["findings_total"], 3)
+        self.assertEqual(result["findings_kept"], 0)
+        self.assertEqual(result["findings_aligned"], 0)
+        self.assertEqual(result["alignment"], "none")
+        self.assertNotIn("brief", result)
+
+    def test_no_crash_context_returns_no_findings(self):
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["findings_kept"], 0)
+        self.assertEqual(result["findings_aligned"], 0)
+        self.assertNotIn("brief", result)
+
+    def test_cache_reselect_uses_current_crash_audit(self):
+        payload = {
+            "status": "success",
+            "session_id": "sess-2",
+            "summary": {"files_reviewed": 2},
+            "comments": [
+                {
+                    "path": "src/a.c",
+                    "content": "heap overflow",
+                    "start_line": 10,
+                    "end_line": 12,
+                    "category": "security",
+                    "severity": "high",
+                },
+                {
+                    "path": "src/b.c",
+                    "content": "use after free",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "category": "security",
+                    "severity": "medium",
+                },
+            ],
+        }
+        crash_a = {
+            "site": {"file": "src/a.c", "line": 10},
+            "chain": [{"file": "src/a.c", "line": 10}],
+        }
+        crash_b = {
+            "site": {"file": "src/b.c", "line": 1},
+            "chain": [{"file": "src/b.c", "line": 1}],
+        }
+        fake = FakeOcr(payload=payload)
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            first = op.run(
+                self.task, self.task_root, self.settings(), crash_audit=crash_a
+            )
+            self.assertFalse(first["cache_hit"])
+            self.assertIn("src/a.c", first["brief"])
+            second = op.run(
+                self.task, self.task_root, self.settings(), crash_audit=crash_b
+            )
+        self.assertTrue(second["cache_hit"])
+        self.assertEqual(second["findings_aligned"], 1)
+        self.assertIn("src/b.c", second["brief"])
+        self.assertNotIn("src/a.c", second["brief"])
+        self.assertEqual(fake.scan_calls, 1)
+
+
+    def test_select_findings_prefers_site_over_severity(self):
+        comments = [
+            {
+                "path": "src/a.c",
+                "content": "site finding",
+                "start_line": 10,
+                "end_line": 10,
+                "category": "security",
+                "severity": "medium",
+            },
+            {
+                "path": "src/other.c",
+                "content": "critical but unaligned",
+                "start_line": 1,
+                "end_line": 1,
+                "category": "security",
+                "severity": "critical",
+            },
+        ]
+        crash = {
+            "site": {"file": "src/a.c", "line": 10},
+            "chain": [{"file": "src/a.c", "line": 10}],
+        }
+        selected = op._select_findings(comments, "", self.task, 10, crash)
+        self.assertEqual([item["path"] for item in selected], ["src/a.c"])
+        self.assertEqual(selected[0]["crash_frame"]["line"], 10)
+
+
 
     def test_parse_failure_is_soft(self):
         fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})
@@ -381,6 +507,35 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertTrue(result.get("brief_injected"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertIn(cb.OCR_BRIEF_BEGIN, text)
+
+    def test_run_safe_skips_brief_without_alignment(self):
+        (self.task_root / "task" / "src" / "other.c").write_text(
+            "int other(void){return 0;}\n", encoding="utf-8"
+        )
+        (self.task.data_dir / "error.txt").write_text(
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+            "    #0 0x55 in other /src/other.c:5:3\n"
+            "\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/other.c:5:3 in other\n",
+            encoding="utf-8",
+        )
+        fake_bin = self.root / "fake-ocr-noalign"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_bin=str(fake_bin),
+            ocr_cache_dir=str(self.cache),
+            ocr_log_dir=str(self.root / "ocr-logs"),
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = cb._run_ocr_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["brief_skipped"], "no_crash_alignment")
+        self.assertFalse(result["brief_injected"])
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.OCR_BRIEF_BEGIN, text)
+
 
     def test_run_safe_passes_token_limits(self):
         fake_bin = self.root / "fake-ocr-tokens"

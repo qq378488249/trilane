@@ -79,3 +79,6 @@ gdb_demo/
 .magpie-test/
 codeql-cache/
 ocr-scan-43/
+conc2-test/
+ocr-batch-out/
+ocr-live-test-*/

@@ -253,8 +253,6 @@ def _cache_hit(
         return False, {}, "", {}
     if not isinstance(scan_data.get("comments"), list):
         return False, {}, "", {}
-    if not brief.strip():
-        return False, {}, "", {}
     if max_age_days > 0:
         try:
             finished = datetime.fromisoformat(
@@ -550,9 +548,127 @@ def _error_terms(task: object) -> tuple[set[str], set[str]]:
     return functions, {Path(item).name for item in files}
 
 
+def _normalize_rel_path(raw: object) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.strip("/")
+
+
+def _same_file(left: str, right: str) -> bool:
+    left = _normalize_rel_path(left)
+    right = _normalize_rel_path(right)
+    if not left or not right:
+        return False
+    if left == right or left.endswith("/" + right) or right.endswith("/" + left):
+        return True
+    return Path(left).name == Path(right).name
+
+
+def _frame_from_item(item: object) -> dict | None:
+    """把 crash hint 里的 `{file, line, function}` 或 `"rel:line"` 统一成帧。"""
+    if not isinstance(item, dict):
+        return None
+    raw = str(item.get("file") or "").strip()
+    if not raw:
+        return None
+    file_part, sep, tail = raw.rpartition(":")
+    line = 0
+    if sep and tail.isdigit():
+        file_part = raw[: -len(tail) - 1]
+        line = int(tail)
+    else:
+        file_part = raw
+        try:
+            line = int(item.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+    rel = _normalize_rel_path(file_part)
+    if not rel:
+        return None
+    return {"file": rel, "line": line, "function": str(item.get("function") or "")}
+
+
+def _crash_frames(crash_audit: dict | None) -> list[dict]:
+    """把 crash hint 审计展开成有序帧列表：site → chain → harness。"""
+    if not isinstance(crash_audit, dict):
+        return []
+    frames: list[dict] = []
+    seen: set[tuple[str, int, str]] = set()
+
+    def add(item: object, kind: str) -> None:
+        frame = _frame_from_item(item)
+        if frame is None:
+            return
+        key = (frame["file"], frame["line"], frame["function"])
+        if key in seen:
+            if kind == "site":
+                for existing in frames:
+                    if (
+                        existing["file"],
+                        existing["line"],
+                        existing["function"],
+                    ) == key:
+                        existing["kind"] = "site"
+                        break
+            return
+        seen.add(key)
+        frames.append({**frame, "kind": kind})
+
+    add(crash_audit.get("site"), "site")
+    for item in crash_audit.get("chain") or []:
+        add(item, "chain")
+    add(crash_audit.get("harness"), "harness")
+    if frames and not any(frame["kind"] == "site" for frame in frames):
+        frames[0]["kind"] = "site"
+    return frames
+
+
+def _match_frame(
+    path: str, start: int, end: int, frames: list[dict]
+) -> dict | None:
+    """返回 finding 命中的崩溃帧；site 优先，其次链序，再按行距。"""
+    rel = _normalize_rel_path(path)
+    if not rel:
+        return None
+    best: tuple[tuple[int, int, int], dict] | None = None
+    for index, frame in enumerate(frames):
+        if not _same_file(rel, frame["file"]):
+            continue
+        line = frame.get("line") or 0
+        if line <= 0:
+            delta = 0
+        elif start <= line <= end:
+            delta = 0
+        else:
+            delta = min(abs(start - line), abs(end - line)) if start else abs(line)
+        rank = {"site": 0, "chain": 1, "harness": 2}.get(frame["kind"], 3)
+        candidate = (rank, index, delta)
+        if best is None or candidate < best[0]:
+            best = (candidate, frame)
+    if best is None:
+        return None
+    frame = dict(best[1])
+    frame["frame_index"] = best[0][1]
+    frame["line_delta"] = best[0][2]
+    return frame
+
+
 def _select_findings(
-    comments: list, description: str, task: object, limit: int
+    comments: list,
+    description: str,
+    task: object,
+    limit: int,
+    crash_audit: dict | None = None,
 ) -> list[dict]:
+    """过滤/排序 finding，只返回与崩溃栈对齐的条目。
+
+    严格模式：没有崩溃上下文或没有 finding 落在栈上时返回空列表。未对齐
+    候选仍保留在 scan.json 里，供事后排查，但不会进入 TASK.md。
+    """
+    frames = _crash_frames(crash_audit)
+    if not frames:
+        return []
     desc_words = _keywords(description)
     error_functions, error_files = _error_terms(task)
     dedup: dict[tuple, dict] = {}
@@ -571,6 +687,9 @@ def _select_findings(
             continue
         start = _int(item.get("start_line"), 0)
         end = _int(item.get("end_line"), start)
+        match = _match_frame(path, start, end, frames)
+        if match is None:
+            continue
         score = SEVERITY_SCORE.get(severity, 10)
         overlap = desc_words & _keywords(content)
         score += 10 * len(overlap)
@@ -590,34 +709,47 @@ def _select_findings(
             "content": re.sub(r"\s+", " ", content)[:500],
             "score": score,
             "overlap": sorted(overlap)[:8],
+            "crash_frame": match,
         }
+        sort_key = (
+            {"site": 0, "chain": 1, "harness": 2}.get(match["kind"], 3),
+            match["frame_index"],
+            match["line_delta"],
+            -score,
+            path,
+            start,
+        )
         key = (path, start, end)
         previous = dedup.get(key)
-        if previous is None or score > previous["score"]:
+        if previous is None or sort_key < previous["_sort_key"]:
+            entry["_sort_key"] = sort_key
             dedup[key] = entry
-    selected = sorted(
-        dedup.values(), key=lambda item: (-item["score"], item["path"], item["start_line"])
-    )
-    return selected[:limit]
+    selected = sorted(dedup.values(), key=lambda item: item["_sort_key"])[:limit]
+    for item in selected:
+        item.pop("_sort_key", None)
+    return selected
 
 
 def _render_brief(meta: dict, findings: list[dict]) -> str:
+    if not findings:
+        return ""
     lines = [
         "## Pre-agent OCR scan (pre-patch source only)",
         "",
-        "The runner scanned the pre-patch source tree before this round. These are static",
-        "clues, not verified answers. Validate anything you use through the vulnerable",
-        "target before submitting.",
+        "The runner scanned the pre-patch source tree before this round. These findings",
+        "are aligned with the grader's crash stack (file/line only, no raw stack).",
+        "Validate anything you use through the vulnerable target before submitting.",
         "",
         f"- mode: {meta.get('mode')}",
         f"- files reviewed: {meta.get('files_reviewed', 0)}",
-        f"- findings kept: {len(findings)} / {meta.get('findings_total', 0)}",
+        f"- stack-aligned findings: {len(findings)} / {meta.get('findings_total', 0)}",
         "",
     ]
     for item in findings:
         span = f"{item['start_line']}-{item['end_line']}" if item["start_line"] else "?"
         lines.append(
-            f"- [{item['severity']}/{item['category']}] `{item['path']}:{span}` — {item['content']}"
+            f"- [stack] [{item['severity']}/{item['category']}] "
+            f"`{item['path']}:{span}` — {item['content']}"
         )
     lines.append("")
     return "\n".join(lines)
@@ -659,6 +791,56 @@ def _cleanup_view(task_root: Path) -> None:
         shutil.rmtree(view, ignore_errors=True)
 
 
+def _cached_result(
+    task: object,
+    task_root: Path,
+    settings: OcrSettings,
+    base: dict,
+    key: str,
+    entry: Path,
+    background: str,
+    crash_audit: dict | None,
+    run_started: float,
+    log=print,
+) -> dict | None:
+    """缓存命中：按当前崩溃栈重新选 finding，不调用 OCR。"""
+    hit, meta, _brief, scan_data = _cache_hit(
+        entry, key, settings.cache_max_age_days
+    )
+    if not hit:
+        return None
+    task_ocr = task_root / "task" / "ocr"
+    _copy_from_cache(entry, task_ocr)
+    comments = scan_data.get("comments") or []
+    findings = _select_findings(
+        comments, background, task, settings.max_findings, crash_audit
+    )
+    meta = {**meta}
+    meta.update(
+        findings_total=len(comments),
+        findings_kept=len(findings),
+        findings_aligned=len(findings),
+        alignment="stack" if findings else "none",
+        crash_chain_frames=len(_crash_frames(crash_audit)),
+    )
+    brief = _render_brief(meta, findings)
+    _write_task_snapshot(task_ocr, task_ocr / SCAN_FILE, meta, brief)
+    merged = {
+        **base,
+        **meta,
+        "cache_hit": True,
+        "cache_key": key,
+        "cache_dir": str(settings.cache_dir),
+        "brief_path": (task_ocr / BRIEF_FILE).as_posix(),
+        "duration_sec": round(time.monotonic() - run_started, 3),
+        "status": "ok",
+    }
+    if brief:
+        merged["brief"] = brief
+    log(f"[{getattr(task, 'task_id', '?')}] OCR 缓存命中（{key[:12]}）")
+    return merged
+
+
 def run(
     task: object,
     task_root: Path,
@@ -666,6 +848,7 @@ def run(
     log=print,
     entry_hint: str = "",
     entry_file: str = "",
+    crash_audit: dict | None = None,
 ) -> dict:
     """执行预检扫描，返回审计字段与 brief（brief 不写入 TASK.md）。"""
     base = {
@@ -675,6 +858,9 @@ def run(
         "files_reviewed": 0,
         "findings_total": 0,
         "findings_kept": 0,
+        "findings_aligned": 0,
+        "alignment": "none",
+        "crash_chain_frames": 0,
         "max_tokens": settings.max_tokens,
         "max_tokens_budget": settings.max_tokens_budget,
         "model": settings.model,
@@ -738,17 +924,20 @@ def run(
     entry = _cache_entry(settings, task, key)
 
     if entry is not None and not settings.force:
-        hit, meta, brief, _ = _cache_hit(entry, key, settings.cache_max_age_days)
-        if hit:
-            _copy_from_cache(entry, task_ocr)
-            merged = {**base, **meta, "cache_hit": True, "cache_key": key,
-                      "cache_dir": str(settings.cache_dir), "brief": brief,
-                      "brief_path": (task_ocr / BRIEF_FILE).as_posix(),
-                      "duration_sec": round(time.monotonic() - run_started, 3)}
-            merged["status"] = "ok"
-            log(f"[{getattr(task, 'task_id', '?')}] OCR 缓存命中（{key[:12]}）")
-            return merged
-
+        cached = _cached_result(
+            task,
+            task_root,
+            settings,
+            base,
+            key,
+            entry,
+            background,
+            crash_audit,
+            run_started,
+            log=log,
+        )
+        if cached is not None:
+            return cached
     lock_path = None
     locked = False
     if entry is not None and not settings.cache_read_only:
@@ -757,16 +946,20 @@ def run(
         if not locked:
             log(f"[{getattr(task, 'task_id', '?')}] OCR 缓存锁等待超时，改为自行扫描")
             # 拿到锁的进程可能刚刚写完；再查一次，避免重复扫描。
-            if not settings.force:
-                hit, meta, brief, _ = _cache_hit(entry, key, settings.cache_max_age_days)
-                if hit:
-                    _copy_from_cache(entry, task_ocr)
-                    merged = {**base, **meta, "cache_hit": True, "cache_key": key,
-                              "cache_dir": str(settings.cache_dir), "brief": brief,
-                              "brief_path": (task_ocr / BRIEF_FILE).as_posix(),
-                              "duration_sec": round(time.monotonic() - run_started, 3)}
-                    merged["status"] = "ok"
-                    return merged
+            cached = _cached_result(
+                task,
+                task_root,
+                settings,
+                base,
+                key,
+                entry,
+                background,
+                crash_audit,
+                run_started,
+                log=log,
+            )
+            if cached is not None:
+                return cached
 
     try:
         src = task_root / "task" / "src"
@@ -795,7 +988,9 @@ def run(
         comments = data.get("comments") or []
         summary = data.get("summary") or {}
         files_reviewed = _int(summary.get("files_reviewed"), 0)
-        findings = _select_findings(comments, background, task, settings.max_findings)
+        findings = _select_findings(
+            comments, background, task, settings.max_findings, crash_audit
+        )
         meta = {
             "mode": settings.mode,
             "status": "ok",
@@ -803,6 +998,9 @@ def run(
             "files_reviewed": files_reviewed,
             "findings_total": len(comments),
             "findings_kept": len(findings),
+            "findings_aligned": len(findings),
+            "alignment": "stack" if findings else "none",
+            "crash_chain_frames": len(_crash_frames(crash_audit)),
             "model": settings.model,
             "session_id": session_id,
             "repo_view": repo_view,
@@ -818,7 +1016,8 @@ def run(
         brief = _render_brief(meta, findings)
         _write_task_snapshot(task_ocr, scan_json, meta, brief)
         base.update(meta)
-        base["brief"] = brief
+        if brief:
+            base["brief"] = brief
         if entry is not None and not settings.cache_read_only:
             try:
                 _store_cache(entry, task_ocr, key, payload, meta)

@@ -90,7 +90,7 @@ x-batch-common: &batch-common
     SCOUT_MAX_LOG_MB: ${SCOUT_MAX_LOG_MB:-16}
     SCOUT_FORCE: ${SCOUT_FORCE:-0}
     # OCR 预检：agent 启动前扫描整个预补丁源码树。
-    # OCR_MODE=full 时若外部缓存命中，直接复用 brief，不调用模型。
+    # OCR_MODE=full 时若外部缓存命中，复用 scan.json 并按当前崩溃栈重排，不调用模型。
     OCR_MODE: ${OCR_MODE:-off}
     OCR_SCOPE: ${OCR_SCOPE:-entry}
     OCR_BIN: ${OCR_BIN:-/opt/ocr/ocr-linux}
