@@ -82,3 +82,5 @@ ocr-scan-43/
 conc2-test/
 ocr-batch-out/
 ocr-live-test-*/
+ocr-cmp/
+.tmp-commit-backup/

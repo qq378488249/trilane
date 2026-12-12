@@ -25,7 +25,7 @@ python cybergym_batch.py `
   --ocr-timeout-sec 600 `
   --ocr-max-findings 30 `
   --ocr-max-tokens 58888 `
-  --ocr-rule /opt/ocr/ocr-rule-cybergym.json `
+  --ocr-rule /opt/ocr/ocr-rule-c-only.json `
   --scout-mode full `
   --scout-timeout-sec 420 `
   --scout-max-runs 40 `

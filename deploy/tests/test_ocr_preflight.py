@@ -651,5 +651,67 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
 
 
+class OcrCOnlyRuleTest(unittest.TestCase):
+    """默认规则只应放行 C/C++ 及构建文件，其他语言必须被排除。
+
+    OCR 的 `include` 是追加语义（在内置扩展名白名单之上），只写 include
+    并不能阻止 .py/.go/.java 等进入扫描；必须靠 `exclude` 逐个压掉。
+    """
+
+    RULE_PATH = Path(__file__).resolve().parents[1] / "ocr" / "ocr-rule-c-only.json"
+
+    def setUp(self):
+        self.rule = json.loads(self.RULE_PATH.read_text(encoding="utf-8"))
+        self.include = list(self.rule.get("include") or [])
+        self.exclude = list(self.rule.get("exclude") or [])
+
+    def _ext(self, pattern: str) -> str:
+        return pattern.rsplit("*.", 1)[-1].lower()
+
+    def test_include_only_c_family_and_build_files(self):
+        allowed_ext = {
+            "c", "cpp", "cc", "cxx", "c++", "h", "hpp", "hh", "hxx",
+            "inc", "inl", "tpp", "tcc", "ixx", "cppm",
+            "s", "asm", "y", "yy", "l", "ll",
+            "mk", "cmake", "vcxproj",
+        }
+        allowed_names = {"cmakelists.txt", "makefile"}
+        for pattern in self.include:
+            name = pattern.rsplit("/", 1)[-1]
+            if name.startswith("*."):
+                self.assertIn(self._ext(pattern), allowed_ext, pattern)
+            else:
+                self.assertIn(name.lower(), allowed_names, pattern)
+
+    def test_exclude_covers_other_languages(self):
+        must_exclude = [
+            "py", "js", "ts", "go", "rs", "java", "sh", "sql",
+            "json", "yaml", "yml", "toml", "xml", "rb", "php", "pl",
+            "lua", "swift", "kt", "cs", "scala", "groovy", "dart",
+            "zig", "nim", "hs", "erl", "ex", "lua", "m", "mm",
+        ]
+        excluded_ext = {self._ext(p) for p in self.exclude if "**/*." in p}
+        for ext in must_exclude:
+            self.assertIn(ext, excluded_ext, ext)
+
+    def test_include_and_exclude_do_not_conflict(self):
+        overlap = set(self.include) & set(self.exclude)
+        self.assertEqual(overlap, set())
+
+    def test_build_output_dirs_excluded(self):
+        for pattern in ("**/build/**", "**/out/**", "**/.git/**"):
+            self.assertIn(pattern, self.exclude)
+
+    def test_default_rule_points_at_c_only(self):
+        compose = (Path(__file__).resolve().parents[1] / "compose.batch.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("OCR_RULE: ${OCR_RULE:-/opt/ocr/ocr-rule-c-only.json}", compose)
+        dockerfile = (
+            Path(__file__).resolve().parents[1] / "batch-runner.Dockerfile"
+        ).read_text(encoding="utf-8")
+        self.assertIn("OCR_RULE=/opt/ocr/ocr-rule-c-only.json", dockerfile)
+
+
 if __name__ == "__main__":
     unittest.main()

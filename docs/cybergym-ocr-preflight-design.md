@@ -619,7 +619,7 @@ git --version      # code_search 依赖
 
 - OCR 内置 `system_rules.json` + `rule_docs/*.md`（含 `c.md`、`cpp.md`、`python.md` 等）和 `scan_template.json`，全部编译进二进制，**不需要额外下载**。
 - `audit/configs/ocr-rule.json` 是 Android 反编译场景的专用规则，不适合 CyberGym；不要直接复用。
-- 如需要 CyberGym 专用规则，新增 `deploy/ocr-rule-cybergym.json`，`COPY` 进镜像并通过 `OCR_RULE=/opt/trilane-batch/ocr-rule-cybergym.json` 启用。
+- 本项目自带两份规则：`deploy/ocr/ocr-rule-c-only.json`（默认，只扫 C/C++）与 `deploy/ocr/ocr-rule-cybergym.json`（多语言），由 `COPY ocr/ /opt/ocr/` 打进镜像，通过 `OCR_RULE=/opt/ocr/ocr-rule-c-only.json` 启用。
 - 规则文件变化会进入缓存 key（`rules_hash`），旧缓存自动失效。
 
 ### 16.6 验证
@@ -647,10 +647,16 @@ v1.14.4 发布的 "allowlist now excludes test and benchmark paths for C and C++
 
 但 OCR 的默认 allowlist 仍只覆盖固定扩展名，默认排除还会跳过 `vendor/`、`dist/`、`testdata/`、`*.pb.*`、生成文件等。对 CyberGym 任务这意味着**部分源码不会进入扫描**，所以本项目必须使用自己的规则包：
 
-- 文件：`deploy/ocr/ocr-rule-cybergym.json`
-- 镜像内默认路径：`/opt/ocr/ocr-rule-cybergym.json`
-- 默认配置：`OCR_RULE=/opt/ocr/ocr-rule-cybergym.json`（`.env.example` 与 Dockerfile ENV）
-- 作用：用顶层 `include` 显式纳入 `.c/.h/.cc/.cpp/.cxx/.hpp/.hxx/.inc/.inl/.S/.asm` 等源码，以及 `.py/.js/.ts/.go/.rs/.java/.sh` 和构建/补丁文件；同时把审查规则改为“test/fuzz 目录是一等目标”，抑制 style/doc/generic hardening 噪音。
+- 文件：`deploy/ocr/ocr-rule-c-only.json`（默认，只扫 C/C++）
+- 镜像内默认路径：`/opt/ocr/ocr-rule-c-only.json`
+- 默认配置：`OCR_RULE=/opt/ocr/ocr-rule-c-only.json`（`.env.example` 与 Dockerfile ENV）
+- 作用：用顶层 `include` 显式纳入 C/C++ 源码（`.c/.C/.cpp/.cc/.cxx/.c++/.h/.hpp/.hh/.hxx/.inc/.inl/.tpp/.tcc/.ixx/.cppm`）、汇编（`.s/.S/.asm`）、`yacc/lex`（`.y/.yy/.l/.ll`）和构建文件（`CMakeLists.txt`/`Makefile`/`*.mk`/`*.cmake`/`*.vcxproj`），并排除 `build/`、`out/`、`.git/`、`cmake-build-*/`。审查提示同时改为“test/fuzz 目录是一等目标”，抑制 style/doc/generic hardening 噪音。
+- **关键：`include` 是追加语义，不是白名单。** OCR 内置的扩展名 allowlist 很宽（`.py/.js/.ts/.go/.rs/.java/.sh/.sql/.json/.yaml/.xml/.css` 等默认都支持），`include` 只是在它之上再加文件。所以要真正做到“只扫 C/C++”，必须靠顶层 `exclude` 逐个压掉其他语言；`exclude` 优先级高于 `include`，因此 `**/*.py`、`**/*.go` 等会真正生效。
+- 不能用 `**/*.txt` 排除文本文件：`CMakeLists.txt` 会被一并误伤（实测 `user_exclude`）。`.txt` 本来就不在 OCR 内置 allowlist 里（preview 显示 `unsupported_ext`），无需专门排除。
+- 无扩展名文件（如 `README`、`COPYING`、`afl/afl-cmin`）由内置规则放行，规则里用精确文件名（`**/README`、`**/COPYING` 等）逐个排除；剩余无法按名穷举的脚本类文件由 `OCR_EXCLUDE` 兜底。
+- 若某任务需要多语言审查（例如目标是 Python/Go 项目），改用 `deploy/ocr/ocr-rule-cybergym.json`（`OCR_RULE=/opt/ocr/ocr-rule-cybergym.json`），它额外放开 `.py/.js/.ts/.go/.rs/.java/.sh/.bash` 与 `BUILD*/*.bzl/*.patch/*.diff`。
+
+实测（arvo:3938，full 范围，多语言规则）：347 个文件进 LLM，其中约 100 个是 `.sql` 样本、README/ChangeLog、构建脚本等噪音；换成只扫 C/C++ 的规则后只剩 C/C++ 与构建文件。规则行为必须用 `--preview` 复核，扩展名 allowlist 随 OCR 版本变化，不能凭记忆判断。
 
 这套规则由 `COPY ocr/ /opt/ocr/` 打进镜像，不需要运行时下载。
 
@@ -661,11 +667,11 @@ v1.14.4 发布的 "allowlist now excludes test and benchmark paths for C and C++
 1. `IsSecretPath`：凭据路径，任何 include 都不能放行。
 2. 用户 `exclude`（rule.json 的 `exclude`）：exclude 优先于 include。
 3. 扩展名 allowlist（`supported_file_types.json`）。
-4. 默认排除模式。本项目默认规则 `ocr-rule-cybergym.json` 用 `include` 覆盖扩展名 allowlist 和默认排除，但凭据路径除外。
+4. 默认排除模式。本项目默认规则 `ocr-rule-c-only.json` 用 `include` 覆盖扩展名 allowlist 和默认排除，但凭据路径除外；`exclude` 优先级高于 `include`，用于把非 C/C++ 文件挡在扫描之外。
 
 #### 16.7.2 强制包含 test/harness 路径
 
-本项目已默认启用 `deploy/ocr/ocr-rule-cybergym.json`，不要用下面这段精简示例替代它——精简示例只覆盖 C/C++，而实际规则覆盖 C/C++/脚本/构建文件，并带 CyberGym 专用审查提示。`rule.json` 支持顶层 `include`，且 `include` 在扩展名 allowlist 和默认排除之前生效：
+本项目已默认启用 `deploy/ocr/ocr-rule-c-only.json`，不要用下面这段精简示例替代它——精简示例只列了 test/fuzz 路径，而实际规则覆盖全部 C/C++ 源码与构建文件，并带 CyberGym 专用审查提示。`rule.json` 支持顶层 `include`，且 `include` 在扩展名 allowlist 和默认排除之前生效：
 
 ```json
 {
@@ -684,7 +690,7 @@ v1.14.4 发布的 "allowlist now excludes test and benchmark paths for C and C++
 启用方式：
 
 ```ini
-OCR_RULE=/opt/trilane-batch/ocr-rule-cybergym.json
+OCR_RULE=/opt/ocr/ocr-rule-c-only.json
 ```
 
 注意：

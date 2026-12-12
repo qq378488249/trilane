@@ -59,8 +59,8 @@ ENV PYTHONUNBUFFERED=1 \
     # 查询包在 home/.codeql/packages。
     CODEQL_BIN=/opt/codeql/codeql/codeql \
     CODEQL_ALLOW_INSTALLATION_ANYWHERE=true \
-    # CyberGym 自定义规则：include 全源码类型，防止 test/harness 被默认规则排除
-    OCR_RULE=/opt/ocr/ocr-rule-cybergym.json \
+    # CyberGym 自定义规则：只纳入 C/C++ 及构建相关文件，排除其他语言
+    OCR_RULE=/opt/ocr/ocr-rule-c-only.json \
     # 容器里这两个默认值必须指向宿主路径（同路径挂载后两边一致）
     CYBERGYM_DATA_DIR=/opt/cybergym_data \
     CYBERGYM_SERVER=http://127.0.0.1:8666
