@@ -62,7 +62,7 @@ TriLane 当前在 agent 启动前已有两类输入：
 - 调大任务级并发时，必须同步调小内部 `OCR_CONCURRENCY`（例如 2 × 2）。
 - 预扫全部完成后才启动 agent；OCR 阶段不占用 agent 的 `--timeout-sec`。
 
-### 2.4 输出格式与解析
+### 2.5 输出格式与解析
 
 `ocr scan --format json -o <file>` 输出固定结构，关键字段：
 
@@ -88,7 +88,7 @@ TriLane 当前在 agent 启动前已有两类输入：
 
 解析必须容错：JSON 截断、编码非 UTF-8、`status != success` 都按失败处理。
 
-### 2.5 模型与凭据
+### 2.6 模型与凭据
 
 OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量。跑批不应复制该配置，而是：
 
@@ -98,7 +98,7 @@ OCR 使用独立的 `~/.opencodereview/config.json` 和 `OCR_LLM_*` 环境变量
 - 凭据来源与 `TRILANE_HOME/secrets.toml` 解耦，避免把 agent 的 key 暴露给 OCR；
 - 未配置时 `OCR_MODE=off`。
 
-### 2.6 运行位置与镜像依赖（重要）
+### 2.7 运行位置与镜像依赖（重要）
 
 `cybergym_batch.py` 实际运行在 `trilane-batch-runner` 容器内，因此 OCR 不能依赖宿主机的 Windows `ocr.exe`。当前 `trilane-batch-runner` 镜像只有 python、requests、docker CLI 和两个脚本，**没有 OCR，也没有 git**。
 
@@ -237,13 +237,25 @@ ocr scan \
 
 1. 路径归一化后比较：完全相等 → 路径后缀相等 → 仅 basename 相等，依次放宽。
 2. 行号落在 finding 的 `[start, end]` 区间内算强匹配；否则按行距排序。
-3. 排序键：`(site/chain/harness 层级, 帧序号, 行距, -分数, 路径, start)`；`severity` 只作为同层级内次要权重。
-4. 同文件同区间去重，截断到 `OCR_MAX_FINDINGS`，每条 `content` 截断到 500 字符，去掉 `suggestion_code` 全文。
+3. **证据取锚点与正文引用两者的较强值**：锚点指 finding 自己的 `path`，正文引用指
+   finding 内容里点名的栈上位置（`kex.c:3347`、`softmagic.c:295,1560,365`、
+   `kex.c:3317-3366` 这类行号或行号区间都算）。
+   - 证据强度：2 = 锚点行号落在栈帧行上，或正文点名了该栈帧的行号/区间；
+     1 = 同一文件但行号对不上，或正文只提了文件名。
+   - entry 范围下 OCR 的 finding 锚点普遍挂在 harness 上，但正文经常直接写出崩溃点，
+     所以**只看锚点会漏掉最关键的线索**（实测 entry 模式下 65212 的 OOB read 正文里
+     明确写了 `kex.c:3347`）。
+4. 排序键：`(证据强度, site/chain/harness 层级, 帧序号, 行距, -分数, 路径, start)`；
+   证据相同才比层级，`severity` 只作为同层级内次要权重。
+5. 同文件同区间去重，截断到 `OCR_MAX_FINDINGS`，每条 `content` 截断到 500 字符，去掉 `suggestion_code` 全文。
 
 由此产生两个硬性结论：
 
 - **没有任何栈上下文时返回空列表**，不渲染 brief，也不注入 `TASK.md`。
 - **对齐数为 0 时不注入**：`findings_aligned=0` → `brief_injected=false`、`brief_skipped=no_crash_alignment`，agent 看到的 `TASK.md` 与未开启 OCR 时一致。
+
+brief 里 finding 锚在别的文件时（entry 模式通常是 harness），会额外标出崩溃点：
+`` `ssh2_client_fuzzer.cc:67` → crash at `libssh2/src/kex.c:3347` ``。
 
 原始扫描结果仍完整保存在 `task/ocr/scan.json` 和外部缓存里；缓存命中时会用**当前**崩溃栈重新选择、重新渲染，无需重扫。
 
@@ -485,20 +497,22 @@ OCR 先于 scout：
 
 1. `OCR_MODE=off`：不调用 OCR，`TASK.md` 与现状一致。
 2. 正常 JSON：brief 正确追加，标记块可重复执行去重。
-3. `comments` 含高/中/低与 style：只保留与崩溃栈对齐的 security/bug finding，按栈层级与行距排序并截断。
+3. `comments` 含高/中/低与 style：只保留与崩溃栈对齐的 security/bug finding，按证据强度、栈层级与行距排序并截断。
 4. 无栈对齐 / 无崩溃上下文：返回空列表，不渲染 brief，`TASK.md` 不变。
 5. 缓存命中但崩溃栈变化：用当前栈重新选择与渲染，不调用 OCR。
-4. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
-5. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
-6. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
-7. git 树内目录：构造硬链接视图，断言 `--repo` 指向视图。
-8. 超时：fake OCR 睡眠，断言进程被杀且状态为 `timeout`。
-9. 外部缓存命中：预置 `<OCR_CACHE_DIR>/v1/<slug>/<key>/`，断言不调用 fake OCR、brief 正确复用、`cache_hit=true`。
-10. 缓存 key 变化：只改 description 或 model，断言 miss 并重新扫描。
-11. 缓存条目损坏：`scan.json` 截断或 `meta.status != ok`，断言 miss 并覆盖。
-12. 并发同 key：两个进程同时请求，断言只有一个扫描、另一个等待后复用。
-13. `OCR_CACHE_READ_ONLY=1`：命中可复用，未命中不写缓存。
-14. `OCR_FORCE=1`：即使命中也不复用。
+6. 正文点名栈位置（`kex.c:3347`、`softmagic.c:295,1560,365`、`kex.c:3317-3366`）时，
+   即使 finding 锚在 harness 上也归属到该栈帧。
+7. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
+8. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
+9. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
+10. git 树内目录：构造硬链接视图，断言 `--repo` 指向视图。
+11. 超时：fake OCR 睡眠，断言进程被杀且状态为 `timeout`。
+12. 外部缓存命中：预置 `<OCR_CACHE_DIR>/v1/<slug>/<key>/`，断言不调用 fake OCR、brief 正确复用、`cache_hit=true`。
+13. 缓存 key 变化：只改 description 或 model，断言 miss 并重新扫描。
+14. 缓存条目损坏：`scan.json` 截断或 `meta.status != ok`，断言 miss 并覆盖。
+15. 并发同 key：两个进程同时请求，断言只有一个扫描、另一个等待后复用。
+16. `OCR_CACHE_READ_ONLY=1`：命中可复用，未命中不写缓存。
+17. `OCR_FORCE=1`：即使命中也不复用。
 
 集成测试：
 

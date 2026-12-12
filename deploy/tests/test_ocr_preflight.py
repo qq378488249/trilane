@@ -204,6 +204,75 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertTrue((self.task_root / "task" / "ocr" / "OCR_BRIEF.md").is_file())
         self.assertTrue((self.task_root / "task" / "ocr" / "scan.json").is_file())
 
+
+
+
+
+    def test_match_frame_uses_cited_crash_location(self):
+        # finding 锚在 harness 上，但正文点名了崩溃点：按正文归属到 site
+        frames = [
+            {"file": "src/kex.c", "line": 3347, "function": "agree", "kind": "site"},
+            {"file": "src/harness.cc", "line": 67, "function": "main", "kind": "harness"},
+        ]
+        content = (
+            "OOB read in _libssh2_kex_agree_instr (kex.c:3347) reached from harness"
+        )
+        match = op._match_frame("src/harness.cc", 67, 69, frames, content)
+        self.assertIsNotNone(match)
+        self.assertEqual(match["file"], "src/kex.c")
+        self.assertEqual(match["line"], 3347)
+        self.assertEqual(match["kind"], "site")
+        self.assertEqual(match["matched_by"], "cited")
+        self.assertEqual(match["evidence"], 2)
+
+    def test_citation_accepts_line_lists(self):
+        frames = [
+            {"file": "src/softmagic.c", "line": 365, "function": "match", "kind": "site"},
+        ]
+        content = "flow into match/mget (softmagic.c:295,1560,365) then regexec"
+        match = op._match_frame("src/harness.cc", 1, 2, frames, content)
+        self.assertIsNotNone(match)
+        self.assertEqual(match["file"], "src/softmagic.c")
+        self.assertEqual(match["evidence"], 2)
+
+    def test_citation_accepts_line_range(self):
+        frames = [
+            {"file": "src/kex.c", "line": 3347, "function": "agree", "kind": "site"},
+        ]
+        content = "root cause in _libssh2_kex_agree_instr in src/kex.c:3317-3366"
+        match = op._match_frame("src/other.c", 1, 2, frames, content)
+        self.assertIsNotNone(match)
+        self.assertEqual(match["file"], "src/kex.c")
+        self.assertEqual(match["evidence"], 2)
+
+    def test_unrelated_content_is_not_aligned(self):
+        frames = [
+            {"file": "src/kex.c", "line": 3347, "function": "agree", "kind": "site"},
+        ]
+        match = op._match_frame("src/harness.cc", 1, 2, frames, "argv is not checked")
+        self.assertIsNone(match)
+
+    def test_brief_shows_crash_location_for_other_anchor(self):
+        meta = {"mode": "full", "files_reviewed": 1, "findings_total": 1}
+        findings = [
+            {
+                "path": "src/harness.cc",
+                "start_line": 67,
+                "end_line": 69,
+                "severity": "high",
+                "category": "bug",
+                "content": "OOB read reachable from here",
+                "crash_frame": {
+                    "file": "src/kex.c",
+                    "line": 3347,
+                    "kind": "site",
+                    "evidence": 2,
+                },
+            }
+        ]
+        brief = op._render_brief(meta, findings)
+        self.assertIn("crash at `src/kex.c:3347`", brief)
+
     def test_no_alignment_skips_brief(self):
         crash = {
             "status": "ok",

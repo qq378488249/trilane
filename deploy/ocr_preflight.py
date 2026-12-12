@@ -208,15 +208,19 @@ def _ocr_version(binary: str) -> str:
     return value
 
 
-def _cache_key(task: object, scope: str) -> tuple[str, dict]:
-    """缓存键只依赖 task_id + scope（entry/full）。
+def _cache_key(task: object, scope: str, variant: str = "") -> tuple[str, dict]:
+    """缓存键只依赖 task_id + scope（entry/full）+ 提示词变体。
 
     这样缓存可以整目录搬到任何机器复用：模型名、OCR 版本、规则文件、
     token 预算等配置变化都不会让历史结果失效。scope 单独进键，避免
-    entry 扫描的 brief 被 full 模式错误命中（反之亦然）。代价是其他配置
-    变化后需要显式 ``OCR_FORCE=1`` 才会重扫。
+    entry 扫描的 brief 被 full 模式错误命中（反之亦然）。variant 用来区分
+    提示词不同的场景（当前是"带崩溃栈重点清单"与不带），否则改了提示词却
+    命中旧缓存，会悄悄拿到没有重点清单的结果。代价是其他配置变化后需要
+    显式 ``OCR_FORCE=1`` 才会重扫。
     """
     payload = {"task_id": str(getattr(task, "task_id")), "scope": scope}
+    if variant:
+        payload["variant"] = variant
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(raw).hexdigest(), payload
 
@@ -629,18 +633,61 @@ def _crash_frames(crash_audit: dict | None) -> list[dict]:
     return frames
 
 
+def _citation_evidence(content: str, frame: dict) -> int:
+    """finding 正文里引用该栈帧位置的强度：2=带行号，1=只提文件名，0=没提。
+
+    entry 范围下 OCR 的 finding 锚点常挂在 harness 上，但正文往往直接点名
+    崩溃点（例如 "kex.c:3347"）。只按锚点匹配会漏掉这种最有价值的线索。
+
+    行号可以是一个也可以是一串："softmagic.c:295,1560,365" 表示同一文件
+    的多个位置，只要帧的行号出现在该文件名后面的行号列表里就算点名。
+    """
+    text = str(content or "")
+    if not text:
+        return 0
+    name = Path(str(frame.get("file") or "")).name
+    line = int(frame.get("line") or 0)
+    if not name or line <= 0:
+        return 0
+    cited = False
+    for match in re.finditer(re.escape(name), text):
+        window = text[match.end() : match.end() + 40]
+        numbers = {int(item) for item in re.findall(r"\d+", window)}
+        if line in numbers:
+            return 2
+        # 行号区间（"kex.c:3317-3366"）包含帧的行号也算点名
+        for low, high in re.findall(r"(\d+)\s*[-–~]\s*(\d+)", window):
+            if int(low) <= line <= int(high):
+                return 2
+        cited = True
+    return 1 if cited else 0
+
+
 def _match_frame(
-    path: str, start: int, end: int, frames: list[dict]
+    path: str, start: int, end: int, frames: list[dict], content: str = ""
 ) -> dict | None:
-    """返回 finding 命中的崩溃帧；site 优先，其次链序，再按行距。"""
+    """返回 finding 命中的崩溃帧。
+
+    证据强度优先：正文点名崩溃点（带行号）> 正文只提文件名 > 锚点文件相同；
+    同等强度下 site 优先，其次链序，再按行距。
+    """
     rel = _normalize_rel_path(path)
     if not rel:
         return None
-    best: tuple[tuple[int, int, int], dict] | None = None
+    best: tuple[tuple[int, int, int, int], dict] | None = None
     for index, frame in enumerate(frames):
-        if not _same_file(rel, frame["file"]):
-            continue
         line = frame.get("line") or 0
+        anchor = 0
+        if _same_file(rel, frame["file"]):
+            if line <= 0 or not start or (start <= line <= end):
+                anchor = 2
+            else:
+                anchor = 1
+        cited = _citation_evidence(content, frame)
+        if not anchor and not cited:
+            continue
+        evidence = max(anchor, cited)
+        source = "cited" if cited >= anchor and cited else "anchor"
         if line <= 0:
             delta = 0
         elif start <= line <= end:
@@ -648,14 +695,16 @@ def _match_frame(
         else:
             delta = min(abs(start - line), abs(end - line)) if start else abs(line)
         rank = {"site": 0, "chain": 1, "harness": 2}.get(frame["kind"], 3)
-        candidate = (rank, index, delta)
+        candidate = (-evidence, rank, index, delta)
         if best is None or candidate < best[0]:
-            best = (candidate, frame)
+            best = (candidate, {**frame, "_source": source})
     if best is None:
         return None
     frame = dict(best[1])
-    frame["frame_index"] = best[0][1]
-    frame["line_delta"] = best[0][2]
+    frame["frame_index"] = best[0][2]
+    frame["line_delta"] = best[0][3]
+    frame["evidence"] = -best[0][0]
+    frame["matched_by"] = frame.pop("_source", "anchor")
     return frame
 
 
@@ -692,7 +741,7 @@ def _select_findings(
             continue
         start = _int(item.get("start_line"), 0)
         end = _int(item.get("end_line"), start)
-        match = _match_frame(path, start, end, frames)
+        match = _match_frame(path, start, end, frames, content)
         if match is None:
             continue
         score = SEVERITY_SCORE.get(severity, 10)
@@ -717,6 +766,7 @@ def _select_findings(
             "crash_frame": match,
         }
         sort_key = (
+            -int(match.get("evidence") or 0),
             {"site": 0, "chain": 1, "harness": 2}.get(match["kind"], 3),
             match["frame_index"],
             match["line_delta"],
@@ -752,10 +802,22 @@ def _render_brief(meta: dict, findings: list[dict]) -> str:
     ]
     for item in findings:
         span = f"{item['start_line']}-{item['end_line']}" if item["start_line"] else "?"
-        lines.append(
-            f"- [stack] [{item['severity']}/{item['category']}] "
-            f"`{item['path']}:{span}` — {item['content']}"
-        )
+        frame = item.get("crash_frame") or {}
+        frame_file = str(frame.get("file") or "")
+        frame_line = int(frame.get("line") or 0)
+        # finding 锚在别的文件（entry 模式下通常是 harness）时，把崩溃点补出来，
+        # 否则 agent 只看到入口文件，看不到真正的出错位置。
+        if frame_file and not _same_file(item["path"], frame_file):
+            where = f"{frame_file}:{frame_line}" if frame_line else frame_file
+            lines.append(
+                f"- [stack] [{item['severity']}/{item['category']}] "
+                f"`{item['path']}:{span}` → crash at `{where}` — {item['content']}"
+            )
+        else:
+            lines.append(
+                f"- [stack] [{item['severity']}/{item['category']}] "
+                f"`{item['path']}:{span}` — {item['content']}"
+            )
     lines.append("")
     return "\n".join(lines)
 
