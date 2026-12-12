@@ -77,7 +77,8 @@ CODEQL_CACHE_DIR=/var/lib/trilane/codeql-cache
 CODEQL_LOG_DIR=/var/lib/trilane/codeql-logs
 ```
 
-其余配置见 `deploy/.env.example` 的 CodeQL 段。compose 默认已把
+并发调大时按 `并发数 × CODEQL_RAM_MB` 估算总内存，并相应调小
+`CODEQL_RAM_MB`。其余配置见 `deploy/.env.example` 的 CodeQL 段。compose 默认已把
 `deploy/codeql/custom-queries` 挂到 `/opt/codeql-custom`，所以上面的自定义套件
 路径开箱可用；`CODEQL_ADDITIONAL_PACKS` 留空时会自动从查询包缓存发现依赖。
 

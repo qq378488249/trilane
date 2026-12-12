@@ -9180,7 +9180,9 @@ def main(argv: list[str] | None = None) -> int:
         log(
             f"CodeQL 并发：{codeql_concurrency}"
             f"（CODEQL_CONCURRENCY={codeql_settings.concurrency}，"
-            f"任务并发={args.concurrency}）"
+            f"任务并发={args.concurrency}；"
+            f"每进程 RAM={codeql_settings.ram_mb}MB，"
+            f"合计约 {codeql_concurrency * codeql_settings.ram_mb}MB）"
         )
 
     data_dir = resolve_data_dir(args.data_dir)

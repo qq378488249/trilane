@@ -96,8 +96,9 @@ CLI bundle 只带提取器，**不含查询包**。安装脚本会额外执行
 - `--threads` 默认 0（按核心数自动选择），`--ram` 默认 4096MB，均可用配置覆盖；
 - 进程内用信号量限制同时扫描数，默认 1（**同一时刻只跑一个建库/查询**）；
   `CODEQL_CONCURRENCY` 可调大，实际值取 `min(--concurrency, 本值)`；
-- 并发 > 1 时内存与 CPU 成倍放大：每并发一份 `CODEQL_RAM_MB`，建议把
-  `CODEQL_THREADS` 设为 `核数/并发数`，并给 `CODEQL_TIMEOUT_SEC` 留出余量；
+- 内存总量约 = `CODEQL_CONCURRENCY × CODEQL_RAM_MB`：并发调大时相应调小
+  `CODEQL_RAM_MB`（单进程 2048 在查询级可能 OOM，按余量权衡）；线程建议设为
+  `核数/并发数`，并给 `CODEQL_TIMEOUT_SEC` 留出余量；
 - 单任务墙钟上限 `CODEQL_TIMEOUT_SEC` 默认 2700 秒（45 分钟），超时杀进程组并降级；
 - CodeQL 与 OCR 是两把独立的锁：任务 A 在跑 CodeQL 时，任务 B 可以跑 OCR，
   但两者都不与 agent 的 `--timeout-sec` 混算。
