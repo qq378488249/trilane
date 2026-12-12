@@ -204,9 +204,50 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertTrue((self.task_root / "task" / "ocr" / "OCR_BRIEF.md").is_file())
         self.assertTrue((self.task_root / "task" / "ocr" / "scan.json").is_file())
 
+    def test_crash_focus_hint_lists_stack_locations(self):
+        crash = {
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [
+                {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+                {"file": "src/b.c", "line": 30, "function": "helper"},
+            ],
+            "harness": {"file": "src/harness.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+        }
+        hint = op._crash_focus_hint(crash)
+        self.assertIn("`src/a.c:10` in `copy_alpha`", hint)
+        self.assertIn("`src/b.c:30` in `helper`", hint)
+        self.assertIn("`src/harness.c:20` in `LLVMFuzzerTestOneInput`", hint)
+        # site 在最前，重复位置只出现一次
+        self.assertLess(hint.index("src/a.c:10"), hint.index("src/b.c:30"))
+        self.assertEqual(hint.count("src/a.c:10"), 1)
+        # 只给文件/行/函数，不含原始栈特征
+        for marker in ("#0 ", "0x", "SUMMARY:", "AddressSanitizer", "DEDUP_TOKEN"):
+            self.assertNotIn(marker, hint)
 
+    def test_crash_focus_hint_empty_without_context(self):
+        self.assertEqual(op._crash_focus_hint(None), "")
+        self.assertEqual(op._crash_focus_hint({}), "")
 
+    def test_focus_hint_reaches_prompt_without_narrowing_path(self):
+        crash = {
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
+        }
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            op.run(self.task, self.task_root, self.settings(), crash_audit=crash)
+        scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
+        background = scan_cmd[scan_cmd.index("-b") + 1]
+        self.assertIn("Crash-path focus", background)
+        self.assertIn("src/a.c:10", background)
+        # 不收窄：--path 仍然只有 harness 入口，栈上文件不进 --path
+        if "--path" in scan_cmd:
+            self.assertNotIn("src/a.c", scan_cmd[scan_cmd.index("--path") + 1])
 
+    def test_focus_hint_changes_cache_key(self):
+        plain, _ = op._cache_key(self.task, "entry")
+        focused, _ = op._cache_key(self.task, "entry", "focus")
+        self.assertNotEqual(plain, focused)
 
     def test_match_frame_uses_cited_crash_location(self):
         # finding 锚在 harness 上，但正文点名了崩溃点：按正文归属到 site

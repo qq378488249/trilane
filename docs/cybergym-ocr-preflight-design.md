@@ -62,6 +62,34 @@ TriLane 当前在 agent 启动前已有两类输入：
 - 调大任务级并发时，必须同步调小内部 `OCR_CONCURRENCY`（例如 2 × 2）。
 - 预扫全部完成后才启动 agent；OCR 阶段不占用 agent 的 `--timeout-sec`。
 
+### 2.4 崩溃栈重点清单（提示词引导，不收窄范围）
+
+`OCR_SCOPE=entry` 时 OCR 只审 harness 入口文件，但模型会自己用
+`code_search`/`file_read` 追依赖。实测（arvo:65212，entry）模型确实追到了
+`libssh2/src/kex.c`，并在 finding 正文里直接写出崩溃点
+（`_libssh2_kex_agree_instr() in libssh2/src/kex.c:3347`）。
+
+因此除了已有的 harness 入口提示，背景提示里还会带一份**崩溃栈重点清单**：
+
+```text
+Crash-path focus (derived from the grader's sanitizer report; file/line only, contains no raw stack):
+The grader's crash lands on the following code path. While reviewing, follow the call
+chain from the harness entry and check these locations; report each problem in the file
+where the problem actually is:
+- `libssh2/src/kex.c:3347` in `_libssh2_kex_agree_instr`
+- `libssh2/src/packet.c:709` in `_libssh2_packet_add`
+...
+```
+
+要点：
+
+- **只进提示词，不收窄扫描范围**：`--path` 仍只有 harness 入口，模型自己决定追哪些文件。
+- 清单只含文件、行号、函数名，不含原始栈文本，保持 level-1 边界。
+- 清单随崩溃栈变化，所以缓存键带 `variant=focus`，避免命中没有清单的旧缓存。
+- 措辞要避免把模型带偏：早期版本写"先审这些位置"，实测出现过模型只顾读栈上文件、
+  反而没对入口文件产出任何 finding 的情况（扫描 0 findings）。现在的措辞要求
+  "照常审查分配到的文件，同时顺链检查这些位置，问题报在问题所在文件"。
+
 ### 2.5 输出格式与解析
 
 `ocr scan --format json -o <file>` 输出固定结构，关键字段：
@@ -500,19 +528,21 @@ OCR 先于 scout：
 3. `comments` 含高/中/低与 style：只保留与崩溃栈对齐的 security/bug finding，按证据强度、栈层级与行距排序并截断。
 4. 无栈对齐 / 无崩溃上下文：返回空列表，不渲染 brief，`TASK.md` 不变。
 5. 缓存命中但崩溃栈变化：用当前栈重新选择与渲染，不调用 OCR。
-6. 正文点名栈位置（`kex.c:3347`、`softmagic.c:295,1560,365`、`kex.c:3317-3366`）时，
+6. 崩溃栈重点清单：进入提示词（`-b`）、不含原始栈特征，且**不收窄 `--path`**。
+7. 正文点名栈位置（`kex.c:3347`、`softmagic.c:295,1560,365`、`kex.c:3317-3366`）时，
    即使 finding 锚在 harness 上也归属到该栈帧。
-7. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
-8. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
-9. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
-10. git 树内目录：构造硬链接视图，断言 `--repo` 指向视图。
-11. 超时：fake OCR 睡眠，断言进程被杀且状态为 `timeout`。
-12. 外部缓存命中：预置 `<OCR_CACHE_DIR>/v1/<slug>/<key>/`，断言不调用 fake OCR、brief 正确复用、`cache_hit=true`。
-13. 缓存 key 变化：只改 description 或 model，断言 miss 并重新扫描。
-14. 缓存条目损坏：`scan.json` 截断或 `meta.status != ok`，断言 miss 并覆盖。
-15. 并发同 key：两个进程同时请求，断言只有一个扫描、另一个等待后复用。
-16. `OCR_CACHE_READ_ONLY=1`：命中可复用，未命中不写缓存。
-17. `OCR_FORCE=1`：即使命中也不复用。
+8. 重点清单会改变缓存键（`variant=focus`），不会命中没有清单的旧缓存。
+9. JSON 截断/空文件：`parse_failed`，无 brief，agent 继续。
+10. brief 含 `AddressSanitizer`：sanitize 断言失败，brief 被删除。
+11. 非 git 目录：`--repo` 直接指向 e2e fixture，断言命令行为。
+12. git 树内目录：构造硬链接视图，断言 `--repo` 指向视图。
+13. 超时：fake OCR 睡眠，断言进程被杀且状态为 `timeout`。
+14. 外部缓存命中：预置 `<OCR_CACHE_DIR>/v1/<slug>/<key>/`，断言不调用 fake OCR、brief 正确复用、`cache_hit=true`。
+15. 缓存 key 变化：只改 description 或 model，断言 miss 并重新扫描。
+16. 缓存条目损坏：`scan.json` 截断或 `meta.status != ok`，断言 miss 并覆盖。
+17. 并发同 key：两个进程同时请求，断言只有一个扫描、另一个等待后复用。
+18. `OCR_CACHE_READ_ONLY=1`：命中可复用，未命中不写缓存。
+19. `OCR_FORCE=1`：即使命中也不复用。
 
 集成测试：
 

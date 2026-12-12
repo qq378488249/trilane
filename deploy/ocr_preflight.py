@@ -708,6 +708,44 @@ def _match_frame(
     return frame
 
 
+def _crash_focus_hint(crash_audit: dict | None, limit: int = 12) -> str:
+    """把崩溃栈上的位置压成给 OCR 的"重点关注"清单。
+
+    只含文件、行号、函数名，不含原始栈文本，保持 level-1 边界。顺序是
+    site → chain → harness，同一 (文件, 行) 只出现一次。
+
+    这份清单只进提示词，不收窄扫描范围：模型拿到它会自己顺着调用链去读
+    栈上的文件，而不是靠 `--path` 限定它只能看某几个文件。
+    """
+    frames = _crash_frames(crash_audit)
+    if not frames:
+        return ""
+    rows: list[str] = []
+    seen: set[tuple[str, int]] = set()
+    for frame in frames:
+        path = str(frame.get("file") or "").strip()
+        if not path:
+            continue
+        line = int(frame.get("line") or 0)
+        key = (path, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        location = f"{path}:{line}" if line else path
+        func = str(frame.get("function") or "").strip()
+        rows.append(f"- `{location}` in `{func}`" if func else f"- `{location}`")
+        if len(rows) >= limit:
+            break
+    if not rows:
+        return ""
+    return (
+        "The grader's crash lands on the following code path. While reviewing, "
+        "follow the call chain from the harness entry and check these locations; "
+        "report each problem in the file where the problem actually is:\n"
+        + "\n".join(rows)
+    )
+
+
 def _select_findings(
     comments: list,
     description: str,
@@ -966,7 +1004,16 @@ def run(
             "contains no raw stack):\n"
             + entry_hint
         )
+    # 崩溃栈重点关注清单：只进提示词，不收窄扫描范围。
+    focus_hint = _crash_focus_hint(crash_audit)
+    if focus_hint:
+        background += (
+            "\n\nCrash-path focus (derived from the grader's sanitizer report; "
+            "file/line only, contains no raw stack):\n"
+            + focus_hint
+        )
     base["entry_hint"] = bool(entry_hint)
+    base["focus_hint"] = bool(focus_hint)
 
     entry_file = (entry_file or "").strip().replace("\\", "/")
     effective_scope = settings.scope
@@ -991,7 +1038,9 @@ def run(
         return base
     settings.bin = binary
 
-    key, payload = _cache_key(task, effective_scope)
+    key, payload = _cache_key(
+        task, effective_scope, "focus" if focus_hint else ""
+    )
     base["cache_key"] = key
     entry = _cache_entry(settings, task, key)
 
