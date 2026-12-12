@@ -424,7 +424,10 @@ not mean the file is safe.
 
 ## 10. 缓存与锁
 
-- 进程内 `_CODEQL_LOCK` 串行化所有 CodeQL 调用；
+- 进程内用 `BoundedSemaphore` 限制同时扫描数（`CODEQL_CONCURRENCY`，默认 1）；
+- 缓存命中在获取扫描许可**之前**完成，不占用并发槽位；未命中才拿许可并重查缓存，
+  防止等待期间别的进程已填好条目；
+- 结果记录 `wait_sec`（等待扫描许可的秒数），`duration_sec` 只统计预检本身；
 - 缓存条目锁文件 `.lock` 记录 pid/时间，超过 30 分钟视为陈旧可回收；
 - 拿不到锁（等待超时）时再查一次缓存，仍未命中则自行扫描，不阻塞批次；
 - 命中时把 `CODEQL_BRIEF.md`、`scan.meta.json`、`scan.sarif` 拷回

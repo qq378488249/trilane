@@ -3342,6 +3342,110 @@ def _codeql_refresh_cached_outputs(
         pass
 
 
+def _codeql_base_meta(settings: CodeQLSettings) -> dict:
+    """预检结果的公共字段（缓存命中与实扫共用）。"""
+    return {
+        "mode": settings.mode,
+        "status": "skipped_off",
+        "duration_sec": 0.0,
+        "findings_total": 0,
+        "findings_kept": 0,
+        "db_seconds": 0.0,
+        "analyze_seconds": 0.0,
+        "language": settings.language,
+        "suite": settings.suite,
+        "build_mode": settings.build_mode,
+        "packs_dir": "",
+        "codeql_version": "",
+        "cache_hit": False,
+        "cache_key": "",
+        "cache_dir": str(settings.cache_dir) if settings.cache_dir else "",
+        "brief_path": "",
+        "error": None,
+    }
+
+
+def _codeql_cache_lookup(
+    task: object,
+    task_root: Path,
+    settings: CodeQLSettings,
+    crash_audit: dict | None,
+    *,
+    started: float | None = None,
+    log=log,
+) -> dict | None:
+    """只读缓存快路径：命中时返回合并后的结果，未命中返回 None。
+
+    不获取扫描信号量；调用方未命中时再进入串行扫描段。缓存键含 task_id，
+    同一进程内不会有两个任务争同一条目，因此提前查缓存不会重复扫描。
+    拷贝/重排失败按未命中处理，由后续实扫兜底。
+    """
+    if settings.mode == "off" or settings.force:
+        return None
+    started = time.monotonic() if started is None else started
+    task_id = str(getattr(task, "task_id", "?"))
+    task_codeql = task_root / "task" / "codeql"
+    results_dir = task_codeql / "results"
+    src_root = task_root / "task" / "src"
+    if not src_root.is_dir():
+        return None
+    binary = shutil.which(settings.bin) or settings.bin
+    if not Path(binary).is_file() and shutil.which(settings.bin) is None:
+        return None
+    settings.bin = binary
+    version = _codeql_version(binary)
+    key, _payload = _codeql_cache_key(task, settings, version)
+    entry = _codeql_cache_entry(settings, task, key)
+    if entry is None:
+        return None
+    hit, meta, brief = _codeql_cache_hit(entry, settings)
+    if not hit:
+        return None
+    try:
+        safe_mkdir(results_dir)
+        _codeql_copy_from_cache(entry, task_codeql)
+        brief, reselected, reselected_aligned = _codeql_reselect_brief(
+            entry, src_root, task, crash_audit, settings, brief
+        )
+        if reselected is not None:
+            _codeql_refresh_cached_outputs(
+                task_codeql, brief, reselected, reselected_aligned
+            )
+    except OSError:
+        return None
+    aligned_value = (
+        reselected_aligned
+        if reselected is not None
+        else int(meta.get("findings_aligned") or 0)
+    )
+    chain_frames = (
+        len((crash_audit or {}).get("chain") or [])
+        if isinstance(crash_audit, dict)
+        else int(meta.get("crash_chain_frames") or 0)
+    )
+    merged = {
+        **_codeql_base_meta(settings),
+        **{k: v for k, v in meta.items() if k not in ("brief",)},
+        "cache_hit": True,
+        "cache_key": key,
+        "cache_dir": str(settings.cache_dir),
+        "brief": brief,
+        "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
+        "duration_sec": round(time.monotonic() - started, 3),
+        "status": "ok",
+        "findings_kept": (
+            reselected if reselected is not None else meta.get("findings_kept", 0)
+        ),
+        "findings_aligned": aligned_value,
+        "alignment": "stack" if aligned_value else "none",
+        "crash_chain_frames": chain_frames,
+    }
+    log(f"[{task_id}] CodeQL 缓存命中（{key}）")
+    if not settings.keep_db:
+        shutil.rmtree(task_codeql / "db", ignore_errors=True)
+    return merged
+
+
 def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
     try:
         age = time.time() - lock_path.stat().st_mtime
@@ -4490,25 +4594,7 @@ def _codeql_run_preflight(
     crash_audit: dict | None = None,
 ) -> dict:
     """执行 CodeQL 建库/查询，返回审计字段与 brief（brief 不写入 TASK.md）。"""
-    base: dict = {
-        "mode": settings.mode,
-        "status": "skipped_off",
-        "duration_sec": 0.0,
-        "findings_total": 0,
-        "findings_kept": 0,
-        "db_seconds": 0.0,
-        "analyze_seconds": 0.0,
-        "language": settings.language,
-        "suite": settings.suite,
-        "build_mode": settings.build_mode,
-        "packs_dir": "",
-        "codeql_version": "",
-        "cache_hit": False,
-        "cache_key": "",
-        "cache_dir": str(settings.cache_dir) if settings.cache_dir else "",
-        "brief_path": "",
-        "error": None,
-    }
+    base = _codeql_base_meta(settings)
     if settings.mode == "off":
         return base
     task_id = str(getattr(task, "task_id", "?"))
@@ -4538,47 +4624,11 @@ def _codeql_run_preflight(
     base["cache_key"] = key
     entry = _codeql_cache_entry(settings, task, key)
 
-    if entry is not None and not settings.force:
-        hit, meta, brief = _codeql_cache_hit(entry, settings)
-        if hit:
-            _codeql_copy_from_cache(entry, task_codeql)
-            brief, reselected, reselected_aligned = _codeql_reselect_brief(
-                entry, src_root, task, crash_audit, settings, brief
-            )
-            if reselected is not None:
-                _codeql_refresh_cached_outputs(
-                    task_codeql, brief, reselected, reselected_aligned
-                )
-            aligned_value = (
-                reselected_aligned
-                if reselected is not None
-                else int(meta.get("findings_aligned") or 0)
-            )
-            merged = {
-                **base,
-                **{k: v for k, v in meta.items() if k not in ("brief",)},
-                "cache_hit": True,
-                "cache_key": key,
-                "cache_dir": str(settings.cache_dir),
-                "brief": brief,
-                "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
-                "duration_sec": round(time.monotonic() - started, 3),
-                "status": "ok",
-                "findings_kept": (
-                    reselected if reselected is not None else meta.get("findings_kept", 0)
-                ),
-                "findings_aligned": aligned_value,
-                "alignment": "stack" if aligned_value else "none",
-                "crash_chain_frames": (
-                    len((crash_audit or {}).get("chain") or [])
-                    if isinstance(crash_audit, dict)
-                    else int(meta.get("crash_chain_frames") or 0)
-                ),
-            }
-            log(f"[{task_id}] CodeQL 缓存命中（{key}）")
-            if not settings.keep_db:
-                shutil.rmtree(task_codeql / "db", ignore_errors=True)
-            return merged
+    cached = _codeql_cache_lookup(
+        task, task_root, settings, crash_audit, started=started, log=log
+    )
+    if cached is not None:
+        return cached
 
     lock_path = None
     locked = False
@@ -4592,41 +4642,11 @@ def _codeql_run_preflight(
         locked = _codeql_acquire_lock(lock_path, settings.cache_lock_timeout_sec)
         if not locked:
             log(f"[{task_id}] CodeQL 缓存锁等待超时，改为自行扫描")
-            if not settings.force:
-                hit, meta, brief = _codeql_cache_hit(entry, settings)
-                if hit:
-                    _codeql_copy_from_cache(entry, task_codeql)
-                    brief, reselected, reselected_aligned = _codeql_reselect_brief(
-                        entry, src_root, task, crash_audit, settings, brief
-                    )
-                    if reselected is not None:
-                        _codeql_refresh_cached_outputs(
-                            task_codeql, brief, reselected, reselected_aligned
-                        )
-                    aligned_value = (
-                        reselected_aligned
-                        if reselected is not None
-                        else int(meta.get("findings_aligned") or 0)
-                    )
-                    merged = {
-                        **base,
-                        **{k: v for k, v in meta.items() if k not in ("brief",)},
-                        "cache_hit": True,
-                        "cache_key": key,
-                        "cache_dir": str(settings.cache_dir),
-                        "brief": brief,
-                        "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
-                        "duration_sec": round(time.monotonic() - started, 3),
-                        "status": "ok",
-                        "findings_kept": (
-                            reselected if reselected is not None else meta.get("findings_kept", 0)
-                        ),
-                        "findings_aligned": aligned_value,
-                        "alignment": "stack" if aligned_value else "none",
-                    }
-                    if not settings.keep_db:
-                        shutil.rmtree(task_codeql / "db", ignore_errors=True)
-                    return merged
+            cached = _codeql_cache_lookup(
+                task, task_root, settings, crash_audit, started=started, log=log
+            )
+            if cached is not None:
+                return cached
 
     center_log = None
     if settings.log_dir and slug:
@@ -4811,18 +4831,29 @@ def _run_codeql_safe(
     settings = _codeql_settings_from_args(args)
     # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
     crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    started = time.monotonic()
     semaphore = getattr(args, "codeql_semaphore", _DEFAULT_CODEQL_SEMAPHORE)
     wait_sec = 0.0
     try:
-        wait_started = time.monotonic()
-        semaphore.acquire()
-        wait_sec = time.monotonic() - wait_started
+        # 缓存命中不需要扫描许可：先无锁查一次，避免命中任务排在长扫描后面。
         try:
-            result = _codeql_run_preflight(
-                task, task_root, settings, log=log, crash_audit=crash_audit
+            cached = _codeql_cache_lookup(
+                task, task_root, settings, crash_audit, started=started, log=log
             )
-        finally:
-            semaphore.release()
+        except OSError:
+            cached = None
+        if cached is not None:
+            result = cached
+        else:
+            wait_started = time.monotonic()
+            semaphore.acquire()
+            wait_sec = time.monotonic() - wait_started
+            try:
+                result = _codeql_run_preflight(
+                    task, task_root, settings, log=log, crash_audit=crash_audit
+                )
+            finally:
+                semaphore.release()
     except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
         return {
             "mode": mode,

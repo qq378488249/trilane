@@ -624,6 +624,43 @@ class CodeQLPreflightTest(unittest.TestCase):
             cb._run_codeql_safe(self.task, self.task_root, args)["status"], "skipped_off"
         )
 
+    def test_cache_hit_skips_scan_semaphore(self):
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            first = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertEqual(first["status"], "ok")
+        self.assertFalse(first["cache_hit"])
+
+        class CountingSemaphore:
+            def __init__(self):
+                self.acquires = 0
+
+            def acquire(self):
+                self.acquires += 1
+
+            def release(self):
+                pass
+
+        sem = CountingSemaphore()
+        args.codeql_semaphore = sem
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            second = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertEqual(second["status"], "ok")
+        self.assertTrue(second["cache_hit"])
+        # 缓存命中不应占用扫描并发许可。
+        self.assertEqual(sem.acquires, 0)
+        self.assertEqual(second["wait_sec"], 0.0)
+        self.assertEqual(fake.kinds(), ["create", "analyze"])
+
     def test_settings_env_and_cli_precedence(self):
         env = {
             "CODEQL_MODE": "full",
