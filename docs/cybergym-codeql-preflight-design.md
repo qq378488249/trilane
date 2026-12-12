@@ -428,7 +428,9 @@ not mean the file is safe.
 - 缓存命中在获取扫描许可**之前**完成，不占用并发槽位；未命中才拿许可并重查缓存，
   防止等待期间别的进程已填好条目；
 - 结果记录 `wait_sec`（等待扫描许可的秒数），`duration_sec` 只统计预检本身；
-- 缓存条目锁文件 `.lock` 记录 pid/时间，超过 30 分钟视为陈旧可回收；
+- 缓存条目锁文件 `.lock` 记录 pid/token/时间；陈旧阈值取
+  `max(1800, CODEQL_TIMEOUT_SEC + 600)`，避免把仍在跑的扫描误判为陈旧；
+  释放前校验 token，锁已被接管时不误删；
 - 拿不到锁（等待超时）时再查一次缓存，仍未命中则自行扫描，不阻塞批次；
 - 命中时把 `CODEQL_BRIEF.md`、`scan.meta.json`、`scan.sarif` 拷回
   `task/codeql/`，`status=ok, cache_hit=true`；

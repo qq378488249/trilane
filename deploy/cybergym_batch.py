@@ -3468,35 +3468,56 @@ def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
     return False
 
 
-def _codeql_try_create_lock(lock_path: Path) -> bool:
+def _codeql_try_create_lock(lock_path: Path) -> tuple[bool, str | None]:
+    """尝试创建缓存条目锁，返回 (是否可继续, 本进程持有的 token)。
+
+    OSError（例如缓存目录不可写）时返回 (True, None)：不阻塞扫描，也无法释放。
+    """
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        return False
+        return False, None
     except OSError:
-        return True  # 锁文件建不了时不阻塞扫描
+        return True, None  # 锁文件建不了时不阻塞扫描
+    token = f"{os.getpid()} {uuid.uuid4().hex} {utc_stamp()}"
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(f"{os.getpid()} {utc_stamp()}\n")
-    return True
+        handle.write(token + "\n")
+    return True, token
 
 
-def _codeql_acquire_lock(lock_path: Path, timeout_sec: int) -> bool:
+def _codeql_acquire_lock(
+    lock_path: Path, timeout_sec: int, stale_sec: float = 1800
+) -> tuple[bool, str | None]:
+    """等待并创建缓存条目锁，返回 (是否可继续, 本进程 token)。
+
+    stale_sec 应不小于单次扫描的最长墙钟，否则会把仍在运行的扫描误判为陈旧。
+    """
     deadline = time.monotonic() + max(0, timeout_sec)
     while True:
-        if _codeql_try_create_lock(lock_path):
-            return True
-        if _codeql_lock_is_stale(lock_path):
+        ok, token = _codeql_try_create_lock(lock_path)
+        if ok:
+            return True, token
+        if _codeql_lock_is_stale(lock_path, stale_sec):
             try:
                 lock_path.unlink()
             except OSError:
                 pass
             continue
         if time.monotonic() >= deadline:
-            return False
+            return False, None
         time.sleep(1)
 
 
-def _codeql_release_lock(lock_path: Path) -> None:
+def _codeql_release_lock(lock_path: Path, token: str | None) -> None:
+    """只释放本进程持有的锁；锁已被接管时不误删别人的文件。"""
+    if token is None:
+        return
+    try:
+        current = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return
+    if current != token.strip():
+        return
     try:
         lock_path.unlink()
     except OSError:
@@ -4632,6 +4653,7 @@ def _codeql_run_preflight(
 
     lock_path = None
     locked = False
+    lock_token: str | None = None
     if entry is not None:
         try:
             safe_mkdir(entry)
@@ -4639,7 +4661,12 @@ def _codeql_run_preflight(
             entry = None
     if entry is not None:
         lock_path = entry / f".{key}.lock"
-        locked = _codeql_acquire_lock(lock_path, settings.cache_lock_timeout_sec)
+        # 陈旧阈值必须覆盖最长扫描墙钟，否则会把仍在跑的扫描误判为陈旧。
+        locked, lock_token = _codeql_acquire_lock(
+            lock_path,
+            settings.cache_lock_timeout_sec,
+            stale_sec=max(1800, settings.timeout_sec + 600),
+        )
         if not locked:
             log(f"[{task_id}] CodeQL 缓存锁等待超时，改为自行扫描")
             cached = _codeql_cache_lookup(
@@ -4748,7 +4775,7 @@ def _codeql_run_preflight(
     finally:
         _codeql_cleanup_home(tmp_home)
         if locked and lock_path is not None:
-            _codeql_release_lock(lock_path)
+            _codeql_release_lock(lock_path, lock_token)
         if center_log is not None:
             try:
                 center_log.close()

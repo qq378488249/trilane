@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -397,6 +398,40 @@ class CodeQLPreflightTest(unittest.TestCase):
         forced = self.run_with(fake, settings=self.settings(force=True))
         self.assertFalse(forced["cache_hit"])
         self.assertEqual(fake.kinds(), ["create", "analyze", "create", "analyze"])
+
+    def test_release_lock_respects_ownership(self):
+        lock = self.root / "entry.lock"
+        lock.write_text("123 other-token 2026-01-01\n", encoding="utf-8")
+        cb._codeql_release_lock(lock, "123 my-token 2026-01-01")
+        self.assertTrue(lock.exists())
+        lock.write_text("123 my-token 2026-01-01\n", encoding="utf-8")
+        cb._codeql_release_lock(lock, "123 my-token 2026-01-01")
+        self.assertFalse(lock.exists())
+
+    def test_acquire_and_release_lock_token(self):
+        lock = self.root / "entry.lock"
+        ok, token = cb._codeql_acquire_lock(lock, 5)
+        self.assertTrue(ok)
+        self.assertTrue(token)
+        self.assertEqual(lock.read_text(encoding="utf-8").strip(), token)
+        cb._codeql_release_lock(lock, token)
+        self.assertFalse(lock.exists())
+
+    def test_stale_lock_reclaimed_only_after_threshold(self):
+        lock = self.root / "entry.lock"
+        lock.write_text("999 dead-token old\n", encoding="utf-8")
+        old = time.time() - 2400
+        os.utime(lock, (old, old))
+        with mock.patch.object(cb, "_codeql_lock_is_stale", return_value=False):
+            ok, token = cb._codeql_acquire_lock(lock, 0, stale_sec=3600)
+        self.assertFalse(ok)
+        self.assertIsNone(token)
+        # 文件年龄超过阈值：回收并拿到新 token。
+        ok, token = cb._codeql_acquire_lock(lock, 5, stale_sec=600)
+        self.assertTrue(ok)
+        self.assertTrue(token)
+        self.assertNotIn("dead-token", lock.read_text(encoding="utf-8"))
+        cb._codeql_release_lock(lock, token)
 
     def test_cache_key_ignores_threads_and_max_findings(self):
         fake = FakeCodeQL()
