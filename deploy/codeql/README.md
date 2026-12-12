@@ -70,6 +70,7 @@ CODEQL_MODE=full
 CODEQL_BUILD_MODE=none
 CODEQL_SUITE=/opt/codeql-custom/trilane-cpp-security-light.qls
 CODEQL_THREADS=0
+CODEQL_CONCURRENCY=1
 CODEQL_RAM_MB=4096
 CODEQL_TIMEOUT_SEC=2700
 CODEQL_CACHE_DIR=/var/lib/trilane/codeql-cache

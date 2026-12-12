@@ -32,8 +32,8 @@ OCR 依赖模型、按 token 计费，且只能看到被挑出来的文件片段
 5. 失败必须软降级：CLI 缺失、建库失败、查询失败、超时、SARIF 不可解析都不能
    阻断 agent。
 6. 默认关闭；`CODEQL_MODE=off` 时行为与现状完全一致。
-7. 全批次串行执行 CodeQL（同一时间只跑一个建库/查询），并限制线程与内存，
-   避免和并发 agent 抢 CPU/内存。
+7. 默认全批次串行执行 CodeQL（同一时间只跑一个建库/查询），并限制线程与内存，
+   避免和并发 agent 抢 CPU/内存；`CODEQL_CONCURRENCY` 可调大同时扫描数。
 8. 支持**外部缓存目录**：命中历史扫描时直接复用 brief，不再建库。
 9. CodeQL CLI 体积大（Linux 包约 418MB zip、解包约 745MB，另加约 53MB
    查询包），**不打进 `trilane-batch-runner` 镜像**，而是放在独立目录按只读卷挂载。
@@ -94,7 +94,10 @@ CLI bundle 只带提取器，**不含查询包**。安装脚本会额外执行
 `build-mode=none` 仍然要解析整个源码树，CPU 和内存开销真实存在：
 
 - `--threads` 默认 0（按核心数自动选择），`--ram` 默认 4096MB，均可用配置覆盖；
-- 全批次用一把进程内锁串行执行 CodeQL，**同一时刻只跑一个建库/查询**；
+- 进程内用信号量限制同时扫描数，默认 1（**同一时刻只跑一个建库/查询**）；
+  `CODEQL_CONCURRENCY` 可调大，实际值取 `min(--concurrency, 本值)`；
+- 并发 > 1 时内存与 CPU 成倍放大：每并发一份 `CODEQL_RAM_MB`，建议把
+  `CODEQL_THREADS` 设为 `核数/并发数`，并给 `CODEQL_TIMEOUT_SEC` 留出余量；
 - 单任务墙钟上限 `CODEQL_TIMEOUT_SEC` 默认 2700 秒（45 分钟），超时杀进程组并降级；
 - CodeQL 与 OCR 是两把独立的锁：任务 A 在跑 CodeQL 时，任务 B 可以跑 OCR，
   但两者都不与 agent 的 `--timeout-sec` 混算。
@@ -161,7 +164,7 @@ CodeQL 相关文件按用途分目录：
 
 ```text
 cybergym_batch.py                      # 新增 "CodeQL 预检" 小节
-  CODEQL_MODES / CODEQL_BRIEF_BEGIN / CODEQL_BRIEF_END / _CODEQL_LOCK
+  CODEQL_MODES / CODEQL_BRIEF_BEGIN / CODEQL_BRIEF_END / _DEFAULT_CODEQL_SEMAPHORE
   _codeql_settings_from_args()
   _codeql_cache_*()                    # 键、命中、锁
   _codeql_create_database()
@@ -206,6 +209,7 @@ CLI 参数全部有同名环境变量兜底；`CODEQL_MODE=off` 时除日志外�
 | `--codeql-build-mode` | `CODEQL_BUILD_MODE` | `none` | `none` / `autobuild` / `manual` |
 | `--codeql-build-command` | `CODEQL_BUILD_COMMAND` | 空 | 仅 `manual` 使用 |
 | `--codeql-threads` | `CODEQL_THREADS` | `0` | 建库/查询线程数；0=按核心数自动选择 |
+| `--codeql-concurrency` | `CODEQL_CONCURRENCY` | `1` | 同时扫描数上限；实际值取 `min(--concurrency, 本值)` |
 | `--codeql-ram-mb` | `CODEQL_RAM_MB` | `4096` | CodeQL 内存上限 |
 | `--codeql-timeout-sec` | `CODEQL_TIMEOUT_SEC` | `2700` | 单任务总墙钟（45 分钟） |
 | `--codeql-max-findings` | `CODEQL_MAX_FINDINGS` | `12` | 写入 brief 的条数上限 |

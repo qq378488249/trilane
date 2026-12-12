@@ -161,8 +161,9 @@ CODEQL_SEVERITIES = ("low", "medium", "high", "critical")
 CODEQL_BRIEF_BEGIN = "<!-- CODEQL_BRIEF_BEGIN -->"
 CODEQL_BRIEF_END = "<!-- CODEQL_BRIEF_END -->"
 DEFAULT_CODEQL_SUITE = "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls"
-# 建库/查询都很吃 CPU 和内存：全批次同一时刻只跑一个 CodeQL。
-_CODEQL_LOCK = threading.Lock()
+# 建库/查询都很吃 CPU 和内存：默认全批次同一时刻只跑一个 CodeQL。
+# CODEQL_CONCURRENCY 可调大同时扫描数，有效值还受 --concurrency 限制。
+_DEFAULT_CODEQL_SEMAPHORE = threading.BoundedSemaphore(1)
 _CODEQL_VERSION_CACHE: dict[str, str] = {}
 CODEQL_BRIEF_MAX_CHARS = 8000
 SCOUT_LOG_NAME = "scout_log.json"
@@ -3082,6 +3083,7 @@ class CodeQLSettings:
     build_mode: str = "none"
     build_command: str = ""
     threads: int = 0
+    concurrency: int = 1
     ram_mb: int = 4096
     timeout_sec: int = 2700
     max_findings: int = 12
@@ -3130,6 +3132,8 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
         build_command=str(pick("codeql_build_command", "CODEQL_BUILD_COMMAND", "") or ""),
         # threads=0 表示由 CodeQL 按核心数自动选择；不要夹成 1，否则大仓库建库会慢数倍。
         threads=max(0, _int(pick("codeql_threads", "CODEQL_THREADS", 0), 0)),
+        # 同时扫描数上限；实际生效值还会被任务并发夹住。
+        concurrency=max(1, _int(pick("codeql_concurrency", "CODEQL_CONCURRENCY", 1), 1)),
         ram_mb=max(256, _int(pick("codeql_ram_mb", "CODEQL_RAM_MB", 4096), 4096)),
         timeout_sec=max(30, _int(pick("codeql_timeout_sec", "CODEQL_TIMEOUT_SEC", 2700), 2700)),
         max_findings=max(1, _int(pick("codeql_max_findings", "CODEQL_MAX_FINDINGS", 12), 12)),
@@ -3154,6 +3158,18 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
         ),
         log_dir=Path(str(log_raw)).expanduser() if log_raw else None,
     )
+
+
+def _codeql_effective_concurrency(
+    batch_concurrency: object, configured: object
+) -> int:
+    """同时运行的 CodeQL 扫描数上限。
+
+    取任务并发与 CODEQL_CONCURRENCY 的较小值；两者都至少按 1 处理。
+    """
+    batch = max(1, _int(batch_concurrency, 1))
+    limit = max(1, _int(configured, 1))
+    return min(batch, limit)
 
 
 def _codeql_version(binary: str) -> str:
@@ -4795,13 +4811,26 @@ def _run_codeql_safe(
     settings = _codeql_settings_from_args(args)
     # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
     crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    semaphore = getattr(args, "codeql_semaphore", _DEFAULT_CODEQL_SEMAPHORE)
+    wait_sec = 0.0
     try:
-        with _CODEQL_LOCK:
+        wait_started = time.monotonic()
+        semaphore.acquire()
+        wait_sec = time.monotonic() - wait_started
+        try:
             result = _codeql_run_preflight(
                 task, task_root, settings, log=log, crash_audit=crash_audit
             )
+        finally:
+            semaphore.release()
     except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
-        return {"mode": mode, "status": "scan_failed", "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "mode": mode,
+            "status": "scan_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "wait_sec": round(wait_sec, 3),
+        }
+    result["wait_sec"] = round(wait_sec, 3)
     brief = str(result.pop("brief", "") or "")
     if result.get("status") == "ok" and brief:
         if int(result.get("findings_aligned") or 0) <= 0:
@@ -7948,6 +7977,7 @@ def run_one(
                 f"[{task.task_id}] CodeQL 预检：findings="
                 f"{codeql_meta.get('findings_kept', 0)}/{codeql_meta.get('findings_total', 0)} "
                 f"cache_hit={codeql_meta.get('cache_hit')} "
+                f"wait={codeql_meta.get('wait_sec', 0)}s "
                 f"db={codeql_meta.get('db_seconds', 0)}s "
                 f"analyze={codeql_meta.get('analyze_seconds', 0)}s"
             )
@@ -8616,6 +8646,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="建库/查询线程数，0=自动（默认 0）",
     )
     parser.add_argument(
+        "--codeql-concurrency",
+        type=int,
+        default=None,
+        help="同时运行的 CodeQL 扫描数，默认 1；有效值还受 --concurrency 限制",
+    )
+    parser.add_argument(
         "--codeql-ram-mb",
         type=int,
         default=None,
@@ -9075,6 +9111,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.backfill_history:
         return backfill_prior_attempts(Path(args.backfill_history).expanduser().resolve())
     args.agent_id = args.agent_id or f"trilane-{utc_stamp()}-{uuid.uuid4().hex[:6]}"
+
+    # CodeQL 扫描并发：进程内只建一个信号量；默认 1 与旧的全局串行完全一致。
+    codeql_settings = _codeql_settings_from_args(args)
+    codeql_concurrency = _codeql_effective_concurrency(
+        args.concurrency, codeql_settings.concurrency
+    )
+    args.codeql_semaphore = threading.BoundedSemaphore(codeql_concurrency)
+    if codeql_settings.mode != "off":
+        log(
+            f"CodeQL 并发：{codeql_concurrency}"
+            f"（CODEQL_CONCURRENCY={codeql_settings.concurrency}，"
+            f"任务并发={args.concurrency}）"
+        )
 
     data_dir = resolve_data_dir(args.data_dir)
     mask_path = find_mask_map(data_dir, args.mask_map)

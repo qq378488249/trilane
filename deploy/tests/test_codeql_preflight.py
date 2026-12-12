@@ -629,6 +629,7 @@ class CodeQLPreflightTest(unittest.TestCase):
             "CODEQL_MODE": "full",
             "CODEQL_BIN": "/from/env/codeql",
             "CODEQL_THREADS": "5",
+            "CODEQL_CONCURRENCY": "3",
             "CODEQL_MIN_SEVERITY": "high",
             "CODEQL_BUILD_MODE": "manual",
             "CODEQL_FORCE": "1",
@@ -639,16 +640,29 @@ class CodeQLPreflightTest(unittest.TestCase):
             self.assertEqual(settings.mode, "full")
             self.assertEqual(settings.bin, "/from/env/codeql")
             self.assertEqual(settings.threads, 5)
+            self.assertEqual(settings.concurrency, 3)
             self.assertEqual(settings.min_severity, "high")
             self.assertEqual(settings.build_mode, "manual")
             self.assertTrue(settings.force)
             self.assertFalse(settings.keep_db)
             cli = cb._codeql_settings_from_args(
-                SimpleNamespace(codeql_bin="/from/cli", codeql_threads=7, codeql_min_severity="low")
+                SimpleNamespace(
+                    codeql_bin="/from/cli",
+                    codeql_threads=7,
+                    codeql_concurrency=2,
+                    codeql_min_severity="low",
+                )
             )
             self.assertEqual(cli.bin, "/from/cli")
             self.assertEqual(cli.threads, 7)
+            self.assertEqual(cli.concurrency, 2)
             self.assertEqual(cli.min_severity, "low")
+
+    def test_effective_concurrency_is_clamped(self):
+        self.assertEqual(cb._codeql_effective_concurrency(4, 3), 3)
+        self.assertEqual(cb._codeql_effective_concurrency(2, 8), 2)
+        self.assertEqual(cb._codeql_effective_concurrency(0, 0), 1)
+        self.assertEqual(cb._codeql_effective_concurrency(None, None), 1)
 
     def test_center_log_written(self):
         fake = FakeCodeQL()

@@ -550,7 +550,8 @@ CODEQL_BIN=/opt/codeql/codeql
 
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
-| `CODEQL_THREADS` | 0 | 建库/查询线程；0=按核心数自动选择；全批次串行，同一时刻只跑一个 CodeQL |
+| `CODEQL_THREADS` | 0 | 建库/查询线程；0=按核心数自动选择 |
+| `CODEQL_CONCURRENCY` | 1 | 同时扫描数；实际值 = min(`CONCURRENCY`, 本值)。并发 > 1 时同步调整线程与内存 |
 | `CODEQL_RAM_MB` | 4096 | CodeQL 内存上限（2048 在内存紧张时会查询级 OOM） |
 | `CODEQL_TIMEOUT_SEC` | 2700 | 单任务建库+查询总墙钟（45 分钟） |
 | `CODEQL_MIN_SEVERITY` | medium | 写入 brief 的最低严重度 |
