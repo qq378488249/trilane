@@ -124,7 +124,7 @@ entry/
   scan.meta.json
   scan.sarif          # 便于事后核对，命中时一起拷回任务目录
   key.json
-  .<key>.lock         # 建库期间持有，超过 30 分钟视为陈旧
+  .<key>.lock         # 建库期间持有，陈旧阈值随扫描超时调整
 ```
 
 ### 2.5 输出与解析

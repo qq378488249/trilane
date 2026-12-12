@@ -3071,7 +3071,7 @@ def _run_ocr_safe(
 #   <CODEQL_CACHE_DIR>/<slug>/<key>/    跨批次缓存
 #
 # 只读预补丁源码 + description + 已派生的 crash hint；不读 error.txt / patch.diff。
-# 默认 --build-mode=none，不执行目标项目代码；建库与查询全批次串行。
+# 默认 --build-mode=none，不执行目标项目代码；建库与查询默认全批次串行。
 
 
 @dataclass
