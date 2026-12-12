@@ -279,6 +279,14 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertNotIn("src/a.c", second["brief"])
         self.assertEqual(fake.scan_calls, 1)
 
+    def test_cache_only_returns_miss_without_scan(self):
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            miss = op.run(
+                self.task, self.task_root, self.settings(), cache_only=True
+            )
+        self.assertEqual(miss["status"], "cache_miss")
+        self.assertEqual(fake.scan_calls, 0)
 
     def test_select_findings_prefers_site_over_severity(self):
         comments = [
@@ -307,7 +315,19 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertEqual([item["path"] for item in selected], ["src/a.c"])
         self.assertEqual(selected[0]["crash_frame"]["line"], 10)
 
+    def test_effective_concurrency_is_clamped(self):
+        self.assertEqual(cb._ocr_effective_concurrency(4, 2), 2)
+        self.assertEqual(cb._ocr_effective_concurrency(2, 8), 2)
+        self.assertEqual(cb._ocr_effective_concurrency(0, 0), 1)
 
+    def test_task_concurrency_env_and_cli(self):
+        with mock.patch.dict(
+            os.environ, {"OCR_TASK_CONCURRENCY": "2"}, clear=False
+        ):
+            settings = op.settings_from_args(SimpleNamespace())
+            self.assertEqual(settings.task_concurrency, 2)
+        cli = op.settings_from_args(SimpleNamespace(ocr_task_concurrency=3))
+        self.assertEqual(cli.task_concurrency, 3)
 
     def test_parse_failure_is_soft(self):
         fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})
@@ -536,6 +556,39 @@ class OcrPreflightTest(unittest.TestCase):
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertNotIn(cb.OCR_BRIEF_BEGIN, text)
 
+    def test_cache_hit_skips_scan_semaphore(self):
+        fake_bin = self.root / "fake-ocr-sem"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_bin=str(fake_bin),
+            ocr_cache_dir=str(self.cache),
+            ocr_log_dir=str(self.root / "ocr-logs"),
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            first = cb._run_ocr_safe(self.task, self.task_root, args)
+        self.assertEqual(first["status"], "ok")
+        self.assertTrue(first.get("brief_injected"))
+
+        class CountingSemaphore:
+            def __init__(self):
+                self.acquires = 0
+
+            def acquire(self):
+                self.acquires += 1
+
+            def release(self):
+                pass
+
+        sem = CountingSemaphore()
+        args.ocr_semaphore = sem
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            second = cb._run_ocr_safe(self.task, self.task_root, args)
+        self.assertTrue(second["cache_hit"])
+        self.assertEqual(sem.acquires, 0)
+        self.assertEqual(second["wait_sec"], 0.0)
+        self.assertEqual(fake.scan_calls, 1)
 
     def test_run_safe_passes_token_limits(self):
         fake_bin = self.root / "fake-ocr-tokens"

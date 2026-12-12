@@ -55,7 +55,8 @@ class OcrSettings:
     bin: str = "ocr"
     provider: str = ""
     model: str = ""
-    concurrency: int = 4
+    concurrency: int = 4  # 单次 ocr scan 内部并发
+    task_concurrency: int = 1  # 同时跑几个任务的 OCR 预检
     timeout_sec: int = 3600
     max_findings: int = 10
     max_tokens: int = 0
@@ -131,6 +132,10 @@ def settings_from_args(args: object) -> OcrSettings:
         provider=str(pick("ocr_provider", "OCR_PROVIDER", "") or ""),
         model=str(pick("ocr_model", "OCR_MODEL", "") or ""),
         concurrency=max(1, _int(pick("ocr_concurrency", "OCR_CONCURRENCY", 4), 4)),
+        # 任务级并发：与内部 --concurrency 独立，默认 1 保持全批次串行。
+        task_concurrency=max(
+            1, _int(pick("ocr_task_concurrency", "OCR_TASK_CONCURRENCY", 1), 1)
+        ),
         timeout_sec=max(30, _int(pick("ocr_timeout_sec", "OCR_TIMEOUT_SEC", 3600), 3600)),
         max_findings=max(1, _int(pick("ocr_max_findings", "OCR_MAX_FINDINGS", 10), 10)),
         max_tokens=max(
@@ -849,8 +854,13 @@ def run(
     entry_hint: str = "",
     entry_file: str = "",
     crash_audit: dict | None = None,
+    cache_only: bool = False,
 ) -> dict:
-    """执行预检扫描，返回审计字段与 brief（brief 不写入 TASK.md）。"""
+    """执行预检扫描，返回审计字段与 brief（brief 不写入 TASK.md）。
+
+    `cache_only=True` 只查缓存：命中返回结果，未命中返回 status=cache_miss，
+    不拿文件锁、不调用 OCR。批量层用它把缓存命中放在并发信号量之前。
+    """
     base = {
         "mode": settings.mode,
         "status": "skipped_off",
@@ -938,6 +948,11 @@ def run(
         )
         if cached is not None:
             return cached
+    if cache_only:
+        base["status"] = "cache_miss"
+        base["cache_key"] = key
+        return base
+
     lock_path = None
     locked = False
     if entry is not None and not settings.cache_read_only:

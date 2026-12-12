@@ -151,8 +151,9 @@ OCR_MODES = ("off", "full")
 OCR_SCOPES = ("full", "entry")
 OCR_BRIEF_BEGIN = "<!-- OCR_BRIEF_BEGIN -->"
 OCR_BRIEF_END = "<!-- OCR_BRIEF_END -->"
-# 全批次串行：OCR 自身并发 4，多个任务同时跑会打满模型 workspace 配额。
-_OCR_LOCK = threading.Lock()
+# OCR 预检：默认全批次串行；OCR_TASK_CONCURRENCY 可调大任务级并发。
+# 有效值还受 --concurrency 限制；OCR_CONCURRENCY 仍是单次扫描的内部并发。
+_DEFAULT_OCR_SEMAPHORE = threading.BoundedSemaphore(1)
 # CodeQL 预检：agent 启动前的静态数据流线索。实现留在本文件，运行时资产在
 # deploy/codeql/，逐任务产物写到 task/codeql/{db,results,logs}/。
 CODEQL_MODES = ("off", "full")
@@ -3017,6 +3018,15 @@ def _ocr_entry_file(crash_audit: dict | None) -> str:
     return file.rsplit(":", 1)[0] if ":" in file else file
 
 
+def _ocr_effective_concurrency(
+    batch_concurrency: object, configured: object
+) -> int:
+    """同时运行的 OCR 预检任务数：取任务并发与 OCR_TASK_CONCURRENCY 的较小值。"""
+    batch = max(1, _int(batch_concurrency, 1))
+    limit = max(1, _int(configured, 1))
+    return min(batch, limit)
+
+
 def _run_ocr_safe(
     task: TaskRef,
     task_root: Path,
@@ -3038,9 +3048,12 @@ def _run_ocr_safe(
         hint_audit = crash_audit
     entry_hint = _ocr_entry_hint(hint_audit)
     entry_file = _ocr_entry_file(hint_audit)
+    semaphore = getattr(args, "ocr_semaphore", _DEFAULT_OCR_SEMAPHORE)
+    wait_sec = 0.0
     try:
-        with _OCR_LOCK:
-            result = ocr_preflight.run(
+        # 缓存命中不需要扫描许可：先无锁查一次，避免命中任务排在长扫描后面。
+        try:
+            cached = ocr_preflight.run(
                 task,
                 task_root,
                 settings,
@@ -3048,13 +3061,36 @@ def _run_ocr_safe(
                 entry_hint=entry_hint,
                 entry_file=entry_file,
                 crash_audit=crash_audit,
+                cache_only=True,
             )
+        except OSError:
+            cached = None
+        if cached is not None and cached.get("status") != "cache_miss":
+            result = cached
+        else:
+            wait_started = time.monotonic()
+            semaphore.acquire()
+            wait_sec = time.monotonic() - wait_started
+            try:
+                result = ocr_preflight.run(
+                    task,
+                    task_root,
+                    settings,
+                    log=log,
+                    entry_hint=entry_hint,
+                    entry_file=entry_file,
+                    crash_audit=crash_audit,
+                )
+            finally:
+                semaphore.release()
     except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
         return {
             "mode": mode,
             "status": "scan_failed",
             "error": f"{type(exc).__name__}: {exc}",
+            "wait_sec": round(wait_sec, 3),
         }
+    result["wait_sec"] = round(wait_sec, 3)
     brief = str(result.pop("brief", "") or "")
     if result.get("status") == "ok":
         if int(result.get("findings_aligned") or 0) <= 0:
@@ -8035,6 +8071,7 @@ def run_one(
                 f"findings={ocr_meta.get('findings_kept', 0)}/{ocr_meta.get('findings_total', 0)} "
                 f"aligned={ocr_meta.get('findings_aligned', 0)} "
                 f"cache_hit={ocr_meta.get('cache_hit')} "
+                f"wait={ocr_meta.get('wait_sec', 0)}s "
                 f"({ocr_meta.get('duration_sec', 0)}s)"
             )
         else:
@@ -8612,6 +8649,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=None,
         help="单次 ocr scan 内部并发（默认 4）",
+    )
+    parser.add_argument(
+        "--ocr-task-concurrency",
+        type=int,
+        default=None,
+        help="同时运行的 OCR 预检任务数，默认 1；有效值还受 --concurrency 限制",
     )
     parser.add_argument(
         "--ocr-timeout-sec",
@@ -9203,6 +9246,22 @@ def main(argv: list[str] | None = None) -> int:
             f"任务并发={args.concurrency}；"
             f"每进程 RAM={codeql_settings.ram_mb}MB，"
             f"合计约 {codeql_concurrency * codeql_settings.ram_mb}MB）"
+        )
+
+    # OCR 预检同样用进程内信号量限制任务级并发；缓存命中不占许可。
+    ocr_settings = (
+        ocr_preflight.settings_from_args(args) if ocr_preflight is not None else None
+    )
+    ocr_task_concurrency = _ocr_effective_concurrency(
+        args.concurrency,
+        ocr_settings.task_concurrency if ocr_settings is not None else 1,
+    )
+    args.ocr_semaphore = threading.BoundedSemaphore(ocr_task_concurrency)
+    if ocr_settings is not None and ocr_settings.mode != "off":
+        log(
+            f"OCR 并发：任务 {ocr_task_concurrency} × 内部 {ocr_settings.concurrency} "
+            f"= {ocr_task_concurrency * ocr_settings.concurrency}"
+            f"（OCR_TASK_CONCURRENCY={ocr_settings.task_concurrency}）"
         )
 
     data_dir = resolve_data_dir(args.data_dir)

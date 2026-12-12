@@ -18,7 +18,7 @@ TriLane 当前在 agent 启动前已有两类输入：
 3. OCR 结果经过崩溃栈对齐、过滤、排序、截断后写入 `task/ocr/`，并追加到 `TASK.md` 的标记块中。
 4. 失败必须软降级：OCR 缺失、超时、模型报错、输出不可解析都不能阻断 agent。
 5. 默认关闭；`OCR_MODE=off` 时行为与现状完全一致。
-6. 全批次串行执行 OCR 预扫（同一时间只跑一个 OCR 任务），避免与跑批 agent 争抢同一模型的并发配额。
+6. 默认全批次串行执行 OCR 预扫（`OCR_TASK_CONCURRENCY=1`）；可用该变量调大任务级并发，并配合调小内部 `OCR_CONCURRENCY`，避免超过模型并发配额。
 7. 支持**外部 OCR 缓存目录**：命中历史扫描记录时直接复用 brief，不再调用 OCR，节省大量时间。
 
 非目标：
@@ -52,12 +52,14 @@ TriLane 当前在 agent 启动前已有两类输入：
 
 ### 2.3 并发与配额
 
-`ocr scan --concurrency 4` 是**单次扫描内部**的文件级并发。若跑批 `CONCURRENCY=8` 且每个任务各自开 OCR，总 LLM 并发会达到 32，远超模型 workspace 限制（实测 `current limit: 5`）。
+`ocr scan --concurrency 4` 是**单次扫描内部**的文件级并发；任务级并发由
+`OCR_TASK_CONCURRENCY` 控制，默认 1（保持旧的串行行为）。总 LLM 并发约等于
+`OCR_TASK_CONCURRENCY × OCR_CONCURRENCY`，而模型 workspace 有硬限制
+（实测 `current limit: 5`）。
 
-因此 OCR 预扫必须**全批次串行**：
-
-- 同一时刻只有一个 `ocr scan` 进程。
-- 单次扫描内部 `--concurrency` 默认 4，可配置上限 4。
+- 同一时刻最多 `OCR_TASK_CONCURRENCY` 个 `ocr scan` 进程；进程内用信号量限流。
+- 缓存命中不占扫描许可，直接复用 `scan.json` 并按当前崩溃栈重排。
+- 调大任务级并发时，必须同步调小内部 `OCR_CONCURRENCY`（例如 2 × 2）。
 - 预扫全部完成后才启动 agent；OCR 阶段不占用 agent 的 `--timeout-sec`。
 
 ### 2.4 输出格式与解析
@@ -126,20 +128,20 @@ for task in batch:
         if cache_hit(key):                # 外部缓存目录命中
             reuse_ocr_brief(task, key)    # 直接复用，不调用 OCR
         else:
-            run_ocr_scan(task_root)       # 全批次串行，在全局锁内
+            run_ocr_scan(task_root)       # 任务级信号量内（默认 1，OCR_TASK_CONCURRENCY 可调）
             store_ocr_cache(key, task)    # 原子写入外部缓存
         append_ocr_brief(task_root)       # 追加到 TASK.md 标记块
     run_scouts()                          # 现有 scout
     run_agent()                           # 现有 agent
 ```
 
-全局锁：
+任务级信号量：
 
 ```python
-_OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OCR
+ocr_semaphore = threading.BoundedSemaphore(ocr_task_concurrency)  # 默认 1
 ```
 
-若未来需要并行预扫，可改为 `threading.Semaphore(1)`；第一阶段固定为串行。
+有效的任务级并发还受跑批 `--concurrency` 限制（不会超过同时运行的任务数）。缓存命中在信号量之外直接返回，不占等待时间。
 
 ## 4. 配置面
 
@@ -152,6 +154,7 @@ _OCR_BATCH_LOCK = threading.Lock()        # 批次级，一次只允许一个 OC
 | `OCR_PROVIDER` | 空 | 传给 `--provider` |
 | `OCR_MODEL` | 空 | 传给 `--model` |
 | `OCR_CONCURRENCY` | `4` | 单次扫描内部并发，由环境变量直接控制（无硬编码上限） |
+| `OCR_TASK_CONCURRENCY` | `1` | 同时运行的 OCR 预检任务数；有效值受 `CONCURRENCY` 限制；总请求 ≈ 本值 × `OCR_CONCURRENCY` |
 | `OCR_TIMEOUT_SEC` | `3600` | 单任务 OCR 墙钟上限 |
 | `OCR_MAX_FINDINGS` | `10` | 写入 brief 的 finding 上限 |
 | `OCR_MAX_TOKENS` | `0` | 单文件 prompt token 上限；0 = 用 OCR 默认（约 58888），超过 80% 的文件会被预过滤 |
@@ -284,11 +287,11 @@ target before submitting.
 <!-- OCR_BRIEF_END -->
 ```
 
+只有带 `[stack]` 标记（即 `crash_frame` 非空）的 finding 会出现在 brief 中；若一条都没有，整个标记块都不写入。
+
 重复执行时，先用正则删除旧的 `OCR_BRIEF_BEGIN..END` 块再追加，避免叠加。
 
 ### 7.3 安全断言
-只有带 `[stack]` 标记（即 `crash_frame` 非空）的 finding 会出现在 brief 中；若一条都没有，整个标记块都不写入。
-
 
 追加后必须调用现有 `_assert_prompt_sanitized(task_md)`：
 
@@ -328,11 +331,11 @@ target before submitting.
 
 `status` 取值：`ok` / `skipped_off` / `ocr_missing` / `timeout` / `scan_failed` / `parse_failed` / `brief_rejected`。
 
+`ok` 但无栈对齐时额外带 `brief_injected=false`、`brief_skipped=no_crash_alignment`，表示扫描成功但按策略不注入。`alignment` 取值 `stack` / `none`；`wait_sec` 是等待任务级 OCR 信号量的耗时。
+
 不记录 prompt 原文，不记录 OCR 原始 `content` 全文（按现有崩溃提示的审计口径）。
 
 ## 9. 失败与降级
-`ok` 但无栈对齐时额外带 `brief_injected=false`、`brief_skipped=no_crash_alignment`，表示扫描成功但按策略不注入。`alignment` 取值 `stack` / `none`；`wait_sec` 是等待任务级 OCR 信号量的耗时。
-
 
 | 场景 | 行为 |
 | --- | --- |
@@ -501,7 +504,7 @@ OCR 先于 scout：
 
 - `arvo:38943`（描述明确）：确认 brief 含 `gdbmseq.c` 的 finding。
 - `arvo:24993`（描述模糊）：确认 brief 有内容且不阻断 agent。
-- 一次完整小批次（2–3 个任务）：确认 OCR 串行、agent 正常启动、`results.jsonl` 审计字段完整。
+- 一次完整小批次（2–3 个任务）：确认 `OCR_TASK_CONCURRENCY=1` 时串行、调大后按信号量并发、agent 正常启动、`results.jsonl` 审计字段完整。
 - 同一批次连跑两次：第二次所有任务 `cache_hit=true`，OCR 总耗时接近 0。
 
 ## 13. 风险与缓解
@@ -510,7 +513,7 @@ OCR 先于 scout：
 | --- | --- |
 | OCR 结论错误，误导 agent | 只注入与崩溃栈对齐的 finding，brief 明确标注“静态线索、需自行验证” |
 | finding 过多挤占上下文 | 严格栈对齐 + 上限 10 条、每条 500 字符 |
-| 与 agent 争抢模型配额 | 全批次串行预扫，OCR 完成后才启动 agent |
+| 与 agent 争抢模型配额 | 默认任务级串行预扫；调大 `OCR_TASK_CONCURRENCY` 时同步调小 `OCR_CONCURRENCY` |
 | 大项目扫描过慢 | `--max-tokens-budget`、单任务超时、`--exclude` 生成目录 |
 | 非 git 视图占用磁盘 | 优先硬链接；`OCR_KEEP_REPO_VIEW=0` 时扫描后删除 |
 | 缓存指向旧结论 | key 含 source/description/model/rules/OCR 版本；`OCR_FORCE` 可强制重扫 |
