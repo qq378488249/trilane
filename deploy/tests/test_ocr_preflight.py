@@ -204,7 +204,7 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertTrue((self.task_root / "task" / "ocr" / "OCR_BRIEF.md").is_file())
         self.assertTrue((self.task_root / "task" / "ocr" / "scan.json").is_file())
 
-    def test_crash_focus_hint_lists_stack_locations(self):
+    def test_crash_focus_hint_lists_files_only(self):
         crash = {
             "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
             "chain": [
@@ -214,15 +214,27 @@ class OcrPreflightTest(unittest.TestCase):
             "harness": {"file": "src/harness.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
         }
         hint = op._crash_focus_hint(crash)
-        self.assertIn("`src/a.c:10` in `copy_alpha`", hint)
-        self.assertIn("`src/b.c:30` in `helper`", hint)
-        self.assertIn("`src/harness.c:20` in `LLVMFuzzerTestOneInput`", hint)
-        # site 在最前，重复位置只出现一次
-        self.assertLess(hint.index("src/a.c:10"), hint.index("src/b.c:30"))
-        self.assertEqual(hint.count("src/a.c:10"), 1)
-        # 只给文件/行/函数，不含原始栈特征
+        self.assertIn("`src/a.c`", hint)
+        self.assertIn("`src/b.c`", hint)
+        self.assertIn("`src/harness.c`", hint)
+        # 只给文件，不给行号和函数名
+        for leak in ("src/a.c:10", "src/b.c:30", "src/harness.c:20",
+                     "copy_alpha", "helper", "LLVMFuzzerTestOneInput"):
+            self.assertNotIn(leak, hint)
+        # 同一文件只出现一次，顺序是 site -> chain -> harness
+        self.assertLess(hint.index("src/a.c"), hint.index("src/b.c"))
+        self.assertEqual(hint.count("src/a.c"), 1)
+        # 不含原始栈特征
         for marker in ("#0 ", "0x", "SUMMARY:", "AddressSanitizer", "DEDUP_TOKEN"):
             self.assertNotIn(marker, hint)
+
+    def test_crash_focus_hint_strips_embedded_line(self):
+        crash = {
+            "site": {"file": "src/kex.c:3347", "line": 3347, "function": "agree"},
+        }
+        hint = op._crash_focus_hint(crash)
+        self.assertIn("`src/kex.c`", hint)
+        self.assertNotIn("3347", hint)
 
     def test_crash_focus_hint_empty_without_context(self):
         self.assertEqual(op._crash_focus_hint(None), "")
@@ -239,14 +251,16 @@ class OcrPreflightTest(unittest.TestCase):
         scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
         background = scan_cmd[scan_cmd.index("-b") + 1]
         self.assertIn("Crash-path focus", background)
-        self.assertIn("src/a.c:10", background)
+        self.assertIn("`src/a.c`", background)
+        self.assertNotIn("src/a.c:10", background)
+        self.assertNotIn("copy_alpha", background)
         # 不收窄：--path 仍然只有 harness 入口，栈上文件不进 --path
         if "--path" in scan_cmd:
             self.assertNotIn("src/a.c", scan_cmd[scan_cmd.index("--path") + 1])
 
     def test_focus_hint_changes_cache_key(self):
         plain, _ = op._cache_key(self.task, "entry")
-        focused, _ = op._cache_key(self.task, "entry", "focus")
+        focused, _ = op._cache_key(self.task, "entry", "files")
         self.assertNotEqual(plain, focused)
 
     def test_match_frame_uses_cited_crash_location(self):
@@ -438,6 +452,7 @@ class OcrPreflightTest(unittest.TestCase):
             self.assertEqual(settings.task_concurrency, 2)
         cli = op.settings_from_args(SimpleNamespace(ocr_task_concurrency=3))
         self.assertEqual(cli.task_concurrency, 3)
+
 
     def test_parse_failure_is_soft(self):
         fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})

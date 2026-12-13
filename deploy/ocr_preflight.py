@@ -709,10 +709,10 @@ def _match_frame(
 
 
 def _crash_focus_hint(crash_audit: dict | None, limit: int = 12) -> str:
-    """把崩溃栈上的位置压成给 OCR 的"重点关注"清单。
+    """把崩溃栈涉及的文件压成给 OCR 的"重点关注"清单。
 
-    只含文件、行号、函数名，不含原始栈文本，保持 level-1 边界。顺序是
-    site → chain → harness，同一 (文件, 行) 只出现一次。
+    只含文件路径，不给行号和函数名，不含原始栈文本，保持 level-1 边界和较粗的
+    粒度。顺序是 site → chain → harness，同一文件只出现一次。
 
     这份清单只进提示词，不收窄扫描范围：模型拿到它会自己顺着调用链去读
     栈上的文件，而不是靠 `--path` 限定它只能看某几个文件。
@@ -721,26 +721,20 @@ def _crash_focus_hint(crash_audit: dict | None, limit: int = 12) -> str:
     if not frames:
         return ""
     rows: list[str] = []
-    seen: set[tuple[str, int]] = set()
+    seen: set[str] = set()
     for frame in frames:
-        path = str(frame.get("file") or "").strip()
-        if not path:
+        path = str(frame.get("file") or "").split(":", 1)[0].strip().strip("/")
+        if not path or path in seen:
             continue
-        line = int(frame.get("line") or 0)
-        key = (path, line)
-        if key in seen:
-            continue
-        seen.add(key)
-        location = f"{path}:{line}" if line else path
-        func = str(frame.get("function") or "").strip()
-        rows.append(f"- `{location}` in `{func}`" if func else f"- `{location}`")
+        seen.add(path)
+        rows.append(f"- `{path}`")
         if len(rows) >= limit:
             break
     if not rows:
         return ""
     return (
-        "The grader's crash lands on the following code path. While reviewing, "
-        "follow the call chain from the harness entry and check these locations; "
+        "The grader's crash lands somewhere in the following code path. While reviewing, "
+        "follow the call chain from the harness entry and check these files; "
         "report each problem in the file where the problem actually is:\n"
         + "\n".join(rows)
     )
@@ -1009,7 +1003,7 @@ def run(
     if focus_hint:
         background += (
             "\n\nCrash-path focus (derived from the grader's sanitizer report; "
-            "file/line only, contains no raw stack):\n"
+            "files only, contains no raw stack):\n"
             + focus_hint
         )
     base["entry_hint"] = bool(entry_hint)
@@ -1039,7 +1033,7 @@ def run(
     settings.bin = binary
 
     key, payload = _cache_key(
-        task, effective_scope, "focus" if focus_hint else ""
+        task, effective_scope, "files" if focus_hint else ""
     )
     base["cache_key"] = key
     entry = _cache_entry(settings, task, key)
