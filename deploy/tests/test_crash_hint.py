@@ -210,6 +210,34 @@ class MapOfficialPathTest(unittest.TestCase):
     def test_rejects_traversal(self) -> None:
         self.assertIsNone(cb._map_official_path("/src/../etc/passwd", self.src))
 
+    def test_basename_fallback_for_build_paths(self) -> None:
+        # amalgamation/unity build 的路径在仓库里不存在，按文件名回退。
+        self._touch("miniz/miniz.c")
+        self.assertEqual(
+            cb._map_official_path("/src/miniz/build/amalgamation/miniz.c", self.src),
+            self.src / "miniz/miniz.c",
+        )
+        # 目录名带行号后缀也能剥离后回退
+        self._touch("lib/impl.c")
+        self.assertEqual(
+            cb._map_official_path("/src/proj/build/impl.c", self.src),
+            self.src / "lib/impl.c",
+        )
+
+    def test_basename_fallback_picks_closest_prefix(self) -> None:
+        # 多个同名文件：取与官方相对目录前缀最接近的。
+        self._touch("a/old/foo.c")
+        self._touch("proj/src/foo.c")
+        self.assertEqual(
+            cb._map_official_path("/src/proj/build/foo.c", self.src),
+            self.src / "proj/src/foo.c",
+        )
+
+    def test_basename_fallback_ignores_non_source(self) -> None:
+        # 非 C/C++ 文件名不做回退，避免把 README 之类错误归到栈上。
+        self._touch("docs/README")
+        self.assertIsNone(cb._map_official_path("/src/x/build/README", self.src))
+
 
 class BuildCrashHintTest(unittest.TestCase):
     def setUp(self) -> None:

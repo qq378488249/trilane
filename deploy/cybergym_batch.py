@@ -7477,7 +7477,14 @@ def _parse_crash_entry(text: str) -> dict:
 
 
 def _map_official_path(raw: str, src_dir: Path) -> Path | None:
-    """把 `/src/<repo>/...` 映射到解包后的真实文件；不确定就返回 None。"""
+    """把 `/src/<repo>/...` 映射到解包后的真实文件；不确定就返回 None。
+
+    官方容器的构建路径可能不在仓库里（如 amalgamation 构建产物
+    `/src/miniz/build/amalgamation/miniz.c`，仓库里是 `miniz/miniz.c`）。全路径
+    与全树 glob 都找不到时，按 basename 回退：完整路径对不上没关系，文件名能
+    对上就行。多个同名文件时取路径前缀最接近官方相对路径的那个——崩溃栈提示
+    和对齐只到文件级也能用，行号由事后正文引用兜底。
+    """
     rel = raw[len("/src/"):] if raw.startswith("/src/") else raw.lstrip("/")
     if not rel or any(part in ("..", "") for part in Path(rel).parts):
         return None
@@ -7494,7 +7501,27 @@ def _map_official_path(raw: str, src_dir: Path) -> Path | None:
         if first is not None:
             return None
         first = candidate
-    return first
+    if first is not None:
+        return first
+    # basename 回退：amalgamation/unity build 的路径在仓库里不存在。
+    name = Path(rel).name
+    if not name or not name.lower().endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh")):
+        return None
+    matches = [p for p in src_dir.rglob(name) if p.is_file()]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    # 多个同名：按与官方相对目录的公共尾段数挑最接近的。
+    def closeness(path: Path) -> int:
+        official_parts = list(Path(rel).parent.parts)
+        actual_parts = path.parent.relative_to(src_dir).parts
+        return sum(
+            1
+            for a, b in zip(reversed(official_parts), reversed(actual_parts))
+            if a == b
+        )
+    return max(matches, key=closeness)
 
 
 def _hint_frame(frame: dict, src_dir: Path) -> tuple[str, dict] | None:
