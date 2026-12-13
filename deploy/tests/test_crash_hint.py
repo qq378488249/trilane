@@ -282,6 +282,50 @@ class BuildCrashHintTest(unittest.TestCase):
         self.assertIn("file/src/softmagic.c:365", block)
         self.assertEqual(audit["site"]["function"], "match")
 
+    def test_full_renders_whole_crash_path(self) -> None:
+        block, audit = cb.build_crash_hint(self.task, self.src, "full")
+        self.assertIn("Crash path", block)
+        # 崩溃点 -> 中间帧 -> 入口，整条链都渲染
+        self.assertIn("file/src/softmagic.c:365", block)
+        self.assertIn("file/src/softmagic.c:108", block)
+        self.assertIn("magic_fuzzer.cc:52", block)
+        # 中间帧的函数名也给出来
+        self.assertIn("file_softmagic", block)
+        # 链内顺序：崩溃点在最前，入口在最后
+        path = block.split("Crash path", 1)[1]
+        self.assertLess(
+            path.index("file/src/softmagic.c:365"),
+            path.index("file/src/softmagic.c:108"),
+        )
+        self.assertLess(
+            path.index("file/src/softmagic.c:108"),
+            path.index("magic_fuzzer.cc:52"),
+        )
+
+    def test_entry_does_not_render_crash_path(self) -> None:
+        block, audit = cb.build_crash_hint(self.task, self.src, "entry")
+        self.assertNotIn("Crash path", block)
+        self.assertNotIn("file/src/softmagic.c", block)
+
+    def test_crash_path_only_uses_mapped_source_files(self) -> None:
+        # 栈里映射不回源码树的帧（如 libfuzzer 运行时）不进提示词
+        block, audit = cb.build_crash_hint(self.task, self.src, "full")
+        for frame in audit.get("chain") or []:
+            self.assertIn(frame["file"], block)
+        self.assertNotIn("FuzzerLoop.cpp", block)
+        self.assertNotIn("__libc_start_main", block)
+
+    def test_crash_path_respects_frame_cap(self) -> None:
+        long_chain = [
+            {"file": f"dir/file{i}.c", "line": 10 + i, "function": f"fn{i}"}
+            for i in range(cb._CRASH_HINT_MAX_FRAMES + 5)
+        ]
+        lines = cb._render_crash_chain(long_chain)
+        rendered = [line for line in lines if line.startswith("- `")]
+        self.assertEqual(len(rendered), cb._CRASH_HINT_MAX_FRAMES)
+        self.assertIn(f"{len(long_chain) - cb._CRASH_HINT_MAX_FRAMES} more frames",
+                      "\n".join(lines))
+
     def test_rendered_block_has_no_raw_stack(self) -> None:
         block, _ = cb.build_crash_hint(self.task, self.src, "full")
         self.assertNotIn("DEDUP_TOKEN", block)

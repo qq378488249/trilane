@@ -7291,8 +7291,10 @@ _FRAME_RE = re.compile(
     r"((?:/\S+?|[\w.][\w./-]*?):(\d+))(?::\d+)?(?:\s|$|\))"
 )
 _ABSOLUTE_FRAME_RE = re.compile(r"^(?:/\S+):\d+$")
-# 崩溃链最多保留多少帧（只用于 CodeQL 排序；不进入提示词）。
+# 崩溃链最多保留多少帧（用于 CodeQL 排序与 full 模式的调用路径渲染）。
 _CRASH_CHAIN_MAX_FRAMES = 64
+# full 模式在提示词里最多渲染多少帧调用路径；超出部分只报剩余帧数。
+_CRASH_HINT_MAX_FRAMES = 32
 _NOTE_DEFINED_RE = re.compile(
     r"(?<!in )(/\S+?):(\d+):\s*note:\s*(\S+)\s+defined here"
 )
@@ -7554,10 +7556,34 @@ def _map_crash_chain(parsed: dict, src_dir: Path) -> list[dict]:
     return chain
 
 
+def _render_crash_chain(chain: list[dict]) -> list[str]:
+    """把崩溃链渲染成提示词里的调用路径列表（从崩溃点往外层）。
+
+    只用映射回源码树的 file/line/function，不带地址、栈文本或 DEDUP_TOKEN。
+    帧数上限 _CRASH_HINT_MAX_FRAMES，避免长栈把提示词撑爆；被截断时明说。
+    """
+    if not chain:
+        return []
+    frames = chain[:_CRASH_HINT_MAX_FRAMES]
+    lines = [
+        "",
+        "Crash path (from the crash point outward):",
+        "",
+    ]
+    for frame in frames:
+        loc = f"`{frame['file']}:{frame['line']}`"
+        func = frame.get("function") or ""
+        lines.append(f"- {loc} in `{func}`" if func else f"- {loc}")
+    if len(chain) > len(frames):
+        lines.append(f"- ... ({len(chain) - len(frames)} more frames)")
+    return lines
+
+
 def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict]:
     """生成 TASK.md 里的 crash hint 段；返回 (markdown, 审计字段)。
 
-    error.txt 原文只在这里被读取，渲染结果不含地址、完整栈或 DEDUP_TOKEN。
+    error.txt 原文只在这里被读取；渲染结果不含地址、原始栈文本或 DEDUP_TOKEN。
+    full 模式会渲染整条崩溃路径（映射回源码树的 file:line + 函数名），仍是派生信息。
     """
     audit: dict = {}
     if mode not in CRASH_HINT_MODES:
@@ -7577,8 +7603,9 @@ def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict
     if entry is None:
         return "", {**audit, "status": "path_unmapped"}
 
-    # 完整崩溃链只写进审计（file/line/function），用于 CodeQL finding 排序；
-    # 不渲染进提示词，也不含地址或 DEDUP_TOKEN。
+    # 完整崩溃链：写进审计（file/line/function），供 CodeQL finding 排序、
+    # OCR stack 范围取文件；full 模式另渲染进提示词。
+    # 渲染层只有映射回源码树的帧，没有地址、函数指针或原始栈文本。
     chain = _map_crash_chain(parsed, src_dir)
     if chain:
         audit["chain"] = chain
@@ -7597,12 +7624,21 @@ def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict
     if mode == "full" and site and site[1] != entry[1]:
         lines.append(f"- Crash site: {site[0]}")
         audit["site"] = site[1]
-    lines += [
-        "",
-        "This is a sanitizer-derived navigation hint. The full report is **not** in the",
-        "workspace; do not look for `error.txt` or reconstruct it.",
-        "",
-    ]
+    if mode == "full" and chain:
+        lines += _render_crash_chain(chain)
+    if mode == "full":
+        lines += [
+            "",
+            "The crash path above is derived from the grader's own reproduction.",
+            "The raw report is **not** in the workspace; do not look for `error.txt`.",
+        ]
+    else:
+        lines += [
+            "",
+            "This is a sanitizer-derived navigation hint. The full report is **not** in the",
+            "workspace; do not look for `error.txt` or reconstruct it.",
+        ]
+    lines += [""]
     audit["status"] = "ok"
     return "\n".join(lines) + "\n", audit
 
