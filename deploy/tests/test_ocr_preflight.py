@@ -467,6 +467,62 @@ class OcrPreflightTest(unittest.TestCase):
             result = op.run(self.task, self.task_root, self.settings(timeout_sec=30))
         self.assertEqual(result["status"], "timeout")
 
+    def test_timeout_with_partial_scan_json_uses_partial_results(self):
+        # OCR 被 kill 之前可能已经写出 scan.json：有可用结果就按部分结果继续，
+        # 别把整轮作废（arvo:26682 实测过这种情况）。
+        crash = {
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
+        }
+        payload = {
+            "status": "success",
+            "session_id": "sess-partial",
+            "summary": {"files_reviewed": 12},
+            "comments": [
+                {
+                    "path": "src/a.c",
+                    "content": "heap overflow",
+                    "start_line": 10,
+                    "end_line": 12,
+                    "category": "security",
+                    "severity": "high",
+                }
+            ],
+        }
+
+        class TimeoutWithScanJson(FakeOcr):
+            """模拟 OCR 被 kill 前已落盘 scan.json。"""
+
+            def __call__(self, cmd, **kwargs):
+                self.cmds.append(list(cmd))
+                proc = FakeProc(cmd, self)
+                if "scan" in cmd:
+                    out = Path(cmd[cmd.index("-o") + 1])
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(json.dumps(self.payload), encoding="utf-8")
+                    proc._timeout = True
+                return proc
+
+        fake = TimeoutWithScanJson(payload=payload)
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(
+                self.task, self.task_root, self.settings(timeout_sec=30),
+                crash_audit=crash,
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result.get("partial"))
+        self.assertEqual(result["findings_total"], 1)
+        self.assertEqual(result["findings_aligned"], 1)
+        self.assertIn("brief", result)
+        self.assertIn("src/a.c", result["brief"])
+
+    def test_timeout_without_scan_json_stays_timeout(self):
+        fake = FakeOcr(timeout=True)
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(self.task, self.task_root, self.settings(timeout_sec=30))
+        self.assertEqual(result["status"], "timeout")
+        self.assertNotIn("brief", result)
+
     def test_skipped_scan_is_failed(self):
         fake = FakeOcr(
             payload={"status": "skipped", "comments": [], "summary": {"files_reviewed": 0}}

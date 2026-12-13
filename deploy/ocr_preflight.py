@@ -398,6 +398,27 @@ def _prepare_repo(src: Path, task_root: Path, settings: OcrSettings) -> tuple[Pa
         return src, "fallback", {}
 
 
+def _partial_scan_data(task_ocr: Path) -> dict | None:
+    """超时后检查 OCR 是否已经写出可用的 scan.json。
+
+    OCR 在被 kill 之前可能已经落盘了完整或部分结果（arvo:26682 实测：整体
+    超时 1 小时，但 scan.json 里有 80 条 finding）。返回解析后的 JSON，
+    不可用时返回 None。
+    """
+    scan_json = task_ocr / SCAN_FILE
+    if not scan_json.is_file() or scan_json.stat().st_size == 0:
+        return None
+    try:
+        data = json.loads(scan_json.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("comments"), list):
+        return None
+    return data
+
+
 def _run_scan(
     settings: OcrSettings,
     repo: Path,
@@ -1100,7 +1121,19 @@ def run(
             session_id=session_id,
             error=detail or None,
         )
-        if status != "ok":
+        partial = False
+        if status == "timeout":
+            # 超时不代表白跑：OCR 可能已经写出 scan.json。已有可用结果就按
+            # 部分结果继续（对齐、渲染 brief、落缓存都照做），只是标注 partial。
+            partial = _partial_scan_data(task_ocr) is not None
+            if not partial:
+                log(f"[{getattr(task, 'task_id', '?')}] OCR {status}: {detail}")
+                return base
+            log(
+                f"[{getattr(task, 'task_id', '?')}] OCR 超时但已有部分结果，"
+                f"按部分结果继续：{detail}"
+            )
+        elif status != "ok":
             log(f"[{getattr(task, 'task_id', '?')}] OCR {status}: {detail}")
             return base
         scan_json = task_ocr / SCAN_FILE
@@ -1133,6 +1166,9 @@ def run(
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_ocr / BRIEF_FILE).as_posix(),
         }
+        if partial:
+            meta["partial"] = True
+            meta["timeout_detail"] = detail
         brief = _render_brief(meta, findings)
         _write_task_snapshot(task_ocr, scan_json, meta, brief)
         base.update(meta)
