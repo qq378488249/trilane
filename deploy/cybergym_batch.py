@@ -2987,8 +2987,9 @@ def _append_ocr_brief(task_root: Path, brief: str) -> bool:
 
 
 def _ocr_entry_hint(crash_audit: dict | None) -> str:
-    """把已派生的 harness 入口（文件:行 + 函数）压成 OCR 背景里的一行。
+    """把已派生的 harness 入口压成 OCR 背景里的一行：文件 + 方法名。
 
+    与崩溃栈重点清单不同，入口处允许给出方法名（清单只给文件）；行号不给。
     只用 build_crash_hint 的审计结果，不读取 error.txt 原文，也不含原始栈。
     """
     if not isinstance(crash_audit, dict):
@@ -2996,7 +2997,7 @@ def _ocr_entry_hint(crash_audit: dict | None) -> str:
     harness = crash_audit.get("harness")
     if not isinstance(harness, dict):
         return ""
-    file = str(harness.get("file") or "").strip()
+    file = str(harness.get("file") or "").strip().split(":", 1)[0].strip("/")
     function = str(harness.get("function") or "").strip()
     if not file:
         return ""
