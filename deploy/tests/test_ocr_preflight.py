@@ -620,8 +620,9 @@ class OcrPreflightTest(unittest.TestCase):
             )
         self.assertEqual(result["status"], "ok")
         background = fake.cmds[-1][fake.cmds[-1].index("-b") + 1]
-        self.assertIn("src/a.c:38", background)
-        self.assertIn("LLVMFuzzerTestOneInput", background)
+        # harness 入口给文件 + 方法名（不给行号）；崩溃栈清单只给文件。
+        self.assertIn("Harness entry: `src/a.c` in `LLVMFuzzerTestOneInput`", background)
+        self.assertNotIn("src/a.c:38", background)
 
     def test_run_safe_injects_brief(self):
         fake_bin = self.root / "fake-ocr-safe"
