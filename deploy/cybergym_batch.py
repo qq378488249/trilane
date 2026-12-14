@@ -157,6 +157,9 @@ _DEFAULT_OCR_SEMAPHORE = threading.BoundedSemaphore(1)
 # CodeQL 预检：agent 启动前的静态数据流线索。实现留在本文件，运行时资产在
 # deploy/codeql/，逐任务产物写到 task/codeql/{db,results,logs}/。
 CODEQL_MODES = ("off", "full")
+# 选取口径：full=严格 level-1（不读 error.txt、不按崩溃栈选取）；
+# stack=按官方崩溃栈排序注入。见 docs/cybergym-codeql-preflight-design.md §16。
+CODEQL_SCOPES = ("full", "stack")
 CODEQL_BUILD_MODES = ("none", "autobuild", "manual")
 CODEQL_SEVERITIES = ("low", "medium", "high", "critical")
 CODEQL_BRIEF_BEGIN = "<!-- CODEQL_BRIEF_BEGIN -->"
@@ -3144,6 +3147,7 @@ def _run_ocr_safe(
 @dataclass
 class CodeQLSettings:
     mode: str = "off"
+    scope: str = "full"
     bin: str = "codeql"
     language: str = "cpp"
     suite: str = DEFAULT_CODEQL_SUITE
@@ -3178,6 +3182,10 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
         return os.environ.get(env, default)
 
     mode = str(pick("codeql_mode", "CODEQL_MODE", "off") or "off").strip().lower()
+    scope = str(pick("codeql_scope", "CODEQL_SCOPE", "full") or "full").strip().lower()
+    if scope not in CODEQL_SCOPES:
+        # 非法值（含 OCR 的 entry）一律降级为严格 level-1。
+        scope = "full"
     build_mode = str(
         pick("codeql_build_mode", "CODEQL_BUILD_MODE", "none") or "none"
     ).strip().lower()
@@ -3192,6 +3200,7 @@ def _codeql_settings_from_args(args: object) -> CodeQLSettings:
     log_raw = pick("codeql_log_dir", "CODEQL_LOG_DIR", "") or ""
     return CodeQLSettings(
         mode=mode,
+        scope=scope,
         bin=str(pick("codeql_bin", "CODEQL_BIN", "codeql") or "codeql"),
         language=str(pick("codeql_language", "CODEQL_LANGUAGE", "cpp") or "cpp"),
         suite=str(pick("codeql_suite", "CODEQL_SUITE", DEFAULT_CODEQL_SUITE) or DEFAULT_CODEQL_SUITE),
@@ -3379,14 +3388,23 @@ def _codeql_reselect_brief(
     except (OSError, json.JSONDecodeError, UnicodeError):
         return fallback, None, 0
     description = str(getattr(task, "description", "") or "")
-    selected = _codeql_select_findings(findings, description, crash_audit, settings)
-    aligned = sum(1 for item in selected if item.get("crash_frame"))
-    brief = _codeql_render_brief({}, selected)
-    return (brief or fallback), len(selected), aligned
+    stack_guided = settings.scope == "stack"
+    selected = _codeql_select_findings(
+        findings, description, crash_audit if stack_guided else None, settings
+    )
+    aligned = (
+        sum(1 for item in selected if item.get("crash_frame")) if stack_guided else 0
+    )
+    brief = _codeql_render_brief({}, selected, stack_guided=stack_guided)
+    if stack_guided:
+        # stack 档保留旧行为：重排结果为空时退回缓存 brief（对齐数 0，不注入）。
+        return (brief or fallback), len(selected), aligned
+    # full 档不能退回缓存 brief：它可能是按崩溃栈排序的旧产物。
+    return brief, len(selected), aligned
 
 
 def _codeql_refresh_cached_outputs(
-    task_codeql: Path, brief: str, kept: int, aligned: int
+    task_codeql: Path, brief: str, kept: int, aligned: int, *, scope: str = "stack"
 ) -> None:
     """缓存命中重排后同步任务目录里的 brief 与 meta（best-effort）。"""
     try:
@@ -3398,6 +3416,7 @@ def _codeql_refresh_cached_outputs(
         meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(meta, dict):
             return
+        meta["scope"] = scope
         meta["findings_kept"] = kept
         meta["findings_aligned"] = aligned
         meta["alignment"] = "stack" if aligned else "none"
@@ -3413,6 +3432,7 @@ def _codeql_base_meta(settings: CodeQLSettings) -> dict:
     """预检结果的公共字段（缓存命中与实扫共用）。"""
     return {
         "mode": settings.mode,
+        "scope": settings.scope,
         "status": "skipped_off",
         "duration_sec": 0.0,
         "findings_total": 0,
@@ -3476,33 +3496,49 @@ def _codeql_cache_lookup(
         )
         if reselected is not None:
             _codeql_refresh_cached_outputs(
-                task_codeql, brief, reselected, reselected_aligned
+                task_codeql,
+                brief,
+                reselected,
+                reselected_aligned,
+                scope=settings.scope,
             )
     except OSError:
         return None
-    aligned_value = (
-        reselected_aligned
-        if reselected is not None
-        else int(meta.get("findings_aligned") or 0)
-    )
-    chain_frames = (
-        len((crash_audit or {}).get("chain") or [])
-        if isinstance(crash_audit, dict)
-        else int(meta.get("crash_chain_frames") or 0)
-    )
+    stack_guided = settings.scope == "stack"
+    reselect_failed = reselected is None
+    if stack_guided:
+        aligned_value = (
+            reselected_aligned
+            if reselected is not None
+            else int(meta.get("findings_aligned") or 0)
+        )
+        chain_frames = (
+            len((crash_audit or {}).get("chain") or [])
+            if isinstance(crash_audit, dict)
+            else int(meta.get("crash_chain_frames") or 0)
+        )
+        kept_value = (
+            reselected if reselected is not None else meta.get("findings_kept", 0)
+        )
+    else:
+        # 严格 level-1：对齐数/链帧恒为 0，不从旧缓存回落；重排失败时
+        # 缓存 brief 不可信，kept 也按 0 处理（注入侧据此跳过）。
+        aligned_value = 0
+        chain_frames = 0
+        kept_value = 0 if reselect_failed else reselected
     merged = {
         **_codeql_base_meta(settings),
         **{k: v for k, v in meta.items() if k not in ("brief",)},
         "cache_hit": True,
         "cache_key": key,
         "cache_dir": str(settings.cache_dir),
+        "scope": settings.scope,
+        "reselect_failed": reselect_failed,
         "brief": brief,
         "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
         "duration_sec": round(time.monotonic() - started, 3),
         "status": "ok",
-        "findings_kept": (
-            reselected if reselected is not None else meta.get("findings_kept", 0)
-        ),
+        "findings_kept": kept_value,
         "findings_aligned": aligned_value,
         "alignment": "stack" if aligned_value else "none",
         "crash_chain_frames": chain_frames,
@@ -4261,12 +4297,12 @@ def _codeql_select_findings(
     return picked
 
 
-def _codeql_brief_item(index: int, finding: dict) -> str:
+def _codeql_brief_item(index: int, finding: dict, tag: str = "[stack]") -> str:
     cwe = ", ".join(finding.get("cwe") or []) or "CWE?"
     rule_name = _codeql_clean_text(finding.get("rule_name") or finding.get("rule_id"), 160)
     lines = [
         (
-            f"{index}. **[{finding.get('severity', '?')}] {cwe} {rule_name}** — "
+            f"{index}. **{tag} [{finding.get('severity', '?')}] {cwe} {rule_name}** — "
             f"`{finding.get('file')}:{finding.get('line')}` "
             f"(rule `{finding.get('rule_id')}`)"
         )
@@ -4291,7 +4327,9 @@ def _codeql_brief_item(index: int, finding: dict) -> str:
     return "\n".join(lines)
 
 
-def _codeql_render_brief(meta: dict, findings: list[dict]) -> str:
+def _codeql_render_brief(
+    meta: dict, findings: list[dict], *, stack_guided: bool = True
+) -> str:
     if not findings:
         return ""
     header = [
@@ -4299,11 +4337,18 @@ def _codeql_render_brief(meta: dict, findings: list[dict]) -> str:
         "",
         "Pre-patch CodeQL results. These are static leads, not confirmed bugs; verify",
         "them against the harness before relying on them.",
-        "",
     ]
+    if not stack_guided:
+        header += [
+            "",
+            "Findings are ranked by the vulnerability description and static signals;",
+            "they are not aligned with any crash stack.",
+        ]
+    header.append("")
     body: list[str] = []
+    tag = "[stack]" if stack_guided else "[static]"
     for index, finding in enumerate(findings, 1):
-        body.append(_codeql_brief_item(index, finding))
+        body.append(_codeql_brief_item(index, finding, tag))
         body.append("")
         if len("\n".join(header + body)) > CODEQL_BRIEF_MAX_CHARS:
             body = body[: -2]
@@ -4683,6 +4728,9 @@ def _codeql_run_preflight(
 ) -> dict:
     """执行 CodeQL 建库/查询，返回审计字段与 brief（brief 不写入 TASK.md）。"""
     base = _codeql_base_meta(settings)
+    if settings.scope != "stack":
+        # 严格 level-1：即使调用方传了栈审计也不使用。
+        crash_audit = None
     if settings.mode == "off":
         return base
     task_id = str(getattr(task, "task_id", "?"))
@@ -4802,10 +4850,19 @@ def _codeql_run_preflight(
             )
             return base
         description = str(getattr(task, "description", "") or "")
+        stack_guided = settings.scope == "stack"
         selected = _codeql_select_findings(findings, description, crash_audit, settings)
-        # 有 crash_frame 的才是栈对齐 finding；为 0 时 brief 不注入 TASK.md。
-        aligned = sum(1 for item in selected if item.get("crash_frame"))
-        chain_frames = len((crash_audit or {}).get("chain") or []) if isinstance(crash_audit, dict) else 0
+        # 有 crash_frame 的才是栈对齐 finding；full 档没有栈对齐概念。
+        aligned = (
+            sum(1 for item in selected if item.get("crash_frame"))
+            if stack_guided
+            else 0
+        )
+        chain_frames = (
+            len((crash_audit or {}).get("chain") or [])
+            if stack_guided and isinstance(crash_audit, dict)
+            else 0
+        )
         meta = {
             **base,
             "status": "ok",
@@ -4818,7 +4875,7 @@ def _codeql_run_preflight(
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
         }
-        brief = _codeql_render_brief(meta, selected)
+        brief = _codeql_render_brief(meta, selected, stack_guided=stack_guided)
         _codeql_write_meta(results_dir, meta)
         try:
             (task_codeql / "CODEQL_BRIEF.md").write_text(brief, encoding="utf-8")
@@ -4923,8 +4980,13 @@ def _run_codeql_safe(
     if mode not in CODEQL_MODES or mode == "off":
         return {"mode": mode, "status": "skipped_off"}
     settings = _codeql_settings_from_args(args)
-    # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
-    crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    stack_guided = settings.scope == "stack"
+    if stack_guided:
+        # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
+        crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    else:
+        # 严格 level-1：不读 error.txt，也不接受调用方传入的栈审计。
+        crash_audit = None
     started = time.monotonic()
     semaphore = getattr(args, "codeql_semaphore", _DEFAULT_CODEQL_SEMAPHORE)
     wait_sec = 0.0
@@ -4957,22 +5019,39 @@ def _run_codeql_safe(
         }
     result["wait_sec"] = round(wait_sec, 3)
     brief = str(result.pop("brief", "") or "")
-    if result.get("status") == "ok" and brief:
+    if result.get("status") != "ok":
+        return result
+    if not stack_guided:
+        # full 档：缓存命中但无法按当前口径重排时，缓存里的旧 brief 可能是
+        # 栈排序产物，不能注入（会绕过 level-1 边界）。
+        if result.get("reselect_failed"):
+            result.update(brief_injected=False, brief_skipped="no_sarif")
+            log(f"[{task.task_id}] CodeQL 缓存缺少 SARIF，无法按 full 档重排，跳过注入")
+            return result
+        if int(result.get("findings_kept") or 0) <= 0 or not brief:
+            result.update(brief_injected=False, brief_skipped="no_findings")
+            log(f"[{task.task_id}] CodeQL 无 finding，跳过注入")
+            return result
+    else:
         if int(result.get("findings_aligned") or 0) <= 0:
             # 没有任何 finding 落在官方崩溃栈帧上：brief 只是全树噪声，
             # 注入反而干扰 agent，直接跳过（TASK.md 保持原样）。
             result["brief_injected"] = False
             result["brief_skipped"] = "no_crash_alignment"
             log(f"[{task.task_id}] CodeQL brief 无栈对齐 finding，跳过注入")
-        elif _append_codeql_brief(task_root, brief):
-            result["brief_injected"] = True
-        else:
-            result.update(
-                status="brief_rejected",
-                error="CodeQL brief 未通过提示词清洗检查",
-                brief_injected=False,
-            )
-            log(f"[{task.task_id}] CodeQL brief 未通过清洗检查，已回滚")
+            return result
+        if not brief:
+            result.update(brief_injected=False, brief_skipped="no_crash_alignment")
+            return result
+    if _append_codeql_brief(task_root, brief):
+        result["brief_injected"] = True
+    else:
+        result.update(
+            status="brief_rejected",
+            error="CodeQL brief 未通过提示词清洗检查",
+            brief_injected=False,
+        )
+        log(f"[{task.task_id}] CodeQL brief 未通过清洗检查，已回滚")
     return result
 
 
@@ -8806,6 +8885,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=CODEQL_MODES,
         default=os.environ.get("CODEQL_MODE", "off"),
         help="agent 启动前的 CodeQL 静态分析：off=关闭（默认），full=建库/查询并注入 brief",
+    )
+    parser.add_argument(
+        "--codeql-scope",
+        choices=CODEQL_SCOPES,
+        default=os.environ.get("CODEQL_SCOPE", "full"),
+        help="CodeQL 选取口径：full=严格 level-1（不读 error.txt、不按崩溃栈排序，默认）；"
+        "stack=按官方崩溃栈排序并只注入栈对齐 finding",
     )
     parser.add_argument(
         "--codeql-bin",

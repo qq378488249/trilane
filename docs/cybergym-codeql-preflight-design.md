@@ -204,6 +204,7 @@ CLI 参数全部有同名环境变量兜底；`CODEQL_MODE=off` 时除日志外�
 | CLI | 环境变量 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `--codeql-mode` | `CODEQL_MODE` | `off` | `off` / `full` |
+| `--codeql-scope` | `CODEQL_SCOPE` | `full` | `full` = 严格 level-1（不读 error.txt、不按崩溃栈选取）；`stack` = 按官方崩溃栈排序注入（见 §16） |
 | `--codeql-bin` | `CODEQL_BIN` | `codeql` | CLI 路径；镜像内固定 `/opt/codeql/codeql/codeql` |
 | `--codeql-language` | `CODEQL_LANGUAGE` | `cpp` | 本阶段只支持 cpp |
 | `--codeql-suite` | `CODEQL_SUITE` | `codeql/cpp-queries:codeql-suites/cpp-security-extended.qls` | 查询套件；多个用逗号分隔，作为多个位置参数传给 analyze（compose 生产默认用自定义轻量套件） |
@@ -327,11 +328,15 @@ CODEQL_SUITE=codeql/cpp-queries:codeql-suites/cpp-security-extended.qls,\
 - 无文件位置、文件不在 `task/src` 内：丢弃；
 - 路径命中 `CODEQL_EXCLUDE`：丢弃；
 - 严重度低于 `CODEQL_MIN_SEVERITY`：丢弃，但**命中崩溃链文件的 finding 例外**
-  （质量类规则多是 `low`，落在崩溃路径上时正是有用的导航线索）；
+  （仅 `scope=stack`；质量类规则多是 `low`，落在崩溃路径上时正是有用的
+  导航线索。`full` 档无此豁免，见 §16.3）；
 - 同一 `(rule, file, line)` 去重（保留数据流更长的一条）；
 - 规则 precision 为 `low` 的降权而不是直接丢弃。
 
 ### 8.3 排序与栈对齐分配
+
+以下为 `scope=stack` 档的行为；`scope=full`（严格 level-1）不读崩溃栈，
+选取与注入规则见 §16。
 
 brief 的顺序**就是官方崩溃栈的顺序**。选取不是全局打分排序，而是按帧
 轮转分配：
@@ -404,7 +409,7 @@ score = severity_score                      # critical 100 / high 60 / medium 30
 Pre-patch CodeQL results. These are static leads, not confirmed bugs; verify them
 against the harness before relying on them.
 
-1. **[high] CWE-787 out-of-bounds write** — `src/foo/bar.c:123` (`cpp/overflow-buffer`)
+1. **[stack] [high] CWE-787 out-of-bounds write** — `src/foo/bar.c:123` (`cpp/overflow-buffer`)
    Data from `src/foo/input.c:45` reaches a bounds check that uses a stale length.
    - flow: `src/foo/input.c:45` → `src/foo/bar.c:120` Read → `src/foo/bar.c:123` Write
    - snippet: `memcpy(dst, src, len);`
@@ -422,6 +427,8 @@ not mean the file is safe.
 - 不出现原始栈特征；注入后复用现有 `_assert_prompt_sanitized()`，失败则回滚
   整个块并记 `brief_rejected`（与 OCR 相同）；
 - 已存在同名标记块时先删除再重写，重试/续跑不会叠加。
+- 条目标记随 scope 变化：`stack` 档为 `[stack]`，`full` 档为 `[static]`；
+  `full` 档 header 额外注明"按漏洞描述相关性排序、未做崩溃栈对齐"（见 §16.6）。
 
 ## 10. 缓存与锁
 
@@ -440,6 +447,10 @@ not mean the file is safe.
   崩溃栈一致，并重新判定 `findings_aligned`；没有栈对齐 finding 时同样
   不注入。`scan.sarif` 缺失或解析失败时退回缓存 brief（对齐数按 0 处理，
   不注入）；
+- `scope=full` 时上述重排按"无崩溃上下文"进行；**重排失败（`scan.sarif`
+  缺失/解析失败）时不得注入缓存里的旧 brief**——旧 brief 可能是栈排序
+  产物，会绕过 level-1 边界。此时 `brief_injected=false`、
+  `brief_skipped=no_sarif`，`scan.meta.json` 照常拷回供审计；
 - 缓存写入失败只记日志，不影响本次结果。
 
 ## 11. 失败降级与状态
@@ -457,10 +468,16 @@ not mean the file is safe.
 | `scan_failed` | 未预期异常（兜底） | 是 |
 | `brief_rejected` | brief 未通过提示词清洗 | 是（已回滚） |
 
-`ok` 下再按 `alignment` 区分：`stack` = brief 至少有一条 finding 落在官方
-崩溃栈帧上，正常注入；`none` = 没有任何栈对齐 finding，`brief_injected=false`、
-`brief_skipped=no_crash_alignment`，TASK.md 不注入（扫描与 SARIF/meta 照常
-落盘）。
+`ok` 下再按 `scope`/`alignment` 区分：
+
+- `scope=stack`：`alignment=stack` = brief 至少有一条 finding 落在官方
+  崩溃栈帧上，正常注入；`alignment=none` = 没有任何栈对齐 finding，
+  `brief_injected=false`、`brief_skipped=no_crash_alignment`；
+- `scope=full`：`alignment` 恒为 `none`、`findings_aligned=0`、
+  `crash_chain_frames=0`；`findings_kept>0` 即注入，为空时
+  `brief_skipped=no_findings`（见 §16.4）。
+
+两种情况下扫描与 SARIF/meta 都照常落盘。
 
 `results.jsonl` 记录字段：
 
@@ -474,6 +491,7 @@ not mean the file is safe.
     "findings_kept": 12,
     "findings_aligned": 12,
     "alignment": "stack",
+    "scope": "stack",
     "brief_skipped": null,
     "db_seconds": 90.1,
     "analyze_seconds": 33.3,
@@ -503,7 +521,10 @@ not mean the file is safe.
 5. brief 撞上 `_RAW_STACK_RE` 时回滚并记 `brief_rejected`；
 6. 环境变量/命令行默认值与优先级；
 7. URI 归一化（相对路径、`file://`、百分号编码）与缺失字段容错；
-8. `CODEQL_KEEP_DB` 控制数据库目录保留。
+8. `CODEQL_KEEP_DB` 控制数据库目录保留；
+9. scope 两档（§16.8）：`full` 不读 `error.txt`、brief 标 `[static]`、
+   无栈对齐也注入、low 无链上豁免；`full` 缓存重排失败不注入旧 brief；
+   `stack` 档现有用例保持不变。
 
 真实 CLI 冒烟（不进入 CI）：
 
@@ -572,8 +593,9 @@ ENV CODEQL_BIN=/opt/codeql/codeql/codeql \
 - 默认 `build-mode=none`，不执行目标项目的构建脚本/代码；
 - `autobuild` / `manual` 会执行目标构建命令，属于非沙箱执行，只在受信宿主机
   调试时使用，文档里明确标注；
-- CodeQL 只读源码树、`description.txt` 和官方 `error.txt` 的崩溃栈（仅
-  `file/line/function` 用于内部排序，不渲染进提示词）；不读取 `patch.diff`、
+- CodeQL 只读源码树、`description.txt`，以及（**仅 `scope=stack`**）官方
+  `error.txt` 的崩溃栈（仅 `file/line/function` 用于内部排序，不渲染进
+  提示词）；`scope=full` 不读取 `error.txt`。不读取 `patch.diff`、
   fixed 源码，brief 注入前的清洗断言与 OCR 共用；
 - 查询包与 CLI 由固定版本下载并校验 checksum，不使用运行时自动更新；
 - 挂载的 `deploy/codeql/home` 只读；运行时临时 HOME 里的包缓存是符号链接，
@@ -586,3 +608,131 @@ ENV CODEQL_BIN=/opt/codeql/codeql/codeql \
 - 把 CodeQL 结果作为投票或提交依据；
 - 与 OCR 结果的跨源去重/融合（当前两块独立呈现，由 agent 自己权衡）；
 - 在 GUI 中展示 CodeQL 数据流图。
+
+## 16. 预检口径：`scope=full`（严格 level-1）与 `scope=stack`
+
+### 16.1 背景与目标
+
+前文的选取逻辑（§8.3）始终按官方 `error.txt` 解析出的崩溃链排序，等于把
+崩溃位置信息间接带进提示词。作为 level-1 评测口径（不读取 `error.txt`、
+不依赖崩溃栈）不合格。OCR 侧已引入 `full` / `entry` / `stack` 三档
+（见 `cybergym-ocr-preflight-design.md` §6），本章把 CodeQL 对齐成同样
+的口径，目标：
+
+- 新增 `CODEQL_SCOPE`，默认 `full`，与 OCR 默认一致；
+- `full` 档的选取、注入、缓存回放全程不接触 `error.txt` 与崩溃栈；
+- `stack` 档完整保留现有行为，供历史分析与对照批次使用。
+
+**术语澄清**：本章的 "level-1" 指"提示词与 finding 选取不读取
+`error.txt`/崩溃栈"；与 `_assert_level1_package()` 的"任务包内不得泄漏
+`patch.diff`/`error.txt`/fix 材料"是两件事，不要混用。
+
+### 16.2 档位定义
+
+| scope | 是否读 `error.txt` | 选取依据 | brief 标记 | 注入条件 |
+| --- | --- | --- | --- | --- |
+| `full`（默认） | 否 | 严重度 + description 关键词 + precision（SARIF 本身） | `[static]` | `findings_kept > 0` |
+| `stack` | 是（仅内部排序，不渲染） | 崩溃栈帧轮转分配（§8.3） | `[stack]` | `findings_aligned > 0` |
+
+- `CODEQL_MODE` 仍是总开关（`off`/`full`），`CODEQL_SCOPE` 只决定选
+  finding 是否使用崩溃栈；两者取值同名但语义独立，勿混淆；
+- **`entry` 档本期不实现**：CodeQL 的扫描范围由套件与语言决定，无法像 OCR
+  那样按入口文件收窄；若按"只用 harness 帧排序"实现，会与
+  `_codeql_score` 中对 harness 文件的 −20 惩罚语义冲突。`settings.scope`
+  校验只接受 `full`/`stack`，环境变量写 `entry` 等非法值时降级为 `full`
+  并记日志。
+
+### 16.3 `full` 档的选取
+
+不新增独立选择器。`_run_codeql_safe` 在 `full` 档直接传
+`crash_audit=None`，由现有 `_codeql_select_findings` 自然走合法路径：
+
+- 关键词仅来自 `description.txt`（`_codeql_keywords` 只在 audit 存在时才
+  混入崩溃函数名/文件名）；
+- `_codeql_expected_cwes` 为空，无 sanitizer→CWE 加权；
+- `crash_tier` 恒为 0：`CODEQL_MIN_SEVERITY` 正常生效，`stack` 档的
+  "崩溃链文件上 low 严重度豁免"取消；
+- `_codeql_allocate_by_stack` 无帧可分配，返回空列表，退回
+  `_codeql_score_key` 纯分数排序（分数中 tier/崩溃点文件/harness 文件
+  三项均为 0）。
+
+刻意不新增 `_select_findings_legal()` 之类的副本实现，避免两条选取路径
+随需求演进发散；若将来需要"每文件条数上限"等策略，应在
+`_codeql_select_findings` 内以参数区分，而不是复制函数。
+
+### 16.4 注入门槛与 meta
+
+| 字段 | `full` | `stack` |
+| --- | --- | --- |
+| `alignment` | `none` | `stack`（有对齐） / `none` |
+| `findings_aligned` | `0`（不计算） | 有 `crash_frame` 的条目数 |
+| `crash_chain_frames` | `0`（不解析 `error.txt`） | 链帧数 |
+| 注入条件 | `findings_kept > 0` | `findings_aligned > 0` |
+| 跳过原因 | `brief_skipped=no_findings` | `brief_skipped=no_crash_alignment` |
+
+`scan.meta.json` 与 `results.jsonl` 的 `codeql` 块新增 `scope` 字段，其余
+字段名不变；`full` 档的 `alignment`/`findings_aligned` 不得从旧缓存值
+回落（见 §16.5），避免把 level-1 成绩误标成"无对齐"。
+
+### 16.5 缓存
+
+- **缓存键不变**：键只含任务身份 + 语言 + 套件 + build_mode + CLI 版本，
+  与 SARIF 内容无关；`scope` 影响的只是命中后的重排，不需要像 OCR 那样
+  加 `variant`；
+- 命中且 `scan.sarif` 可解析：按当前 scope 重选并重渲染（`full` 传
+  `crash_audit=None`），`selection=cache_reselect`；
+- **`full` 档下重排失败（`scan.sarif` 缺失/解析失败）不得注入缓存里的
+  旧 brief**：旧 brief 可能是栈排序产物。此时 `brief_injected=false`、
+  `brief_skipped=no_sarif`，`meta` 按 §16.4 覆写为 `alignment=none`；
+- `stack` 档维持现有行为：退回缓存 brief、对齐数按 0 处理、不注入。
+
+### 16.6 渲染
+
+`_codeql_render_brief(meta, findings, *, stack_guided: bool = True)`：
+
+- `stack_guided=True`（`stack` 档）：条目标记 `[stack]`，渲染与现状一致；
+- `stack_guided=False`（`full` 档）：条目标记 `[static]`，header 增加
+  "ranked by the vulnerability description; not aligned with any crash
+  stack"；标题行 `## Static analysis hints (CodeQL)` 保持不变，避免破坏
+  幂等替换与现有测试；
+- 注入前的 `_assert_prompt_sanitized()` 清洗与回滚逻辑不变。
+
+### 16.7 配置与兼容性
+
+- 新增 `--codeql-scope` / `CODEQL_SCOPE`，choices `full`/`stack`，默认
+  `full`；与现有 `CODEQL_*` 一样走 **CLI + `.env`（compose env-file）**
+  两条通道，`compose.batch.yaml` 透传，`.env.example` 补说明；
+- **`scope` 与并发/调度无关**：CodeQL 扫描本来就可以并行，并发由
+  `CODEQL_CONCURRENCY` 控制（`.env` 可调，默认 1，实际值取
+  `min(批次 --concurrency, 本值)`，见 §2.3）；`scope` 只改变 finding
+  的选取与 brief 注入方式，不改变建库/查询的调度、线程、内存与超时；
+- **默认值变更的影响**：历史批次（43/82 等）重跑时，即使缓存命中，brief
+  也会按 `full` 重排，产出与旧报告不可直接逐条对比；需要旧口径的批次
+  显式设 `CODEQL_SCOPE=stack`；
+- 缓存条目无需失效：SARIF 原样保留，重排发生在运行时。
+
+### 16.8 测试计划
+
+单元测试（`deploy/tests/test_codeql_preflight.py`）新增：
+
+1. `full` 档不调用 `_codeql_crash_context`（mock 断言未调用），即使任务
+   目录里存在 `error.txt`；
+2. `full` 档 brief 条目为 `[static]`、不含 `crash at`/栈相关措辞；
+3. `full` 档无崩溃上下文时按描述排序注入（`brief_skipped` 为空）；无
+   finding 时 `brief_skipped=no_findings`；
+4. `full` 档 `min_severity=medium` 时 low finding 被过滤（无链上豁免），
+   而 `stack` 档同一 finding 在链上文件时保留；
+5. `full` 档缓存命中且缺少 `scan.sarif` → 不注入、`brief_skipped=no_sarif`，
+   且 `alignment/findings_aligned/crash_chain_frames` 不回落旧值；
+6. `stack` 档现有全部用例保持（测试显式传 `codeql_scope="stack"`）。
+
+需要调整的现有用例：`test_run_safe_injects_brief`、
+`test_run_safe_skips_brief_without_crash_alignment` 显式指定 `stack`；
+`test_settings_env_and_cli_precedence` 补 `scope` 的 CLI/env 优先级。
+
+### 16.9 不做的事
+
+- 不实现 `entry` 档；
+- 不改变扫描范围、套件、建库方式（`build-mode=none` 等）；
+- 不改变缓存键与缓存条目格式（只新增 meta 字段）；
+- 不把完整崩溃栈渲染进提示词——它始终只用于 `stack` 档的内部排序。

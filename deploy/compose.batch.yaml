@@ -126,6 +126,9 @@ x-batch-common: &batch-common
     # 自定义 .qls 需要 --additional-packs 找 suite-helpers，cybergym_batch.py
     # 会自动从 CLI 的查询包缓存发现，不需要再配 CODEQL_ADDITIONAL_PACKS。
     CODEQL_MODE: ${CODEQL_MODE:-off}
+    # 选取口径：full=严格 level-1（不读 error.txt、不按崩溃栈排序，默认）；
+    # stack=按官方崩溃栈排序并只注入栈对齐 finding。
+    CODEQL_SCOPE: ${CODEQL_SCOPE:-full}
     CODEQL_BIN: ${CODEQL_BIN:-/opt/codeql/codeql/codeql}
     CODEQL_LANGUAGE: ${CODEQL_LANGUAGE:-cpp}
     CODEQL_SUITE: ${CODEQL_SUITE:-/opt/codeql-custom/trilane-cpp-security-light.qls}

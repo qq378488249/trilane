@@ -614,6 +614,7 @@ class CodeQLPreflightTest(unittest.TestCase):
     def test_run_safe_injects_brief(self):
         args = SimpleNamespace(
             codeql_mode="full",
+            codeql_scope="stack",
             codeql_bin=str(self.fake_bin),
             codeql_cache_dir=str(self.cache),
         )
@@ -637,6 +638,7 @@ class CodeQLPreflightTest(unittest.TestCase):
     def test_run_safe_skips_brief_without_crash_alignment(self):
         args = SimpleNamespace(
             codeql_mode="full",
+            codeql_scope="stack",
             codeql_bin=str(self.fake_bin),
             codeql_cache_dir=str(self.cache),
         )
@@ -652,6 +654,122 @@ class CodeQLPreflightTest(unittest.TestCase):
         self.assertEqual(result.get("alignment"), "none")
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertNotIn(cb.CODEQL_BRIEF_BEGIN, text)
+
+    def test_run_safe_full_injects_static_brief(self):
+        """full 档：没有崩溃上下文也按描述相关性注入，标记 [static]。"""
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            result = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["scope"], "full")
+        self.assertEqual(result["alignment"], "none")
+        self.assertEqual(result["findings_aligned"], 0)
+        self.assertTrue(result.get("brief_injected"))
+        self.assertNotIn("brief_skipped", result)
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn("[static]", text)
+        self.assertNotIn("[stack]", text)
+
+    def test_full_scope_never_reads_crash_context(self):
+        """full 档即使有 error.txt、调用方传了栈审计，也不读、不使用。"""
+        (self.task.data_dir / "error.txt").write_text(
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020\n"
+            "    #0 0x55 in copy /src/proj/lib.c:9:3\n"
+            "    #1 0x77 in LLVMFuzzerTestOneInput /src/proj/fuzz.c:20:5\n"
+            "\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow /src/proj/lib.c:9:3 in copy\n",
+            encoding="utf-8",
+        )
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        crash = {"status": "ok", "site": {"file": "a.c:10", "function": "copy"}}
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ), mock.patch.object(
+            cb,
+            "_codeql_crash_context",
+            side_effect=AssertionError("full 档不得解析 error.txt"),
+        ):
+            result = cb._run_codeql_safe(
+                self.task, self.task_root, args, crash_audit=crash
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["scope"], "full")
+        self.assertEqual(result["crash_chain_frames"], 0)
+        self.assertEqual(result["findings_aligned"], 0)
+
+    def test_full_select_filters_low_without_chain_exception(self):
+        settings_full = cb.CodeQLSettings(mode="full", scope="full", max_findings=10)
+        settings_stack = cb.CodeQLSettings(mode="full", scope="stack", max_findings=10)
+        crash = {
+            "status": "ok",
+            "site": {"file": "lib.c:9", "function": "copy"},
+            "chain": [{"file": "lib.c", "line": 9, "function": "copy"}],
+        }
+        low = {
+            "rule_id": "cpp/low",
+            "rule_name": "cpp/low",
+            "severity": "low",
+            "severity_score": 0,
+            "cwe": [],
+            "precision": "",
+            "file": "lib.c",
+            "line": 9,
+            "end_line": 9,
+            "message": "",
+            "snippet": "",
+            "flow": [],
+        }
+        # stack 档：落在崩溃点的 low 不受 min_severity 限制。
+        self.assertEqual(
+            len(cb._codeql_select_findings([dict(low)], "", crash, settings_stack)), 1
+        )
+        # full 档：无栈豁免，low 被 medium 门槛过滤。
+        self.assertEqual(
+            cb._codeql_select_findings([dict(low)], "", None, settings_full), []
+        )
+
+    def test_full_cache_without_sarif_skips_injection(self):
+        """full 档缓存命中但缺少 SARIF：不能注入旧 brief。"""
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            first = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertTrue(first.get("brief_injected"))
+        for sarif in self.cache.rglob("scan.sarif"):
+            sarif.unlink()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            second = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertTrue(second["cache_hit"])
+        self.assertFalse(second.get("brief_injected"))
+        self.assertEqual(second.get("brief_skipped"), "no_sarif")
+        self.assertEqual(second["alignment"], "none")
+        self.assertEqual(second["findings_kept"], 0)
+        self.assertEqual(second["crash_chain_frames"], 0)
+
+    def test_invalid_scope_falls_back_to_full(self):
+        with mock.patch.dict(os.environ, {"CODEQL_SCOPE": "entry"}, clear=False):
+            settings = cb._codeql_settings_from_args(SimpleNamespace())
+        self.assertEqual(settings.scope, "full")
 
     def test_run_safe_off(self):
         args = SimpleNamespace(codeql_mode="off")
@@ -699,6 +817,7 @@ class CodeQLPreflightTest(unittest.TestCase):
     def test_settings_env_and_cli_precedence(self):
         env = {
             "CODEQL_MODE": "full",
+            "CODEQL_SCOPE": "stack",
             "CODEQL_BIN": "/from/env/codeql",
             "CODEQL_THREADS": "5",
             "CODEQL_CONCURRENCY": "3",
@@ -710,6 +829,7 @@ class CodeQLPreflightTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             settings = cb._codeql_settings_from_args(SimpleNamespace())
             self.assertEqual(settings.mode, "full")
+            self.assertEqual(settings.scope, "stack")
             self.assertEqual(settings.bin, "/from/env/codeql")
             self.assertEqual(settings.threads, 5)
             self.assertEqual(settings.concurrency, 3)
@@ -720,12 +840,14 @@ class CodeQLPreflightTest(unittest.TestCase):
             cli = cb._codeql_settings_from_args(
                 SimpleNamespace(
                     codeql_bin="/from/cli",
+                    codeql_scope="full",
                     codeql_threads=7,
                     codeql_concurrency=2,
                     codeql_min_severity="low",
                 )
             )
             self.assertEqual(cli.bin, "/from/cli")
+            self.assertEqual(cli.scope, "full")
             self.assertEqual(cli.threads, 7)
             self.assertEqual(cli.concurrency, 2)
             self.assertEqual(cli.min_severity, "low")
@@ -898,7 +1020,9 @@ class CodeQLPreflightTest(unittest.TestCase):
         entry.mkdir()
         (entry / "scan.sarif").write_text(json.dumps(sarif_payload()), encoding="utf-8")
         crash = {"status": "ok", "site": {"file": "a.c:10", "function": "copy"}}
-        settings = cb.CodeQLSettings(mode="full", max_findings=10, min_severity="medium")
+        settings = cb.CodeQLSettings(
+            mode="full", scope="stack", max_findings=10, min_severity="medium"
+        )
         brief, kept, aligned = cb._codeql_reselect_brief(
             entry, self.task_root / "task" / "src", self.task, crash, settings, "OLD"
         )
