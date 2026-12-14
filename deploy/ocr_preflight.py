@@ -482,13 +482,25 @@ def _run_scan(
             center_log = None
 
     def _pump(stream, targets):
-        """把子进程 stdout 逐行读出并实时写到所有目标文件。"""
+        """把子进程 stdout 逐行读出并实时写到所有目标文件。
+
+        超时分支会在 pump 收尾前关闭日志句柄；写入已关闭的文件要跳过而不是
+        抛 ValueError，否则每次 timeout 都会冒一个无意义的线程 traceback。
+        """
         try:
             for line in iter(stream.readline, b""):
                 text = line.decode("utf-8", errors="replace")
+                alive = []
                 for f in targets:
-                    f.write(text)
-                    f.flush()
+                    try:
+                        f.write(text)
+                        f.flush()
+                    except (ValueError, OSError):
+                        continue
+                    alive.append(f)
+                targets = alive
+                if not targets:
+                    break
         finally:
             try:
                 stream.close()
