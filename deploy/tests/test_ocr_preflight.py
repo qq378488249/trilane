@@ -187,7 +187,11 @@ class OcrPreflightTest(unittest.TestCase):
         }
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(
-                self.task, self.task_root, self.settings(), crash_audit=crash
+                self.task,
+                self.task_root,
+                self.settings(scope="entry"),
+                entry_file="src/a.c",
+                crash_audit=crash,
             )
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["findings_total"], 3)
@@ -241,13 +245,22 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertEqual(op._crash_focus_hint({}), "")
 
     def test_focus_hint_reaches_prompt_without_narrowing_path(self):
+        (self.task_root / "task" / "src" / "harness.c").write_text(
+            "int LLVMFuzzerTestOneInput(void){return 0;}\n", encoding="utf-8"
+        )
         crash = {
             "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
             "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
         }
         fake = FakeOcr()
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
-            op.run(self.task, self.task_root, self.settings(), crash_audit=crash)
+            op.run(
+                self.task,
+                self.task_root,
+                self.settings(scope="entry"),
+                entry_file="src/harness.c",
+                crash_audit=crash,
+            )
         scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
         background = scan_cmd[scan_cmd.index("-b") + 1]
         self.assertIn("Crash-path focus", background)
@@ -256,7 +269,55 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertNotIn("copy_alpha", background)
         # 不收窄：--path 仍然只有 harness 入口，栈上文件不进 --path
         if "--path" in scan_cmd:
-            self.assertNotIn("src/a.c", scan_cmd[scan_cmd.index("--path") + 1])
+            path_value = scan_cmd[scan_cmd.index("--path") + 1]
+            self.assertEqual(path_value, "src/harness.c")
+            self.assertNotIn("src/a.c", path_value)
+
+    def test_full_scope_gets_no_stack_info(self):
+        """full 是 level-1 档：提示词、扫描范围、brief 都不接触崩溃栈。"""
+        crash = {
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
+            "harness": {"file": "src/a.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+        }
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(
+                self.task,
+                self.task_root,
+                self.settings(),
+                entry_hint="- Harness entry: `src/a.c` in `LLVMFuzzerTestOneInput`",
+                entry_file="src/a.c",
+                crash_audit=crash,
+            )
+        scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
+        background = scan_cmd[scan_cmd.index("-b") + 1]
+        # 提示词只有 description，不含入口/焦点清单
+        self.assertIn("heap buffer overflow when copying alpha plane", background)
+        for leak in ("Harness entry", "Crash-path focus", "src/a.c", "copy_alpha"):
+            self.assertNotIn(leak, background)
+        # 不按栈收窄扫描范围
+        self.assertNotIn("--path", scan_cmd)
+        self.assertFalse(result["entry_hint"])
+        self.assertFalse(result["focus_hint"])
+        self.assertFalse(result["stack_guided"])
+        self.assertEqual(result["findings_aligned"], 0)
+        # brief 是指针版：只给文件清单和产物路径，不给 finding 正文/行号
+        brief = result["brief"]
+        self.assertIn("Files with findings:", brief)
+        self.assertIn("`src/a.c` (1)", brief)
+        self.assertIn("ocr/scan.json", brief)
+        self.assertIn("OCR_BRIEF.md", brief)
+        self.assertNotIn("heap buffer overflow", brief)
+        self.assertNotIn("[static]", brief)
+        self.assertNotIn("[stack]", brief)
+        self.assertNotIn("crash", brief)
+        # 详细 finding 仍写在 OCR_BRIEF.md 里
+        detail = (self.task_root / "task" / "ocr" / "OCR_BRIEF.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("[static]", detail)
+        self.assertIn("heap buffer overflow", detail)
 
     def test_focus_hint_changes_cache_key(self):
         plain, _ = op._cache_key(self.task, "entry")
@@ -337,7 +398,11 @@ class OcrPreflightTest(unittest.TestCase):
         fake = FakeOcr()
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(
-                self.task, self.task_root, self.settings(), crash_audit=crash
+                self.task,
+                self.task_root,
+                self.settings(scope="entry"),
+                entry_file="src/a.c",
+                crash_audit=crash,
             )
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["findings_total"], 3)
@@ -346,14 +411,66 @@ class OcrPreflightTest(unittest.TestCase):
         self.assertEqual(result["alignment"], "none")
         self.assertNotIn("brief", result)
 
-    def test_no_crash_context_returns_no_findings(self):
+    def test_full_scope_without_crash_ranks_by_description(self):
+        """full 档没有崩溃上下文时，按描述相关性给 finding，而不是返回空。"""
         fake = FakeOcr()
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(self.task, self.task_root, self.settings())
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["findings_kept"], 0)
+        self.assertEqual(result["findings_total"], 3)
+        self.assertEqual(result["findings_kept"], 1)
         self.assertEqual(result["findings_aligned"], 0)
-        self.assertNotIn("brief", result)
+        self.assertEqual(result["alignment"], "none")
+        self.assertFalse(result["stack_guided"])
+        brief = result["brief"]
+        self.assertIn("Files with findings:", brief)
+        self.assertIn("`src/a.c` (1)", brief)
+        self.assertIn("findings: 1 selected in 1 files", brief)
+        self.assertNotIn("heap buffer overflow", brief)
+        self.assertNotIn("style nit", brief)
+        self.assertNotIn("low risk", brief)
+        detail = (self.task_root / "task" / "ocr" / "OCR_BRIEF.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("[static]", detail)
+        self.assertIn("heap buffer overflow", detail)
+        self.assertIn("src/a.c", detail)
+
+    def test_brief_index_caps_files(self):
+        meta = {"mode": "full", "files_reviewed": 100, "findings_total": 50}
+        findings = [
+            {"path": f"src/f{i}.c", "start_line": 1, "end_line": 1,
+             "severity": "high", "category": "security", "content": "x"}
+            for i in range(15)
+        ]
+        brief = op._render_brief_index(meta, findings)
+        self.assertEqual(brief.count("`src/f"), 12)
+        self.assertIn("- ... and 3 more files", brief)
+        self.assertIn("15 selected in 15 files", brief)
+
+    def test_legal_selection_prefers_file_named_in_description(self):
+        description = "integer overflow in gdbmseq.c when reading the directory"
+        comments = [
+            {
+                "path": "src/gdbmseq.c",
+                "content": "unchecked index into the bucket array",
+                "start_line": 32,
+                "end_line": 35,
+                "category": "security",
+                "severity": "medium",
+            },
+            {
+                "path": "src/other.c",
+                "content": "unchecked index into the bucket array",
+                "start_line": 1,
+                "end_line": 2,
+                "category": "security",
+                "severity": "high",
+            },
+        ]
+        selected = op._select_findings_legal(comments, description, 10)
+        self.assertEqual([item["path"] for item in selected],
+                         ["src/gdbmseq.c", "src/other.c"])
 
     def test_cache_reselect_uses_current_crash_audit(self):
         payload = {
@@ -390,12 +507,20 @@ class OcrPreflightTest(unittest.TestCase):
         fake = FakeOcr(payload=payload)
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             first = op.run(
-                self.task, self.task_root, self.settings(), crash_audit=crash_a
+                self.task,
+                self.task_root,
+                self.settings(scope="entry"),
+                entry_file="src/a.c",
+                crash_audit=crash_a,
             )
             self.assertFalse(first["cache_hit"])
             self.assertIn("src/a.c", first["brief"])
             second = op.run(
-                self.task, self.task_root, self.settings(), crash_audit=crash_b
+                self.task,
+                self.task_root,
+                self.settings(scope="entry"),
+                entry_file="src/a.c",
+                crash_audit=crash_b,
             )
         self.assertTrue(second["cache_hit"])
         self.assertEqual(second["findings_aligned"], 1)
@@ -453,6 +578,12 @@ class OcrPreflightTest(unittest.TestCase):
         cli = op.settings_from_args(SimpleNamespace(ocr_task_concurrency=3))
         self.assertEqual(cli.task_concurrency, 3)
 
+    def test_stack_scope_is_accepted_by_settings(self):
+        # scope 白名单漏掉 stack 会让它静默退回 full，扫全树而不是栈内文件。
+        settings = op.settings_from_args(SimpleNamespace(ocr_scope="stack"))
+        self.assertEqual(settings.scope, "stack")
+        with mock.patch.dict(os.environ, {"OCR_SCOPE": "stack"}, clear=False):
+            self.assertEqual(op.settings_from_args(SimpleNamespace()).scope, "stack")
 
     def test_parse_failure_is_soft(self):
         fake = FakeOcr(payload={"status": "success", "comments": "not-a-list"})
@@ -506,7 +637,10 @@ class OcrPreflightTest(unittest.TestCase):
         fake = TimeoutWithScanJson(payload=payload)
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
             result = op.run(
-                self.task, self.task_root, self.settings(timeout_sec=30),
+                self.task,
+                self.task_root,
+                self.settings(scope="entry", timeout_sec=30),
+                entry_file="src/a.c",
                 crash_audit=crash,
             )
         self.assertEqual(result["status"], "ok")
@@ -625,7 +759,9 @@ class OcrPreflightTest(unittest.TestCase):
         fake = FakeOcr()
         hint = "- Harness entry: `cms_postscript_fuzzer.c:38` in `LLVMFuzzerTestOneInput`"
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
-            first = op.run(self.task, self.task_root, self.settings(), entry_hint=hint)
+            first = op.run(
+                self.task, self.task_root, self.settings(scope="entry"), entry_hint=hint
+            )
             self.assertEqual(first["status"], "ok")
             self.assertTrue(first.get("entry_hint"))
             cmd = fake.cmds[-1]
@@ -637,7 +773,7 @@ class OcrPreflightTest(unittest.TestCase):
             second = op.run(
                 self.task,
                 self.task_root,
-                self.settings(model="another-model", scope="full", max_tokens=1234),
+                self.settings(model="another-model", scope="entry", max_tokens=1234),
                 entry_hint="- Harness entry: `other.c:1` in `LLVMFuzzerTestOneInput`",
             )
             self.assertTrue(second["cache_hit"])
@@ -649,6 +785,7 @@ class OcrPreflightTest(unittest.TestCase):
         fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         args = SimpleNamespace(
             ocr_mode="full",
+            ocr_scope="entry",
             ocr_bin=str(fake_bin),
             ocr_provider=None,
             ocr_model=None,
@@ -725,6 +862,7 @@ class OcrPreflightTest(unittest.TestCase):
         fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         args = SimpleNamespace(
             ocr_mode="full",
+            ocr_scope="entry",
             ocr_bin=str(fake_bin),
             ocr_cache_dir=str(self.cache),
             ocr_log_dir=str(self.root / "ocr-logs"),

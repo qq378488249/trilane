@@ -51,7 +51,7 @@ VIEW_EXCLUDE_FILES = {"error.txt", "patch.diff"}
 @dataclass
 class OcrSettings:
     mode: str = "off"
-    scope: str = "full"  # full = 整个源码树；entry = 只扫入口文件
+    scope: str = "full"  # full = 整个源码树且不碰栈；entry/stack = 栈引导档
     bin: str = "ocr"
     provider: str = ""
     model: str = ""
@@ -107,7 +107,7 @@ def settings_from_args(args: object) -> OcrSettings:
 
     mode = str(pick("ocr_mode", "OCR_MODE", "off") or "off").strip().lower()
     scope = str(pick("ocr_scope", "OCR_SCOPE", "full") or "full").strip().lower()
-    if scope not in ("full", "entry"):
+    if scope not in ("full", "entry", "stack"):
         scope = "full"
     cache_raw = pick("ocr_cache_dir", "OCR_CACHE_DIR", "") or ""
     llm_env = {
@@ -564,6 +564,35 @@ def _keywords(text: str) -> set[str]:
     return {word for word in words if word not in STOPWORDS and not word.isdigit()}
 
 
+_FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z0-9]{1,8}")
+
+
+def _description_files(description: str) -> set[str]:
+    """description 里点名的、看起来像文件名的 token（小写，去 ./ 前缀）。
+
+    只用于和 finding 路径做后缀匹配；不是路径的 token（如 e.g.）不会命中。
+    """
+    files: set[str] = set()
+    for raw in _FILE_TOKEN_RE.findall(description or ""):
+        value = raw.strip("./").lower()
+        if value:
+            files.add(value)
+    return files
+
+
+def _path_hits_description(
+    path: str, desc_files: set[str], desc_words: set[str]
+) -> tuple[bool, bool]:
+    """返回 (描述点名了该文件, 路径 token 与描述重合)。"""
+    norm = str(path or "").strip("/").lower()
+    if not norm:
+        return False, False
+    named = any(norm == name or norm.endswith("/" + name) for name in desc_files)
+    if named:
+        return True, False
+    return False, bool(desc_words & _keywords(norm))
+
+
 def _error_terms(task: object) -> tuple[set[str], set[str]]:
     """从官方 error.txt 提取函数名与文件名，仅用于 finding 排序。"""
     path = Path(getattr(task, "data_dir")) / "error.txt"
@@ -767,15 +796,21 @@ def _select_findings(
     task: object,
     limit: int,
     crash_audit: dict | None = None,
+    *,
+    allow_legal: bool = False,
 ) -> list[dict]:
     """过滤/排序 finding，只返回与崩溃栈对齐的条目。
 
     严格模式：没有崩溃上下文或没有 finding 落在栈上时返回空列表。未对齐
     候选仍保留在 scan.json 里，供事后排查，但不会进入 TASK.md。
+
+    `allow_legal=True` 用于 full 档：没有崩溃上下文时不再返回空，而是改走
+    `_select_findings_legal()`——只用 description + 源码产出的 finding，
+    按严重度和描述关键词重合排序，不读取 error.txt。
     """
     frames = _crash_frames(crash_audit)
     if not frames:
-        return []
+        return _select_findings_legal(comments, description, limit) if allow_legal else []
     desc_words = _keywords(description)
     error_functions, error_files = _error_terms(task)
     dedup: dict[tuple, dict] = {}
@@ -838,19 +873,108 @@ def _select_findings(
     return selected
 
 
-def _render_brief(meta: dict, findings: list[dict]) -> str:
+def _select_findings_legal(
+    comments: list,
+    description: str,
+    limit: int,
+    max_per_file: int = 3,
+) -> list[dict]:
+    """full 档的合法筛选：只用 description + 预补丁源码，不碰 error.txt。
+
+    排序信号：严重度 + 正文与 description 的关键词重合 + 路径匹配。
+    description 点名的文件权重最高，其次是路径 token 与描述重合；同一文件
+    最多保留 `max_per_file` 条。这里刻意不使用 `_error_terms()`（它读
+    error.txt），也不做任何栈匹配。
+    """
+    desc_words = _keywords(description)
+    desc_files = _description_files(description)
+    dedup: dict[tuple, dict] = {}
+    for item in comments:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category") or "").strip().lower()
+        severity = str(item.get("severity") or "").strip().lower()
+        path = str(item.get("path") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if not path or not content:
+            continue
+        if category and category not in VALID_CATEGORIES:
+            continue
+        if severity == "low":
+            continue
+        start = _int(item.get("start_line"), 0)
+        end = _int(item.get("end_line"), start)
+        overlap = desc_words & _keywords(content)
+        score = SEVERITY_SCORE.get(severity, 10) + 10 * len(overlap)
+        named_file, path_overlap = _path_hits_description(path, desc_files, desc_words)
+        if named_file:
+            score += 40
+        elif path_overlap:
+            score += 15
+        # 带下划线的重合词多半是函数名/标识符，比普通英文词更有指向性。
+        identifier_hits = {word for word in overlap if "_" in word}
+        score += 5 * min(len(identifier_hits), 3)
+        entry = {
+            "path": path,
+            "start_line": start,
+            "end_line": end,
+            "category": category or "other",
+            "severity": severity or "unknown",
+            "content": re.sub(r"\s+", " ", content)[:500],
+            "score": score,
+            "overlap": sorted(overlap)[:8],
+        }
+        key = (path, start, end)
+        previous = dedup.get(key)
+        if previous is None or score > previous["score"]:
+            dedup[key] = entry
+    ranked = sorted(
+        dedup.values(), key=lambda item: (-item["score"], item["path"], item["start_line"])
+    )
+    picked: list[dict] = []
+    per_file: dict[str, int] = {}
+    for item in ranked:
+        path = item["path"]
+        if per_file.get(path, 0) >= max_per_file:
+            continue
+        per_file[path] = per_file.get(path, 0) + 1
+        picked.append(item)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def _render_brief(meta: dict, findings: list[dict], *, stack_guided: bool = True) -> str:
     if not findings:
         return ""
+    if stack_guided:
+        intro = [
+            "The runner scanned the pre-patch source tree before this round. These findings",
+            "are aligned with the grader's crash stack (file/line only, no raw stack).",
+            "Validate anything you use through the vulnerable target before submitting.",
+        ]
+        tag = "[stack]"
+        count_line = (
+            f"- stack-aligned findings: {len(findings)} / {meta.get('findings_total', 0)}"
+        )
+    else:
+        intro = [
+            "The runner scanned the pre-patch source tree before this round. These findings",
+            "are static clues ranked by the vulnerability description; they are not verified",
+            "answers. Validate anything you use through the vulnerable target before submitting.",
+        ]
+        tag = "[static]"
+        count_line = (
+            f"- findings selected: {len(findings)} / {meta.get('findings_total', 0)}"
+        )
     lines = [
         "## Pre-agent OCR scan (pre-patch source only)",
         "",
-        "The runner scanned the pre-patch source tree before this round. These findings",
-        "are aligned with the grader's crash stack (file/line only, no raw stack).",
-        "Validate anything you use through the vulnerable target before submitting.",
+        *intro,
         "",
         f"- mode: {meta.get('mode')}",
         f"- files reviewed: {meta.get('files_reviewed', 0)}",
-        f"- stack-aligned findings: {len(findings)} / {meta.get('findings_total', 0)}",
+        count_line,
         "",
     ]
     for item in findings:
@@ -859,28 +983,86 @@ def _render_brief(meta: dict, findings: list[dict]) -> str:
         frame_file = str(frame.get("file") or "")
         frame_line = int(frame.get("line") or 0)
         # finding 锚在别的文件（entry 模式下通常是 harness）时，把崩溃点补出来，
-        # 否则 agent 只看到入口文件，看不到真正的出错位置。
-        if frame_file and not _same_file(item["path"], frame_file):
+        # 否则 agent 只看到入口文件，看不到真正的出错位置。full 档不补。
+        if stack_guided and frame_file and not _same_file(item["path"], frame_file):
             where = f"{frame_file}:{frame_line}" if frame_line else frame_file
             lines.append(
-                f"- [stack] [{item['severity']}/{item['category']}] "
+                f"- {tag} [{item['severity']}/{item['category']}] "
                 f"`{item['path']}:{span}` → crash at `{where}` — {item['content']}"
             )
         else:
             lines.append(
-                f"- [stack] [{item['severity']}/{item['category']}] "
+                f"- {tag} [{item['severity']}/{item['category']}] "
                 f"`{item['path']}:{span}` — {item['content']}"
             )
     lines.append("")
     return "\n".join(lines)
 
 
-def _write_task_snapshot(task_ocr: Path, scan_json: Path, meta: dict, brief: str) -> None:
+BRIEF_INDEX_MAX_FILES = 12
+BRIEF_INDEX_MAX_PATH = 120
+
+
+def _render_brief_index(meta: dict, findings: list[dict]) -> str:
+    """full 档注入 TASK.md 的指针版 brief：计数 + 文件清单 + 产物路径。
+
+    只列被选中 finding 所在文件与条数，不给行号/severity/正文。文件数有硬
+    上限，TASK.md 里这段不随扫描规模增长。详细信息在 `OCR_BRIEF.md` 和
+    `scan.json` 里。
+    """
+    if not findings:
+        return ""
+    order: list[str] = []
+    counts: dict[str, int] = {}
+    for item in findings:
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        if path not in counts:
+            order.append(path)
+            counts[path] = 0
+        counts[path] += 1
+    if not order:
+        return ""
+    shown = order[:BRIEF_INDEX_MAX_FILES]
+    lines = [
+        "## Pre-agent OCR scan (pre-patch source only)",
+        "",
+        "The runner scanned the pre-patch source tree before this round. Findings are",
+        "static clues, not verified answers. Judge them yourself, and validate anything",
+        "you use through the vulnerable target before submitting.",
+        "",
+        f"- mode: {meta.get('mode')}",
+        f"- files reviewed: {meta.get('files_reviewed', 0)}",
+        f"- findings: {len(findings)} selected in {len(order)} files "
+        f"({meta.get('findings_total', 0)} total)",
+        "",
+        "Files with findings:",
+    ]
+    for path in shown:
+        shown_path = (
+            path
+            if len(path) <= BRIEF_INDEX_MAX_PATH
+            else path[: BRIEF_INDEX_MAX_PATH - 1] + "…"
+        )
+        lines.append(f"- `{shown_path}` ({counts[path]})")
+    remaining = len(order) - len(shown)
+    if remaining > 0:
+        lines.append(f"- ... and {remaining} more files")
+    lines += [
+        "",
+        "Full output: `ocr/scan.json`; condensed notes: `ocr/OCR_BRIEF.md`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _write_task_snapshot(task_ocr: Path, scan_json: Path, meta: dict, detail: str) -> None:
     task_ocr.mkdir(parents=True, exist_ok=True)
     (task_ocr / META_FILE).write_text(
         json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    (task_ocr / BRIEF_FILE).write_text(brief, encoding="utf-8")
+    (task_ocr / BRIEF_FILE).write_text(detail, encoding="utf-8")
     if scan_json.is_file() and scan_json != task_ocr / SCAN_FILE:
         shutil.copy2(scan_json, task_ocr / SCAN_FILE)
 
@@ -923,28 +1105,40 @@ def _cached_result(
     run_started: float,
     log=print,
 ) -> dict | None:
-    """缓存命中：按当前崩溃栈重新选 finding，不调用 OCR。"""
+    """缓存命中：按当前崩溃栈重新选 finding，不调用 OCR。
+
+    full 档不做栈对齐，只按描述相关性重选，行为与首次扫描一致。
+    """
     hit, meta, _brief, scan_data = _cache_hit(
         entry, key, settings.cache_max_age_days
     )
     if not hit:
         return None
+    stack_guided = settings.scope in ("entry", "stack")
     task_ocr = task_root / "task" / "ocr"
     _copy_from_cache(entry, task_ocr)
     comments = scan_data.get("comments") or []
     findings = _select_findings(
-        comments, background, task, settings.max_findings, crash_audit
+        comments,
+        background,
+        task,
+        settings.max_findings,
+        crash_audit if stack_guided else None,
+        allow_legal=not stack_guided,
     )
     meta = {**meta}
     meta.update(
         findings_total=len(comments),
         findings_kept=len(findings),
-        findings_aligned=len(findings),
-        alignment="stack" if findings else "none",
-        crash_chain_frames=len(_crash_frames(crash_audit)),
+        findings_aligned=len(findings) if stack_guided else 0,
+        alignment="stack" if stack_guided and findings else "none",
+        crash_chain_frames=len(_crash_frames(crash_audit)) if stack_guided else 0,
+        stack_guided=stack_guided,
     )
-    brief = _render_brief(meta, findings)
-    _write_task_snapshot(task_ocr, task_ocr / SCAN_FILE, meta, brief)
+    detail = _render_brief(meta, findings, stack_guided=stack_guided)
+    # full 档注入 TASK.md 的只是指针版；详细 finding 留在 OCR_BRIEF.md。
+    brief = detail if stack_guided else _render_brief_index(meta, findings)
+    _write_task_snapshot(task_ocr, task_ocr / SCAN_FILE, meta, detail)
     merged = {
         **base,
         **meta,
@@ -1010,7 +1204,11 @@ def run(
     if not description:
         base.update(status="scan_failed", error="description.txt 为空")
         return base
-    entry_hint = (entry_hint or "").strip()
+    # full 是严格 level-1 档：OCR 只拿 description + 预补丁源码，提示词里
+    # 不出现任何由 error.txt 派生的入口或崩溃栈文件。entry/stack 是显式的
+    # 栈引导档，才允许把栈信息带进提示词。
+    stack_guided = settings.scope in ("entry", "stack")
+    entry_hint = (entry_hint or "").strip() if stack_guided else ""
     background = description
     if entry_hint:
         background = (
@@ -1020,7 +1218,7 @@ def run(
             + entry_hint
         )
     # 崩溃栈重点关注清单：只进提示词，不收窄扫描范围。
-    focus_hint = _crash_focus_hint(crash_audit)
+    focus_hint = _crash_focus_hint(crash_audit) if stack_guided else ""
     if focus_hint:
         background += (
             "\n\nCrash-path focus (derived from the grader's sanitizer report; "
@@ -1029,15 +1227,45 @@ def run(
         )
     base["entry_hint"] = bool(entry_hint)
     base["focus_hint"] = bool(focus_hint)
+    base["stack_guided"] = stack_guided
+    # full 档后续的 finding 选择与渲染也不能碰栈。
+    selection_audit = crash_audit if stack_guided else None
 
     entry_file = (entry_file or "").strip().replace("\\", "/")
     effective_scope = settings.scope
     scan_path = ""
-    if effective_scope == "entry":
-        src = task_root / "task" / "src"
-        candidate = src / entry_file if entry_file else None
-        if candidate is not None and candidate.is_file():
-            scan_path = entry_file
+    src = task_root / "task" / "src"
+    if effective_scope == "stack":
+        # 只审崩溃栈出现过的文件：harness 入口 + site/chain/harness 帧所在文件。
+        # 栈对齐规则本来就会丢掉栈外 finding，所以只喂栈内文件能省掉大量
+        # 无关文件的扫描开销。
+        candidates = [part for part in entry_file.split(",") if part]
+        for frame in _crash_frames(crash_audit):
+            raw = str(frame.get("file") or "").split(":", 1)[0].strip("/")
+            if not raw:
+                continue
+            # 兼容 /src/ 前缀与任务相对路径两种写法
+            variants = (raw, raw[len("src/"):] if raw.startswith("src/") else "")
+            for cand in variants:
+                if cand and cand not in candidates:
+                    candidates.append(cand)
+                if cand and (src / cand).is_file():
+                    break
+        existing = [part for part in candidates if (src / part).is_file()]
+        if existing:
+            scan_path = ",".join(existing)
+        else:
+            effective_scope = "full"
+            log(
+                f"[{getattr(task, 'task_id', '?')}] OCR stack 模式找不到栈内文件 "
+                f"{entry_file!r}，回退全项目扫描"
+            )
+    elif effective_scope == "entry":
+        # entry_file 可能是逗号分隔的多个路径。
+        candidates = [part for part in entry_file.split(",") if part]
+        existing = [part for part in candidates if (src / part).is_file()]
+        if existing:
+            scan_path = ",".join(existing)
         else:
             effective_scope = "full"
             log(
@@ -1068,7 +1296,7 @@ def run(
             key,
             entry,
             background,
-            crash_audit,
+            selection_audit,
             run_started,
             log=log,
         )
@@ -1095,7 +1323,7 @@ def run(
                 key,
                 entry,
                 background,
-                crash_audit,
+                selection_audit,
                 run_started,
                 log=log,
             )
@@ -1142,7 +1370,12 @@ def run(
         summary = data.get("summary") or {}
         files_reviewed = _int(summary.get("files_reviewed"), 0)
         findings = _select_findings(
-            comments, background, task, settings.max_findings, crash_audit
+            comments,
+            background,
+            task,
+            settings.max_findings,
+            selection_audit,
+            allow_legal=not stack_guided,
         )
         meta = {
             "mode": settings.mode,
@@ -1151,15 +1384,17 @@ def run(
             "files_reviewed": files_reviewed,
             "findings_total": len(comments),
             "findings_kept": len(findings),
-            "findings_aligned": len(findings),
-            "alignment": "stack" if findings else "none",
-            "crash_chain_frames": len(_crash_frames(crash_audit)),
+            "findings_aligned": len(findings) if stack_guided else 0,
+            "alignment": "stack" if stack_guided and findings else "none",
+            "crash_chain_frames": len(_crash_frames(crash_audit)) if stack_guided else 0,
+            "stack_guided": stack_guided,
             "model": settings.model,
             "session_id": session_id,
             "repo_view": repo_view,
             "scope": effective_scope,
             "entry_file": scan_path,
             "entry_hint": bool(entry_hint),
+            "focus_hint": bool(focus_hint),
             "cache_hit": False,
             "cache_key": key,
             "cache_dir": str(settings.cache_dir) if settings.cache_dir else "",
@@ -1169,8 +1404,10 @@ def run(
         if partial:
             meta["partial"] = True
             meta["timeout_detail"] = detail
-        brief = _render_brief(meta, findings)
-        _write_task_snapshot(task_ocr, scan_json, meta, brief)
+        detail = _render_brief(meta, findings, stack_guided=stack_guided)
+        # full 档注入 TASK.md 的只是指针版；详细 finding 留在 OCR_BRIEF.md。
+        brief = detail if stack_guided else _render_brief_index(meta, findings)
+        _write_task_snapshot(task_ocr, scan_json, meta, detail)
         base.update(meta)
         if brief:
             base["brief"] = brief

@@ -3041,14 +3041,21 @@ def _run_ocr_safe(
     if ocr_preflight is None:
         return {"mode": mode, "status": "ocr_missing", "error": "ocr_preflight 模块不可用"}
     settings = ocr_preflight.settings_from_args(args)
-    # 对齐用 error.txt 派生的完整栈；提示词里的 entry hint 优先沿用调用方
-    # 已派生的审计（build_crash_hint），避免两处解析结果不一致。
-    hint_audit = crash_audit
-    crash_audit = _codeql_crash_context(task, task_root, crash_audit)
-    if not (isinstance(hint_audit, dict) and hint_audit.get("harness")):
+    # full 是严格 level-1 档：不读 error.txt，也不给 OCR 传任何栈派生信息。
+    # entry/stack 才需要入口与崩溃链。
+    if settings.scope in ("entry", "stack"):
+        # 对齐用 error.txt 派生的完整栈；提示词里的 entry hint 优先沿用调用方
+        # 已派生的审计（build_crash_hint），避免两处解析结果不一致。
         hint_audit = crash_audit
-    entry_hint = _ocr_entry_hint(hint_audit)
-    entry_file = _ocr_entry_file(hint_audit)
+        crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+        if not (isinstance(hint_audit, dict) and hint_audit.get("harness")):
+            hint_audit = crash_audit
+        entry_hint = _ocr_entry_hint(hint_audit)
+        entry_file = _ocr_entry_file(hint_audit)
+    else:
+        crash_audit = None
+        entry_hint = ""
+        entry_file = ""
     semaphore = getattr(args, "ocr_semaphore", _DEFAULT_OCR_SEMAPHORE)
     wait_sec = 0.0
     try:
@@ -3094,12 +3101,7 @@ def _run_ocr_safe(
     result["wait_sec"] = round(wait_sec, 3)
     brief = str(result.pop("brief", "") or "")
     if result.get("status") == "ok":
-        if int(result.get("findings_aligned") or 0) <= 0:
-            # 严格模式：没有任何 finding 落在崩溃栈上，不写 TASK.md。
-            result["brief_injected"] = False
-            result["brief_skipped"] = "no_crash_alignment"
-            log(f"[{task.task_id}] OCR brief 无栈对齐 finding，跳过注入")
-        elif brief and _append_ocr_brief(task_root, brief):
+        if brief and _append_ocr_brief(task_root, brief):
             result["brief_injected"] = True
         elif brief:
             result.update(
@@ -3108,6 +3110,16 @@ def _run_ocr_safe(
                 brief_injected=False,
             )
             log(f"[{task.task_id}] OCR brief 未通过清洗检查，已回滚")
+        else:
+            # full 档按描述相关性挑选，没有 finding 就是没东西可注入；
+            # entry/stack 档保留原来的"无栈对齐"语义。
+            result["brief_injected"] = False
+            if result.get("stack_guided"):
+                result["brief_skipped"] = "no_crash_alignment"
+                log(f"[{task.task_id}] OCR brief 无栈对齐 finding，跳过注入")
+            else:
+                result["brief_skipped"] = "no_findings"
+                log(f"[{task.task_id}] OCR 无 finding，跳过注入")
     return result
 
 
