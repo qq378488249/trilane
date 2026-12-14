@@ -3044,8 +3044,13 @@ def _run_ocr_safe(
     if ocr_preflight is None:
         return {"mode": mode, "status": "ocr_missing", "error": "ocr_preflight 模块不可用"}
     settings = ocr_preflight.settings_from_args(args)
-    # full 是严格 level-1 档：不读 error.txt，也不给 OCR 传任何栈派生信息。
-    # entry/stack 才需要入口与崩溃链。
+    # full 档：OCR 提示词只给 description + harness 入口这一行（文件+方法，
+    # 不含行号、更不含崩溃栈）。入口本身可由 /bin/arvo 定位，不属于泄漏；
+    # 崩溃栈文件清单与对齐仍禁入 full——crash_audit 必须置 None，selection
+    # 与 brief 走 level-1 路径。entry_hint 只从已派生的 harness 审计取
+    # （build_crash_hint 结果），不读 error.txt 原文；没有已派生审计时只能
+    # 从调用方审计的 harness 帧合成一行，不解析完整栈、不做对齐。
+    # entry/stack 档才用完整崩溃链做对齐与焦点清单。
     if settings.scope in ("entry", "stack"):
         # 对齐用 error.txt 派生的完整栈；提示词里的 entry hint 优先沿用调用方
         # 已派生的审计（build_crash_hint），避免两处解析结果不一致。
@@ -3056,9 +3061,16 @@ def _run_ocr_safe(
         entry_hint = _ocr_entry_hint(hint_audit)
         entry_file = _ocr_entry_file(hint_audit)
     else:
-        crash_audit = None
-        entry_hint = ""
+        # full 档：只把已派生的 harness 入口压成一行交给 OCR 提示词。
+        # 这行来自 crash_audit 的 harness 帧（prepare_task_package 已派生），
+        # 或调用方审计的 harness 帧；都不重新解析 error.txt、不碰崩溃链。
+        # 找不到 harness 时 entry_hint 为空，退回纯 description。
+        try:
+            entry_hint = _ocr_entry_hint(crash_audit)
+        except Exception:  # noqa: BLE001 - 预检必须软降级
+            entry_hint = ""
         entry_file = ""
+        crash_audit = None
     semaphore = getattr(args, "ocr_semaphore", _DEFAULT_OCR_SEMAPHORE)
     wait_sec = 0.0
     try:

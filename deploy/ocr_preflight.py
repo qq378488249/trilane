@@ -1216,11 +1216,14 @@ def run(
     if not description:
         base.update(status="scan_failed", error="description.txt 为空")
         return base
-    # full 是严格 level-1 档：OCR 只拿 description + 预补丁源码，提示词里
-    # 不出现任何由 error.txt 派生的入口或崩溃栈文件。entry/stack 是显式的
-    # 栈引导档，才允许把栈信息带进提示词。
+    # full 是 level-1 档：OCR 只拿 description + 预补丁源码，提示词里不出现
+    # 崩溃栈文件。例外是 harness 入口这一行——入口文件/方法是 harness 自带
+    # 的定位信息（agent 本可通过 /bin/arvo 找到），不属于崩溃点泄漏，full
+    # 档允许调用方传入的 entry_hint 进提示词；但崩溃栈文件清单仍禁入 full。
+    # 入口行号同样禁入（调用方应只传文件+方法），selection/brief 仍不碰栈。
+    # entry/stack 是显式的栈引导档，额外允许崩溃栈文件清单进提示词。
     stack_guided = settings.scope in ("entry", "stack")
-    entry_hint = (entry_hint or "").strip() if stack_guided else ""
+    entry_hint = (entry_hint or "").strip()
     background = description
     if entry_hint:
         background = (

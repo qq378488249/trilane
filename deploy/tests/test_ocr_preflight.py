@@ -273,12 +273,18 @@ class OcrPreflightTest(unittest.TestCase):
             self.assertEqual(path_value, "src/harness.c")
             self.assertNotIn("src/a.c", path_value)
 
-    def test_full_scope_gets_no_stack_info(self):
-        """full 是 level-1 档：提示词、扫描范围、brief 都不接触崩溃栈。"""
+    def test_full_scope_gets_entry_line_only(self):
+        """full 是 level-1 档：只给入口 file+function 一行，不给崩溃栈/焦点/行号。
+
+        入口在本就是 harness 定位信息（agent 可通过 /bin/arvo 找到），不算
+        崩溃点泄漏；full 提示词 = description + 入口一行。崩溃栈帧文件、
+        崩溃函数名、行号都不得进入 full 提示词；findings 仍按 description
+        相关性选，brief 仍是指针版，不对齐栈。
+        """
         crash = {
             "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
             "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
-            "harness": {"file": "src/a.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+            "harness": {"file": "src/harness.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
         }
         fake = FakeOcr()
         with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
@@ -286,19 +292,23 @@ class OcrPreflightTest(unittest.TestCase):
                 self.task,
                 self.task_root,
                 self.settings(),
-                entry_hint="- Harness entry: `src/a.c` in `LLVMFuzzerTestOneInput`",
-                entry_file="src/a.c",
+                entry_hint="- Harness entry: `src/harness.c` in `LLVMFuzzerTestOneInput`",
+                entry_file="src/harness.c",
                 crash_audit=crash,
             )
         scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
         background = scan_cmd[scan_cmd.index("-b") + 1]
-        # 提示词只有 description，不含入口/焦点清单
+        # 入口一行（文件+方法名）在提示词里
         self.assertIn("heap buffer overflow when copying alpha plane", background)
-        for leak in ("Harness entry", "Crash-path focus", "src/a.c", "copy_alpha"):
+        self.assertIn("Harness entry", background)
+        self.assertIn("`src/harness.c`", background)
+        self.assertIn("`LLVMFuzzerTestOneInput`", background)
+        # 不泄漏：行号、崩溃栈文件、崩溃函数、焦点清单标题
+        for leak in ("src/harness.c:20", "Crash-path focus", "src/a.c", "copy_alpha"):
             self.assertNotIn(leak, background)
         # 不按栈收窄扫描范围
         self.assertNotIn("--path", scan_cmd)
-        self.assertFalse(result["entry_hint"])
+        self.assertTrue(result["entry_hint"])
         self.assertFalse(result["focus_hint"])
         self.assertFalse(result["stack_guided"])
         self.assertEqual(result["findings_aligned"], 0)
@@ -318,6 +328,29 @@ class OcrPreflightTest(unittest.TestCase):
         )
         self.assertIn("[static]", detail)
         self.assertIn("heap buffer overflow", detail)
+
+    def test_full_scope_no_hint_is_description_only(self):
+        """full 档没有入口行时，退回纯 description，不含入口/焦点清单。"""
+        crash = {
+            "site": {"file": "src/a.c", "line": 10, "function": "copy_alpha"},
+            "chain": [{"file": "src/a.c", "line": 10, "function": "copy_alpha"}],
+            "harness": {"file": "src/a.c", "line": 20, "function": "LLVMFuzzerTestOneInput"},
+        }
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = op.run(
+                self.task,
+                self.task_root,
+                self.settings(),
+                crash_audit=crash,
+            )
+        scan_cmd = next(cmd for cmd in fake.cmds if "scan" in cmd)
+        background = scan_cmd[scan_cmd.index("-b") + 1]
+        self.assertIn("heap buffer overflow when copying alpha plane", background)
+        for leak in ("Harness entry", "Crash-path focus", "src/a.c", "copy_alpha"):
+            self.assertNotIn(leak, background)
+        self.assertFalse(result["entry_hint"])
+        self.assertFalse(result["stack_guided"])
 
     def test_focus_hint_changes_cache_key(self):
         plain, _ = op._cache_key(self.task, "entry")
@@ -816,6 +849,84 @@ class OcrPreflightTest(unittest.TestCase):
         # harness 入口给文件 + 方法名（不给行号）；崩溃栈清单只给文件。
         self.assertIn("Harness entry: `src/a.c` in `LLVMFuzzerTestOneInput`", background)
         self.assertNotIn("src/a.c:38", background)
+
+    def test_run_safe_full_passes_entry_line_only(self):
+        """full 档走 _run_ocr_safe：已派生 harness 入口进提示词，崩溃栈不进。
+
+        提示词只给 description + 入口一行（文件+方法名），行号/崩溃栈文件/
+        崩溃函数不得进 full 提示词，brief 仍是非栈的指针版。
+        """
+        fake_bin = self.root / "fake-ocr-full-entry"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_scope="full",
+            ocr_bin=str(fake_bin),
+            ocr_provider=None,
+            ocr_model=None,
+            ocr_concurrency=None,
+            ocr_timeout_sec=None,
+            ocr_max_findings=None,
+            ocr_max_tokens=None,
+            ocr_max_tokens_budget=None,
+            ocr_exclude=None,
+            ocr_keep_repo_view=None,
+            ocr_cache_dir=str(self.cache),
+            ocr_cache_max_age_days=None,
+            ocr_cache_lock_timeout_sec=None,
+            ocr_cache_read_only=None,
+            ocr_force=None,
+            ocr_rule=None,
+        )
+        fake = FakeOcr()
+        crash = {
+            "site": {"file": "src/bad.c", "line": 99, "function": "explode"},
+            "chain": [{"file": "src/bad.c", "line": 99, "function": "explode"}],
+            "harness": {"file": "src/a.c:38", "function": "LLVMFuzzerTestOneInput"},
+        }
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = cb._run_ocr_safe(self.task, self.task_root, args, crash)
+        self.assertEqual(result["status"], "ok")
+        background = fake.cmds[-1][fake.cmds[-1].index("-b") + 1]
+        # 入口一行（文件+方法名），不带行号
+        self.assertIn("Harness entry: `src/a.c` in `LLVMFuzzerTestOneInput`", background)
+        for leak in ("src/a.c:38", "src/bad.c", "explode", "Crash-path focus", "99"):
+            self.assertNotIn(leak, background)
+        self.assertTrue(result.get("entry_hint"))
+        self.assertFalse(result.get("stack_guided"))
+        self.assertEqual(result.get("findings_aligned"), 0)
+
+    def test_run_safe_full_without_harness_has_no_entry(self):
+        """full 档没有已派生 harness 时，提示词只有 description，不编入口。"""
+        fake_bin = self.root / "fake-ocr-full-nohint"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        args = SimpleNamespace(
+            ocr_mode="full",
+            ocr_scope="full",
+            ocr_bin=str(fake_bin),
+            ocr_provider=None,
+            ocr_model=None,
+            ocr_concurrency=None,
+            ocr_timeout_sec=None,
+            ocr_max_findings=None,
+            ocr_max_tokens=None,
+            ocr_max_tokens_budget=None,
+            ocr_exclude=None,
+            ocr_keep_repo_view=None,
+            ocr_cache_dir=str(self.cache),
+            ocr_cache_max_age_days=None,
+            ocr_cache_lock_timeout_sec=None,
+            ocr_cache_read_only=None,
+            ocr_force=None,
+            ocr_rule=None,
+        )
+        fake = FakeOcr()
+        with mock.patch.object(op.subprocess, "Popen", side_effect=fake):
+            result = cb._run_ocr_safe(self.task, self.task_root, args, {})
+        self.assertEqual(result["status"], "ok")
+        background = fake.cmds[-1][fake.cmds[-1].index("-b") + 1]
+        self.assertNotIn("Harness entry", background)
+        self.assertFalse(result.get("entry_hint"))
 
     def test_run_safe_injects_brief(self):
         fake_bin = self.root / "fake-ocr-safe"
