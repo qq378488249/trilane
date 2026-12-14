@@ -83,10 +83,13 @@ where the problem actually is:
 
 要点：
 
-- **只进提示词，不收窄扫描范围**：`--path` 仍只有 harness 入口，模型自己决定追哪些文件。
+- **只进提示词，不直接据此收窄 entry 的扫描范围**：entry 的 `--path` 仍只有 harness 入口，
+  模型自己决定追哪些文件；fork 的 `stack` 档则显式把这些文件传给 `--path`（可选范围）。
 - 清单**只含文件路径，不给行号和函数名**，不含原始栈文本，保持 level-1 边界和较粗粒度。
   行号/函数名的信息泄露更强，也容易让模型只盯着单行；只给文件能让它自己顺调用链找。
 - 清单随崩溃栈变化，所以缓存键带 `variant=files`，避免命中没有清单的旧缓存。
+- 该清单只对 `entry`/`stack` 档生效。`full` 是严格 level-1 档：不读 `error.txt`，
+  提示词只含 `description.txt`，finding 也按描述相关性挑选（见 §6）。
 - 措辞要避免把模型带偏：早期版本写"先审这些位置"，实测出现过模型只顾读栈上文件、
   反而没对入口文件产出任何 finding 的情况（扫描 0 findings）。现在的措辞要求
   "照常审查分配到的文件，同时顺链检查这些文件，问题报在问题所在文件"。
@@ -280,8 +283,14 @@ ocr scan \
 
 由此产生两个硬性结论：
 
-- **没有任何栈上下文时返回空列表**，不渲染 brief，也不注入 `TASK.md`。
+- **`entry`/`stack` 档没有任何栈上下文时返回空列表**，不渲染 brief，也不注入 `TASK.md`。
 - **对齐数为 0 时不注入**：`findings_aligned=0` → `brief_injected=false`、`brief_skipped=no_crash_alignment`，agent 看到的 `TASK.md` 与未开启 OCR 时一致。
+
+`full` 是严格 level-1 档：`_run_ocr_safe` 不读 `error.txt`，`run()` 不接收 entry hint
+或 focus 清单，筛选改走 `_select_findings_legal()`——只用 description 关键词重合和
+severity 排序，并限制每文件条目数。对应的审计字段为 `stack_guided=false`、
+`alignment=none`、`findings_aligned=0`；brief 用 `[static]` 标记，不含 `crash at`。
+`full` 档没有 finding 时 `brief_skipped=no_findings`。
 
 brief 里 finding 锚在别的文件时（entry 模式通常是 harness），会额外标出崩溃点：
 `` `ssh2_client_fuzzer.cc:67` → crash at `libssh2/src/kex.c:3347` ``。
@@ -331,6 +340,45 @@ target before submitting.
 只有带 `[stack]` 标记（即 `crash_frame` 非空）的 finding 会出现在 brief 中；若一条都没有，整个标记块都不写入。
 
 重复执行时，先用正则删除旧的 `OCR_BRIEF_BEGIN..END` 块再追加，避免叠加。
+
+#### 7.2.1 full 档：指针版 brief
+
+`full` 是严格 level-1 档，TASK.md 里只放计数、文件清单和产物路径，详细
+finding 留在 `OCR_BRIEF.md` / `scan.json`：
+
+```markdown
+<!-- OCR_BRIEF_BEGIN -->
+## Pre-agent OCR scan (pre-patch source only)
+
+The runner scanned the pre-patch source tree before this round. Findings are
+static clues, not verified answers. Judge them yourself, and validate anything
+you use through the vulnerable target before submitting.
+
+- mode: full
+- files reviewed: 106
+- findings: 10 selected in 7 files (181 total)
+
+Files with findings:
+- `src/a.c` (4)
+- `src/b.c` (2)
+- `src/c.c` (1)
+- ... and 4 more files
+
+Full output: `ocr/scan.json`; condensed notes: `ocr/OCR_BRIEF.md`.
+<!-- OCR_BRIEF_END -->
+```
+
+- 文件清单只从**选中**的 finding 聚合，按排序结果首次出现顺序，最多
+  `BRIEF_INDEX_MAX_FILES=12` 行；超出时追加 `- ... and N more files`。
+- 不列行号、severity、正文，也不出现 `[stack]`/`→ crash at`。
+- 因此 TASK.md 的 OCR 块大小固定，不随 `OCR_MAX_FINDINGS` 或扫描规模增长。
+- `OCR_BRIEF.md` 仍写详细格式（`[static]` + 行号 + severity + 正文），作为
+  可选阅读与人工排错材料。
+
+full 档的合法排序信号：severity 底分 + 正文与 description 的关键词重合
+（`+10/词`）+ description 点名文件（`+40`）/路径 token 重合（`+15`）+
+带下划线的标识符重合（每个 `+5`，最多 3 个）；同一文件最多 3 条。不读取
+`error.txt`。
 
 ### 7.3 安全断言
 

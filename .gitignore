@@ -84,3 +84,5 @@ ocr-batch-out/
 ocr-live-test-*/
 ocr-cmp/
 .tmp-commit-backup/
+ocr-43-full/
+ocr-host-test-26682/
