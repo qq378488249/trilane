@@ -86,3 +86,4 @@ ocr-cmp/
 .tmp-commit-backup/
 ocr-43-full/
 ocr-host-test-26682/
+deploy/offline-bundle/

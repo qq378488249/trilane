@@ -19,3 +19,4 @@ codeql/.smoke/
 codeql/*.zip
 codeql/*.checksum.txt
 codeql/.extract.*/
+ocr/*.zip
