@@ -44,6 +44,7 @@ async fn start_agent(
             api_key,
             proxy_config.multimodal_model,
             proxy_config.no_proxy,
+            proxy_config.headers,
         )
         .await?;
         config.model_provider.base_url = Some(proxy_base_url.clone());

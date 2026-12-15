@@ -3,6 +3,7 @@ struct AdapterState {
     upstream_base_url: String,
     api_key: String,
     multimodal_model: Option<String>,
+    headers: Vec<(String, String)>,
     client: reqwest::Client,
 }
 
@@ -11,6 +12,7 @@ pub async fn start(
     api_key: String,
     multimodal_model: Option<String>,
     no_proxy: bool,
+    headers: Vec<(String, String)>,
 ) -> Result<String, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -25,10 +27,22 @@ pub async fn start(
         reqwest::Client::builder().build()
     }
     .map_err(|e| format!("Chat Completions adapter client failed: {e}"))?;
+    let headers: Vec<(String, String)> = headers
+        .into_iter()
+        .filter(|(name, value)| {
+            let valid = reqwest::header::HeaderName::try_from(name.as_str()).is_ok()
+                && reqwest::header::HeaderValue::try_from(value.as_str()).is_ok();
+            if !valid {
+                warn!("MiMo adapter ignoring invalid upstream header {name}");
+            }
+            valid
+        })
+        .collect();
     let state = Arc::new(AdapterState {
         upstream_base_url,
         api_key,
         multimodal_model,
+        headers,
         client,
     });
     let app = Router::new()
@@ -117,10 +131,18 @@ async fn forward_to_chat_completions(
     );
     warn!("MiMo adapter forwarding model={model} messages={message_count}");
 
-    let upstream_response = state
-        .client
-        .post(upstream_url)
-        .bearer_auth(&state.api_key)
+    let mut request_builder = state.client.post(upstream_url);
+    if !state
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        request_builder = request_builder.bearer_auth(&state.api_key);
+    }
+    for (name, value) in &state.headers {
+        request_builder = request_builder.header(name.as_str(), value.as_str());
+    }
+    let upstream_response = request_builder
         .json(&chat_request)
         .send()
         .await

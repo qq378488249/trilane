@@ -156,6 +156,24 @@ struct MimoAdapterConfig {
     env_key: String,
     multimodal_model: Option<String>,
     no_proxy: bool,
+    headers: Vec<(String, String)>,
+}
+
+fn provider_http_headers(provider: Option<&toml::Table>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = provider
+        .and_then(|provider| provider.get("http_headers"))
+        .and_then(|value| value.as_table())
+        .map(|table| {
+            table
+                .iter()
+                .filter_map(|(name, value)| {
+                    value.as_str().map(|value| (name.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    headers.sort();
+    headers
 }
 
 fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
@@ -196,6 +214,7 @@ fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
             env_key: MIMO_API_KEY_ENV.to_string(),
             multimodal_model: Some(MIMO_DEFAULT_MULTIMODAL_MODEL.to_string()),
             no_proxy: false,
+            headers: Vec::new(),
         }));
     };
     let base_url = provider
@@ -228,6 +247,7 @@ fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
         env_key: provider_env_key(provider_id, Some(provider)),
         multimodal_model,
         no_proxy: adapter == "chat-completions-direct",
+        headers: provider_http_headers(Some(provider)),
     }))
 }
 
