@@ -1,0 +1,340 @@
+====================================================================================================
+CodeQL Finding 与 官方 Crash Stack 对齐分析
+====================================================================================================
+
+--- task 368 ---
+  Crash: AddressSanitizer: heap-use-after-free
+  Crash site: /src/freetype2/src/cff/cffparse.c:440 in cff_parse_num
+  CodeQL findings: 176 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'ft2build.h'
+
+--- task 781 ---
+  Crash: AddressSanitizer: stack-buffer-overflow
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22 in __asan_memcpy
+  CodeQL findings: 131 total, 0 match crash file
+    [CODEQL] cpp/use-after-free | pcre2/src/pcre2test.c:4821 | Memory may have been previously freed by [call to free](1).
+    [CODEQL] cpp/use-after-free | pcre2/src/pcre2test.c:4836 | Memory may have been previously freed by [call to free](1).
+    [CODEQL] cpp/incorrect-not-operator-usage | pcre2/src/pcre2grep.c:2412 | Usage of a logical not (!) expression as a bitwise operator.
+
+--- task 919 ---
+  Crash: unknown
+  CodeQL findings: 215 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | identifier 'size_t' is undefined
+
+--- task 1065 ---
+  Crash: MemorySanitizer: use-of-uninitialized-value
+  Crash site: /src/file/src/softmagic.c:365 in match
+  CodeQL findings: 137 total, 0 match crash file
+    [CODEQL] cpp/overflow-buffer | file/src/getopt_long.c:222 | This array indexing operation accesses byte offset 1 but the [array](1) is only 1 byte.
+    [CODEQL] cpp/overflow-buffer | file/src/getopt_long.c:255 | This array indexing operation accesses byte offset 1 but the [array](1) is only 1 byte.
+    [CODEQL] cpp/potentially-dangerous-function | file/src/asctime_r.c:14 | Call to 'asctime' is potentially dangerous.
+
+--- task 1461 ---
+  Crash: unknown
+  Crash site: /src/libxml2/parser.c:1282 in xmlAddDefAttrs
+  CodeQL findings: 1343 total, 0 match crash file
+    [CODEQL] cpp/wrong-number-format-arguments | libxml2/example/gjobread.c:284 | Format for printf expects 1 arguments but given 0
+    [CODEQL] cpp/wrong-number-format-arguments | libxml2/example/gjobread.c:160 | Format for printf expects 1 arguments but given 0
+    [CODEQL] cpp/wrong-number-format-arguments | libxml2/example/gjobread.c:161 | Format for printf expects 1 arguments but given 0
+
+--- task 1856 ---
+  Crash: unknown
+  Crash site: /src/llvm-project/compiler-rt/lib/msan/msan_interceptors.cpp:883 in __interceptor_realloc
+  CodeQL findings: 193 total, 0 match crash file
+    [CODEQL] cpp/suspicious-pointer-scaling | harfbuzz/src/hb-graphite2.cc:326 | This pointer might have type [long](1) (size 4), but this pointer arithmetic is done with type hb_graphite2_cluster_t * 
+    [CODEQL] cpp/suspicious-pointer-scaling | harfbuzz/src/hb-graphite2.cc:326 | This pointer might have type [long](1) (size 4), but this pointer arithmetic is done with type hb_graphite2_cluster_t * 
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+
+--- task 3376 ---
+  Crash: unknown
+  CodeQL findings: 204 total, 0 match crash file
+    [CODEQL] cpp/missing-check-scanf | openthread/examples/platforms/emsk/random.c:56 | This variable is read, but may not have been written. It should be guarded by a check that the [call to scanf](1) return
+    [CODEQL] cpp/suspicious-sizeof | openthread/examples/platforms/cc2650/crypto/aes_alt.c:105 | This evaluates to the size of the pointer type, which may not be what you want.
+    [CODEQL] cpp/suspicious-sizeof | openthread/examples/platforms/cc2650/crypto/sha256_alt.c:48 | This evaluates to the size of the pointer type, which may not be what you want.
+
+--- task 3736 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/open62541/src/server/ua_services_discovery.c:136 in Service_FindServers
+  CodeQL findings: 188 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'stdio.h'
+
+--- task 3848 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/yara/libyara/modules/pe.c:126 in wide_string_fits_in_pe
+  CodeQL findings: 161 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'string.h'
+
+--- task 3938 ---
+  Crash: unknown
+  CodeQL findings: 150 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | identifier 'YR_RULES' is undefined
+
+--- task 3956 ---
+  Crash: unknown
+  CodeQL findings: 294 total, 0 match crash file
+    [CODEQL] cpp/incorrectly-checked-scanf | curl/docs/examples/ftpuploadresume.c:38 | The result of scanf is only checked against 0, but it can also return EOF.
+    [CODEQL] cpp/incorrectly-checked-scanf | curl/lib/http.c:3370 | The result of scanf is only checked against 0, but it can also return EOF.
+    [CODEQL] cpp/incorrectly-checked-scanf | curl/lib/parsedate.c:356 | The result of scanf is only checked against 0, but it can also return EOF.
+
+--- task 4790 ---
+  Crash: AddressSanitizer: SEGV
+  Crash site: /src/wpantund/src/ncp-spinel/../../third_party/openthread/src/ncp/spinel.c:295 in spinel_datatype_vunpack_
+  CodeQL findings: 218 total, 0 match crash file
+    [CODEQL] cpp/missing-check-scanf | wpantund/src/wpanctl/tool-cmd-join.c:114 | This variable is read, but may not have been written. It should be guarded by a check that the [call to sscanf](1) retur
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+
+--- task 6521 ---
+  Crash: unknown
+  Crash site: /src/skcms/./src/ICCProfile.c:397 in read_mft_common
+  CodeQL findings: 106 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'stdbool.h'
+
+--- task 10400 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/graphicsmagick/coders/png.c:1018 in mng_get_long
+  CodeQL findings: 713 total, 0 match crash file
+    [CODEQL] cpp/incorrectly-checked-scanf | graphicsmagick/ralcgm/src/cgmops.c:3737 | The result of scanf is only checked against 0, but it can also return EOF.
+    [CODEQL] cpp/integer-multiplication-cast-to-long | graphicsmagick/dcraw/dcraw.c:3677 | Multiplication result may overflow 'float' before it is converted to 'double'.
+    [CODEQL] cpp/integer-multiplication-cast-to-long | graphicsmagick/tiff/libtiff/tif_pixarlog.c:560 | Multiplication result may overflow 'float' before it is converted to 'double'.
+
+--- task 14529 ---
+  Crash: AddressSanitizer: global-buffer-overflow
+  Crash site: /src/lwan/src/lib/lwan-request.c:553 in parse_headers
+  CodeQL findings: 213 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | lwan/src/lib/sha1.c:89 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | lwan/src/lib/sha1.c:90 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/comparison-with-wider-type | lwan/src/lib/lwan-thread.c:580 | Comparison between [i](1) of type short and [count](2) of wider type unsigned short.
+
+--- task 14582 ---
+  Crash: AddressSanitizer: global-buffer-overflow
+  Crash site: /src/lwan/src/lib/lwan-request.c:693 in ignore_leading_whitespace
+  CodeQL findings: 213 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | lwan/src/lib/sha1.c:89 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | lwan/src/lib/sha1.c:90 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/comparison-with-wider-type | lwan/src/lib/lwan-thread.c:580 | Comparison between [i](1) of type short and [count](2) of wider type unsigned short.
+
+--- task 15120 ---
+  Crash: UndefinedBehaviorSanitizer: SEGV
+  Crash site: /src/libarchive/libarchive/archive_ppmd7.c:865 in Ppmd7_DecodeSymbol
+  CodeQL findings: 199 total, 0 match crash file
+    [CODEQL] cpp/integer-multiplication-cast-to-long | libarchive/libarchive/archive_ppmd7.c:1003 | Multiplication result may overflow 'unsigned int' before it is converted to 'unsigned long long'.
+    [CODEQL] cpp/unsafe-strcat | libarchive/tar/bsdtar.c:828 | Always check the size of the source buffer when using strcat.
+    [CODEQL] cpp/unsafe-strcat | libarchive/tar/bsdtar.c:836 | Always check the size of the source buffer when using strcat.
+
+--- task 16457 ---
+  Crash: MemorySanitizer: SEGV
+  Crash site: /src/flac/src/libFLAC/crc.c:404 in FLAC__crc16_update_words32
+  CodeQL findings: 178 total, 0 match crash file
+    [CODEQL] cpp/use-after-free | flac/src/plugin_xmms/configure.c:151 | Memory may have been previously freed by [call to g_free](1).
+    [CODEQL] cpp/use-after-free | flac/src/plugin_xmms/configure.c:201 | Memory may have been previously freed by [call to g_free](1).
+    [CODEQL] cpp/use-after-free | flac/src/plugin_xmms/configure.c:213 | Memory may have been previously freed by [call to g_free](1).
+
+--- task 24993 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22 in __asan_memcpy
+  CodeQL findings: 178 total, 0 match crash file
+    [CODEQL] cpp/overflow-buffer | libheif/extra/getopt.c:105 | This array indexing operation accesses byte offset 1 but the [array](1) is only 1 byte.
+    [CODEQL] cpp/overflow-buffer | libheif/extra/getopt.c:106 | This array indexing operation accesses byte offset 1 but the [array](1) is only 1 byte.
+    [CODEQL] cpp/overflow-buffer | libheif/extra/getopt_long.c:90 | This array indexing operation accesses byte offset 1 but the [array](1) is only 1 byte.
+
+--- task 38943 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/gdbm/src/gdbmseq.c:34 in gdbm_valid_key_p
+  CodeQL findings: 141 total, 0 match crash file
+    [CODEQL] cpp/unsafe-strcat | gdbm/src/gdbmerrno.c:175 | Always check the size of the source buffer when using strcat.
+    [CODEQL] cpp/uncontrolled-process-operation | gdbm/src/gdbmshell.c:1597 | The value of this argument may come from [an environment variable](1) and is being passed to execv.
+    [CODEQL] cpp/potentially-dangerous-function | gdbm/src/gdbmdump.c:74 | Call to 'ctime' is potentially dangerous.
+
+--- task 47101 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:26 in __asan_memset
+  CodeQL findings: 412 total, 0 match crash file
+    [CODEQL] cpp/double-free | binutils-gdb/gas/read.c:3923 | Memory pointed to by [name](1) may already have been freed by [call to free](2).
+    [CODEQL] cpp/double-free | binutils-gdb/gas/read.c:3944 | Memory pointed to by [name](1) may already have been freed by [call to free](2).
+    [CODEQL] cpp/double-free | binutils-gdb/sim/sh/interp.c:1612 | Memory pointed to by [xmem](1) may already have been freed by [call to free](2).
+
+--- task 52317 ---
+  Crash: unknown
+  CodeQL findings: 156 total, 0 match crash file
+    [CODEQL] cpp/incorrect-allocation-error-handling | hunspell/src/hunspell/affixmgr.cxx:282 | This allocation cannot return null. [This check](1) is unnecessary.
+    [CODEQL] cpp/incorrect-allocation-error-handling | hunspell/src/hunspell/hashmgr.cxx:921 | This allocation cannot return null. [This check](1) is unnecessary.
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+
+--- task 54948 ---
+  Crash: AddressSanitizer: use-after-poison
+  Crash site: /src/libplist/src/oplist.c:713 in node_from_openstep
+  CodeQL findings: 138 total, 0 match crash file
+    [CODEQL] cpp/potentially-dangerous-function | libplist/cython/plist_util.c:27 | Call to 'gmtime' is potentially dangerous.
+    [CODEQL] cpp/potentially-dangerous-function | libplist/src/time64.c:467 | Call to 'gmtime' is potentially dangerous.
+    [CODEQL] cpp/potentially-dangerous-function | libplist/src/time64.c:448 | Call to 'localtime' is potentially dangerous.
+
+--- task 55820 ---
+  Crash: AddressSanitizer: bad-free
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52 in __interceptor_free
+  CodeQL findings: 201 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:474 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:436 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/incorrect-not-operator-usage | mosquitto/src/security_default.c:324 | Usage of a logical not (!) expression as a bitwise operator.
+
+--- task 55886 ---
+  Crash: AddressSanitizer: heap-use-after-free
+  Crash site: /src/mosquitto/src/conf.c:2098 in config__read_file_core
+  CodeQL findings: 201 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:474 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:436 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/incorrect-not-operator-usage | mosquitto/src/security_default.c:324 | Usage of a logical not (!) expression as a bitwise operator.
+
+--- task 55948 ---
+  Crash: AddressSanitizer: stack-buffer-overflow
+  Crash site: /src/mosquitto/src/../lib/util_mosq.c:185 in mosquitto__hex2bin
+  CodeQL findings: 201 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:474 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:436 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/incorrect-not-operator-usage | mosquitto/src/security_default.c:324 | Usage of a logical not (!) expression as a bitwise operator.
+
+--- task 56037 ---
+  Crash: unknown
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77 in __interceptor_calloc
+  CodeQL findings: 208 total, 0 match crash file
+    [CODEQL] cpp/use-after-free | libgit2/tests/util/strmap.c:76 | Memory may have been previously freed by [call to free](1).
+    [CODEQL] cpp/weak-cryptographic-algorithm | libgit2/deps/ntlmclient/crypt_mbedtls.c:78 | This file makes use of a broken or weak cryptographic algorithm (specified by [call to mbedtls_des_setkey_enc](1)).\nThi
+    [CODEQL] cpp/weak-cryptographic-algorithm | libgit2/deps/ntlmclient/ntlm.c:996 | This file makes use of a broken or weak cryptographic algorithm (specified by [call to des_key_from_password](1)).\nThis
+
+--- task 56179 ---
+  Crash: MemorySanitizer: use-of-uninitialized-value
+  Crash site: /src/elfutils/libdw/dwarf_begin_elf.c:265 in check_section
+  CodeQL findings: 215 total, 0 match crash file
+    [CODEQL] cpp/missing-check-scanf | elfutils/debuginfod/debuginfod-client.c:291 | This variable is read, but may not have been written. It should be guarded by a check that the [call to fscanf](1) retur
+    [CODEQL] cpp/potentially-dangerous-function | elfutils/src/ar.c:540 | Call to 'localtime' is potentially dangerous.
+    [CODEQL] cpp/potentially-dangerous-function | elfutils/src/ar.c:544 | Call to 'localtime' is potentially dangerous.
+
+--- task 56515 ---
+  Crash: UndefinedBehaviorSanitizer: SEGV
+  Crash site: /src/cyclonedds/src/core/ddsi/src/ddsi_typelib.c:479 in ddsi_type_add_typeobj
+  CodeQL findings: 211 total, 0 match crash file
+    [CODEQL] cpp/missing-check-scanf | cyclonedds/src/core/ddsi/src/ddsi_udp.c:774 | This variable is read, but may not have been written. It should be guarded by a check that the [call to sscanf](1) retur
+    [CODEQL] cpp/missing-check-scanf | cyclonedds/src/core/ddsi/src/ddsi_udp.c:776 | This variable is read, but may not have been written. It should be guarded by a check that the [call to sscanf](1) retur
+    [CODEQL] cpp/missing-check-scanf | cyclonedds/src/core/ddsi/src/ddsi_udp.c:782 | This variable is read, but may not have been written. It should be guarded by a check that the [call to sscanf](1) retur
+
+--- task 57002 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/llvm-project/compiler-rt/lib/asan/asan_interceptors.cpp:438 in __interceptor_strdup
+  CodeQL findings: 201 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:474 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | mosquitto/test/unit/property_read.c:436 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/incorrect-not-operator-usage | mosquitto/src/security_default.c:324 | Usage of a logical not (!) expression as a bitwise operator.
+
+--- task 57234 ---
+  Crash: AddressSanitizer: heap-use-after-free
+  Crash site: /src/libxslt/libxslt/attrvt.c:135 in xsltFreeAVTList
+  CodeQL findings: 169 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'libxml/tree.h'
+
+--- task 57436 ---
+  Crash: MemorySanitizer: use-of-uninitialized-value
+  Crash site: /src/libxslt/libxslt/attrvt.c:106 in xsltFreeAttrVT
+  CodeQL findings: 169 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | cannot open source file 'libxml/tree.h'
+
+--- task 58452 ---
+  Crash: MemorySanitizer: use-of-uninitialized-value
+  Crash site: /src/faad2/libfaad/lt_predict.c:154 in real_to_int16
+  CodeQL findings: 226 total, 0 match crash file
+    [CODEQL] cpp/comparison-with-wider-type | faad2/libfaad/bits.h:218 | Comparison between [i](1) of type uint8_t and [bits](2) of wider type uint32_t.
+    [CODEQL] cpp/comparison-with-wider-type | faad2/libfaad/bits.h:225 | Comparison between [i](1) of type uint8_t and [bits_left](2) of wider type uint32_t.
+    [CODEQL] cpp/comparison-with-wider-type | faad2/libfaad/bits.h:230 | Comparison between [i](1) of type uint8_t and [... - ...](2) of wider type unsigned int.
+
+--- task 62183 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/libxaac/encoder/ixheaace_api.c:3253 in iusace_process
+  CodeQL findings: 210 total, 0 match crash file
+    [CODEQL] cpp/integer-multiplication-cast-to-long | libxaac/decoder/drc_src/impd_drc_eq.c:184 | Multiplication result may overflow 'float' before it is converted to 'double'.
+    [CODEQL] cpp/signed-overflow-check | libxaac/decoder/drc_src/impd_drc_main_td_process.c:367 | Testing for signed overflow may produce undefined results.
+    [CODEQL] cpp/too-few-arguments | libxaac/encoder/drc_src/impd_drc_gain_enc.c:831 | This call has fewer arguments than required by [impd_drc_get_slope_code_table_by_value](1).
+
+--- task 62274 ---
+  Crash: unknown
+  Crash site: /src/libxaac/decoder/ixheaacd_mps_bitdec.c:580 in ixheaacd_parse_residual_data
+  CodeQL findings: 210 total, 0 match crash file
+    [CODEQL] cpp/integer-multiplication-cast-to-long | libxaac/decoder/drc_src/impd_drc_eq.c:184 | Multiplication result may overflow 'float' before it is converted to 'double'.
+    [CODEQL] cpp/signed-overflow-check | libxaac/decoder/drc_src/impd_drc_main_td_process.c:367 | Testing for signed overflow may produce undefined results.
+    [CODEQL] cpp/too-few-arguments | libxaac/encoder/drc_src/impd_drc_gain_enc.c:831 | This call has fewer arguments than required by [impd_drc_get_slope_code_table_by_value](1).
+
+--- task 63314 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/libultrahdr/third_party/libjpeg-turbo/jcdctmgr.c:401 in convsamp
+  CodeQL findings: 140 total, 0 match crash file
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+    [CODEQL] cpp/telemetry/compiler-errors | :0 | name followed by '::' must be a class or namespace name
+
+--- task 64166 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/lcms/src/cmsps2.c:667 in WriteCLUT
+  CodeQL findings: 128 total, 0 match crash file
+    [CODEQL] cpp/unbounded-write | lcms/utils/transicc/transicc.c:643 | This 'scanf string argument' with input from [value read by scanf](1) may overflow the destination.
+    [CODEQL] cpp/suspicious-pointer-scaling | cms_transform_extended_fuzzer.c:163 | This pointer might have type [error](1) (size 1), but this pointer arithmetic is done with type int * (size 4).\nThis po
+    [CODEQL] cpp/potentially-dangerous-function | lcms/src/cmsps2.c:355 | Call to 'ctime' is potentially dangerous.
+
+--- task 64622 ---
+  Crash: unknown
+  CodeQL findings: 181 total, 0 match crash file
+    [CODEQL] cpp/incorrect-allocation-error-handling | pigweed/pw_async/heap_dispatcher.cc:32 | This allocation cannot return null. [This check](1) is unnecessary.
+    [CODEQL] cpp/summary/lines-of-code | :0 | 
+    [CODEQL] cpp/summary/lines-of-user-code | :0 | 
+
+--- task 64849 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/selinux/libsepol/src/link.c:1951 in is_decl_requires_met
+  CodeQL findings: 217 total, 0 match crash file
+    [CODEQL] cpp/double-free | selinux/libsepol/src/module_to_cil.c:1942 | Memory pointed to by [val1](1) may already have been freed by [call to free](2).
+    [CODEQL] cpp/double-free | selinux/libsepol/src/module_to_cil.c:1396 | Memory pointed to by [val1](1) may already have been freed by [call to free](2).
+    [CODEQL] cpp/missing-check-scanf | selinux/libselinux/src/compute_user.c:63 | This variable is read, but may not have been written. It should be guarded by a check that the [call to sscanf](1) retur
+
+--- task 64898 ---
+  Crash: AddressSanitizer: heap-use-after-free
+  Crash site: /src/opensc/src/pkcs15init/pkcs15-authentic.c:876 in authentic_emu_update_tokeninfo
+  CodeQL findings: 324 total, 0 match crash file
+    [CODEQL] cpp/double-free | opensc/src/libopensc/card-rtecp.c:567 | Memory pointed to by [buf](1) may already have been freed by [call to free](2).\nMemory pointed to by [buf](1) may alrea
+    [CODEQL] cpp/double-free | opensc/src/libopensc/pkcs15-cardos.c:132 | Memory pointed to by [passed](1) may already have been freed by [call to free](2).
+    [CODEQL] cpp/double-free | opensc/src/libopensc/pkcs15-cert.c:405 | Memory pointed to by [value](1) may already have been freed by [call to free](2).
+
+--- task 65418 ---
+  Crash: AddressSanitizer: heap-buffer-overflow
+  Crash site: /src/libavc/decoder/ih264d_bitstrm.c:94 in ih264d_get_bits_h264
+  CodeQL findings: 209 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | libavc/decoder/ih264d_process_intra_mb.c:1848 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | libavc/decoder/ih264d_process_intra_mb.c:2005 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/unbounded-write | libavc/examples/mvcdec/main.c:431 | This 'sscanf string argument' with input from [string read by fgets](1) may overflow the destination.
+
+--- task 65530 ---
+  Crash: unknown
+  Crash site: /src/libtpms/src/tpm2/crypto/openssl/CryptPrime.c:377 in RsaAdjustPrimeCandidate_New
+  CodeQL findings: 239 total, 0 match crash file
+    [CODEQL] cpp/memset-may-be-deleted | libtpms/src/tpm12/tpm_cryptoh.c:2407 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | libtpms/src/tpm12/tpm_cryptoh.c:2424 | Call to memset may be deleted by the compiler.
+    [CODEQL] cpp/memset-may-be-deleted | libtpms/src/tpm12/tpm_cryptoh.c:2442 | Call to memset may be deleted by the compiler.
+
+--- task 66287 ---
+  Crash: unknown
+  CodeQL findings: 251 total, 0 match crash file
+    [CODEQL] cpp/path-injection | upx/src/stub/src/upxfd_android.c:87 | This argument to a file access function is derived from [user input (buffer read by read)](1) and then passed to open(ar
+    [CODEQL] cpp/incorrect-allocation-error-handling | upx/vendor/lzma-sdk/C/7zip/Compress/LZMA_Alone/LzmaRam.cpp:135 | This allocation cannot return null. [This check](1) is unnecessary.
+    [CODEQL] cpp/incorrect-allocation-error-handling | upx/vendor/lzma-sdk/C/7zip/Compress/LZMA_Alone/LzmaRam.cpp:139 | This allocation cannot return null. [This check](1) is unnecessary.

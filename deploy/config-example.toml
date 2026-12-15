@@ -1,0 +1,74 @@
+# ~/.trilane/config.toml 示例（跑批用，以实际端点为准）
+# 原则：顶层 model 决定"用哪个模型名"；model_provider 决定"去哪个端点"；
+#       两者缺一不可，[model_providers.*] 段内没有 model 字段。
+
+# ── 决定"用哪个模型" ─────────────────────────────────────
+# 这是发给端点的模型 slug，CLI 的 --model 覆盖它（model.or(cfg.model)）。
+# 不写则用模型目录的默认模型（default_model_from_available），自建端点一般必须写。
+model = "deepseek-v4.1-flash"
+
+# 审查子任务专用模型；不写则复用 model。安全审查场景可单独指定。
+#review_model = "deepseek-v4.1-flash"
+
+# 推理强度：minimal/low/medium/high/xhigh。按任务难度调，越高越慢但越准。
+model_reasoning_effort = "medium"
+
+# ── 决定"去哪个端点" ─────────────────────────────────────
+# 在 [model_providers.*] 表里按 key 查段；查不到直接报错退出。不写默认 "openai"。
+model_provider = "opencode"
+
+# ── 窗口与自动压缩（覆盖元数据，非"选模型"） ────────────
+# 覆盖模型目录元数据的 context_window；模型名查不到时走 fallback（272k），靠它抬升。
+# 会被元数据的 max_context_window 钳制（min）。
+model_context_window = 1048576
+
+# 自动压缩触发阈值（token）。total 时生效值为 min(此值, 90% × 有效窗口)；
+# body_after_prefix 时此值按"当前窗口前缀之后的增长量"比较，且总用量仍受
+# 95% × 有效窗口硬上限约束。两种方式都不忽略此值，只是计费口径不同。
+model_auto_compact_token_limit = 550000
+model_auto_compact_token_limit_scope = "body_after_prefix"
+
+# ── provider 段（key=opencode 与上面的 model_provider 对应） ──
+[model_providers.opencode]
+# 仅展示名，不参与路由。
+name = "OpenCode Go"
+
+# 本地/自建端点的 API 基址。内置 openai 段可不写，走默认。
+base_url = "https://opencode.ai/zen/go/v1"
+
+# 线协议：当前核心只支持 "responses"。若端点只提供 Chat Completions，
+# 保持 wire_api = "responses"，另设 adapter = "chat-completions" 由 trilane-gui
+# 在进程内转换（不要写 wire_api = "chat-completions"，配置会加载失败）。
+wire_api = "responses"
+#adapter = "chat-completions"
+
+# 从哪个环境变量取 API key（跑批时由容器注入 TRILANE_MODEL_API_KEY 等）。
+#env_key = "OPENCODE_API_KEY"
+
+# 是否需要 OpenAI 登录态；自建端点填 false。
+requires_openai_auth = false
+# 是否走 WebSocket 传输；HTTPS-only 端点填 false。
+supports_websockets = false
+
+# 额外请求头（如某些网关要求会话头）。
+#http_headers = { "x-opencode-session" = "trilane-local-session" }
+
+# 重试与空闲（写在被选中的这段才生效，写别的段没用）：
+# request_max_retries：HTTP 层失败重试次数，默认 8。
+# stream_max_retries：流断开重连次数，默认 10。
+# ⚠ 都不要设成 100 万——那等于无上限，只剩墙钟刹车（之前 852 次重试就是这么刷的）。
+request_max_retries = 8
+stream_max_retries = 10
+# 流空闲超时（毫秒）：900s = 900000。挂起型失败会等满它才报错。
+#stream_idle_timeout_ms = 900000
+
+# ── 第二个 provider（未被 model_provider 选中时完全不生效，仅作切换备用） ──
+#model_providers.backup = { name = "Backup", base_url = "http://127.0.0.1:3000/v1", wire_api = "responses" }
+
+# ── 常见误解 ─────────────────────────────────────────────
+# 1) [model_providers.*].model —— 不存在这个字段！ModelProviderInfo 结构里
+#    没有 model，核心配置不识别它（写了不会生效）。顶层 model 才是选模型的字段。
+#    README 旧示例里的 provider 段内 model = "..." 是错的，以本文件为准。
+# 2) multimodal_model —— 只是 trilane-gui 的设置项，核心 config.toml 不识别；
+#    写了不会生效。批跑不要写。
+# 3) 同一字段写多处：以"被选中段 + 顶层覆盖"为准；未选中段的值永远不读。

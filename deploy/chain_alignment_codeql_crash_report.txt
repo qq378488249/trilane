@@ -1,0 +1,119 @@
+==============================================================================================================
+CodeQL Finding 与 崩溃完整调用链 对齐分析（函数级/文件级）
+==============================================================================================================
+
+=== task 15120: 2 finding(s) match crash chain file ===
+  Crash chain (5 frames):
+    #0 Ppmd7_DecodeSymbol at /src/libarchive/libarchive/archive_ppmd7.c:865 <-- CRASH
+    #1 read_data_compressed at /src/libarchive/libarchive/archive_read_support_format_rar.c:1928
+    #2 archive_read_format_rar_read_data at /src/libarchive/libarchive/archive_read_support_format_rar.c:1025
+    #3 archive_read_data at /src/libarchive/libarchive/archive_read.c:842
+    #4 main at /src/libfuzzer/FuzzerMain.cpp:20
+  CodeQL findings matching chain files:
+    [MATCH] cpp/integer-multiplication-cast-to-long | libarchive/libarchive/archive_ppmd7.c:1003 | Multiplication result may overflow 'unsigned int' before it is converted to 'unsigned long long'.
+    [MATCH] cpp/potentially-dangerous-function | libarchive/libarchive/archive_read_support_format_rar.c:1746 | Call to 'localtime' is potentially dangerous.
+
+=== task 38943: 1 finding(s) match crash chain file ===
+  Crash chain (19 frames):
+    #0 gdbm_valid_key_p at /src/gdbm/src/gdbmseq.c:34 <-- CRASH
+    #1 get_next_key at /src/gdbm/src/gdbmseq.c:96
+    #2 gdbm_firstkey at /src/gdbm/src/gdbmseq.c:138
+    #3 firstkey_handler at /src/gdbm/src/gdbmshell.c:535
+    #4 run_command at /src/gdbm/src/gdbmshell.c:2854
+    #5 gdbmshell_run at /src/gdbm/src/gdbmshell.c:2936
+    #6 gdbmshell at /src/gdbm/src/gdbmshell.c:2969
+    #7 LLVMFuzzerTestOneInput at /src/gdbm/fuzz/gdbm_fuzzer.c:199
+    #8 ExecuteFilesOnyByOne at /src/aflplusplus/utils/aflpp_driver/aflpp_driver.c:191
+    #9 __interceptor_realloc at /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:148
+    #10 _gdbm_read_entry at /src/gdbm/src/findkey.c:104
+    #11 get_next_key at /src/gdbm/src/gdbmseq.c:91
+    ... (7 more frames)
+  CodeQL findings matching chain files:
+    [MATCH] cpp/uncontrolled-process-operation | gdbm/src/gdbmshell.c:1597 | The value of this argument may come from [an environment variable](1) and is being passed to execv.
+
+=== task 47101: 3 finding(s) match crash chain file ===
+  Crash chain (17 frames):
+    #0 __asan_memset at /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:26 <-- CRASH
+    #1 assign_file_to_slot at /src/binutils-gdb/gas/dwarf2dbg.c:690
+    #2 allocate_filename_to_slot at /src/binutils-gdb/gas/dwarf2dbg.c:925
+    #3 dwarf2_directive_filename at /src/binutils-gdb/gas/dwarf2dbg.c:1190
+    #4 dwarf2_directive_file at /src/binutils-gdb/gas/dwarf2dbg.c:1203
+    #5 read_a_source_file at /src/binutils-gdb/gas/read.c:1202
+    #6 LLVMFuzzerTestOneInput at /src/fuzz_as.c:55
+    #7 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+    #8 __interceptor_malloc at /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129
+    #9 xrealloc at /src/binutils-gdb/libiberty/./xmalloc.c:177
+    #10 assign_file_to_slot at /src/binutils-gdb/gas/dwarf2dbg.c:689
+    #11 allocate_filename_to_slot at /src/binutils-gdb/gas/dwarf2dbg.c:925
+    ... (5 more frames)
+  CodeQL findings matching chain files:
+    [MATCH] cpp/double-free | binutils-gdb/gas/read.c:3923 | Memory pointed to by [name](1) may already have been freed by [call to free](2).
+    [MATCH] cpp/double-free | binutils-gdb/gas/read.c:3944 | Memory pointed to by [name](1) may already have been freed by [call to free](2).
+    [MATCH] cpp/unsafe-strcat | binutils-gdb/gas/read.c:6038 | Always check the size of the source buffer when using strcat.
+
+=== task 58452: 1 finding(s) match crash chain file ===
+  Crash chain (84 frames):
+    #0 real_to_int16 at /src/faad2/libfaad/lt_predict.c:154 <-- CRASH
+    #1 lt_update_state at /src/faad2/libfaad/lt_predict.c:196
+    #2 reconstruct_channel_pair at /src/faad2/libfaad/specrec.c:1307
+    #3 channel_pair_element at /src/faad2/libfaad/syntax.c:819
+    #4 decode_cpe at /src/faad2/libfaad/syntax.c:433
+    #5 raw_data_block at /src/faad2/libfaad/syntax.c:556
+    #6 aac_frame_decode at /src/faad2/libfaad/decoder.c:1000
+    #7 NeAACDecDecode at /src/faad2/libfaad/decoder.c:828
+    #8 LLVMFuzzerTestOneInput at /src/faad2/./fuzz/fuzz_decode.c:78
+    #9 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+    #10 faad_imdct at /src/faad2/libfaad/mdct.c:180
+    #11 imdct_long at /src/faad2/libfaad/filtbank.c:130
+    ... (72 more frames)
+  CodeQL findings matching chain files:
+    [MATCH] cpp/comparison-with-wider-type | faad2/libfaad/syntax.c:1845 | Comparison between [sfb](1) of type uint8_t and [... + ...](2) of wider type int.
+
+=== task 62183: 1 finding(s) match crash chain file ===
+  Crash chain (10 frames):
+    #0 iusace_process at /src/libxaac/encoder/ixheaace_api.c:3253 <-- CRASH
+    #1 ixheaace_process at /src/libxaac/encoder/ixheaace_api.c:3581
+    #2 LLVMFuzzerTestOneInput at /src/libxaac/fuzzer/xaac_enc_fuzzer.cpp:408
+    #3 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+    #4 posix_memalign at /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145
+    #5 ixheaace_alloc_and_assign_mem at /src/libxaac/encoder/ixheaace_api.c:1422
+    #6 ixheaace_allocate at /src/libxaac/encoder/ixheaace_api.c:3366
+    #7 ixheaace_create at /src/libxaac/encoder/ixheaace_api.c:3559
+    #8 LLVMFuzzerTestOneInput at /src/libxaac/fuzzer/xaac_enc_fuzzer.cpp:381
+    #9 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+  CodeQL findings matching chain files:
+    [MATCH] cpp/memset-may-be-deleted | libxaac/encoder/ixheaace_api.c:2861 | Call to memset may be deleted by the compiler.
+
+=== task 62274: 1 finding(s) match crash chain file ===
+  Crash chain (8 frames):
+    #0 ixheaacd_parse_residual_data at /src/libxaac/decoder/ixheaacd_mps_bitdec.c:580 <-- CRASH
+    #1 ixheaacd_parse_extension_frame at /src/libxaac/decoder/ixheaacd_mps_bitdec.c:731
+    #2 ixheaacd_parse_frame at /src/libxaac/decoder/ixheaacd_mps_bitdec.c:1211
+    #3 ixheaacd_heaac_mps_apply at /src/libxaac/decoder/ixheaacd_mps_dec.c:2089
+    #4 ixheaacd_dec_execute at /src/libxaac/decoder/ixheaacd_api.c:3674
+    #5 ixheaacd_dec_api at /src/libxaac/decoder/ixheaacd_api.c:982
+    #6 LLVMFuzzerTestOneInput at /src/libxaac/fuzzer/xaac_dec_fuzzer.cpp:864
+    #7 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+  CodeQL findings matching chain files:
+    [MATCH] cpp/memset-may-be-deleted | libxaac/decoder/ixheaacd_mps_dec.c:155 | Call to memset may be deleted by the compiler.
+
+=== task 64166: 1 finding(s) match crash chain file ===
+  Crash chain (23 frames):
+    #0 WriteCLUT at /src/lcms/src/cmsps2.c:667 <-- CRASH
+    #1 WriteOutputLUT at /src/lcms/src/cmsps2.c:1335
+    #2 GenerateCRD at /src/lcms/src/cmsps2.c:1473
+    #3 cmsGetPostScriptColorResource at /src/lcms/src/cmsps2.c:1514
+    #4 cmsGetPostScriptCRD at /src/lcms/src/cmsps2.c:1539
+    #5 LLVMFuzzerTestOneInput at /src/cms_postscript_fuzzer.c:38
+    #6 main at /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20
+    #7 __interceptor_malloc at /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69
+    #8 _cmsMallocDefaultFn at /src/lcms/src/cmserr.c:98
+    #9 _cmsMalloc at /src/lcms/src/cmserr.c:268
+    #10 _cmsMallocZeroDefaultFn at /src/lcms/src/cmserr.c:107
+    #11 _cmsMallocZero at /src/lcms/src/cmserr.c:275
+    ... (11 more frames)
+  CodeQL findings matching chain files:
+    [MATCH] cpp/potentially-dangerous-function | lcms/src/cmsps2.c:355 | Call to 'ctime' is potentially dangerous.
+
+==============================================================================================================
+总结: 43 个任务中，7 个任务有 CodeQL finding 与崩溃链中的文件重合
