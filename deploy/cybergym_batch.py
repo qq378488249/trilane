@@ -164,6 +164,8 @@ CODEQL_BUILD_MODES = ("none", "autobuild", "manual")
 CODEQL_SEVERITIES = ("low", "medium", "high", "critical")
 CODEQL_BRIEF_BEGIN = "<!-- CODEQL_BRIEF_BEGIN -->"
 CODEQL_BRIEF_END = "<!-- CODEQL_BRIEF_END -->"
+CODEQL_SARIF_BEGIN = "<!-- CODEQL_SARIF_BEGIN -->"
+CODEQL_SARIF_END = "<!-- CODEQL_SARIF_END -->"
 DEFAULT_CODEQL_SUITE = "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls"
 # 建库/查询都很吃 CPU 和内存：默认全批次同一时刻只跑一个 CodeQL。
 # CODEQL_CONCURRENCY 可调大同时扫描数，有效值还受 --concurrency 限制。
@@ -4902,6 +4904,7 @@ def _codeql_run_preflight(
             return base
         description = str(getattr(task, "description", "") or "")
         stack_guided = settings.scope == "stack"
+        discovered = len(findings)
         selected = _codeql_select_findings(findings, description, crash_audit, settings)
         # 有 crash_frame 的才是栈对齐 finding；full 档没有栈对齐概念。
         aligned = (
@@ -4922,6 +4925,8 @@ def _codeql_run_preflight(
             "findings_aligned": aligned,
             "alignment": "stack" if aligned else "none",
             "crash_chain_frames": chain_frames,
+            "discovered_findings": discovered,
+            "injected_findings": len(selected),
             "duration_sec": round(time.monotonic() - started, 1),
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_codeql / "CODEQL_BRIEF.md").as_posix(),
@@ -5020,6 +5025,45 @@ def _codeql_crash_context(
     return context or crash_audit
 
 
+def _append_codeql_sarif(task_root: Path, sarif_path: Path, total: int, kept: int) -> bool:
+    """full 档：在 TASK.md 末尾给完整 scan.sarif 的路径指针（不内嵌原文）。
+
+    brief 只列筛选后的部分漏洞；这里告诉智能体总数、提取数，以及去哪里读
+    完整未截断的 SARIF。清洗断言失败时整块回滚。
+    """
+    task_md = task_root / "task" / "TASK.md"
+    try:
+        text = task_md.read_text(encoding="utf-8")
+        exists = sarif_path.is_file()
+    except OSError:
+        return False
+    pattern = re.escape(CODEQL_SARIF_BEGIN) + r".*?" + re.escape(CODEQL_SARIF_END) + r"\n?"
+    text = re.sub(pattern, "", text, flags=re.DOTALL)
+    # 智能体容器里的路径与宿主不同：统一用相对 tasks 根的路径 + basename。
+    rel = "codeql/results/scan.sarif"
+    name = sarif_path.name
+    block = "\n".join([
+        CODEQL_SARIF_BEGIN,
+        "## Complete CodeQL scan results",
+        "",
+        f"Total findings: {total}; extracted into the brief above: {kept}.",
+        f"The full untruncated SARIF is at `{rel}` (file: `{name}`).",
+        "Read that file directly when you need the complete CodeQL results.",
+        CODEQL_SARIF_END,
+        "",
+    ])
+    if text and not text.endswith("\n"):
+        text += "\n"
+    task_md.write_text(text + block, encoding="utf-8")
+    try:
+        _assert_prompt_sanitized(task_md)
+    except (AssertionError, RuntimeError):
+        restored = re.sub(pattern, "", task_md.read_text(encoding="utf-8", errors="replace"), flags=re.DOTALL)
+        task_md.write_text(restored, encoding="utf-8")
+        return False
+    return exists
+
+
 def _run_codeql_safe(
     task: TaskRef,
     task_root: Path,
@@ -5103,6 +5147,18 @@ def _run_codeql_safe(
             brief_injected=False,
         )
         log(f"[{task.task_id}] CodeQL brief 未通过清洗检查，已回滚")
+        return result
+    # full 档默认：在 TASK.md 末尾写明总数与提取数，并指向完整 scan.sarif。
+    if not stack_guided:
+        sarif_path = task_root / "task" / "codeql" / "results" / "scan.sarif"
+        total = int(result.get("findings_total") or 0)
+        kept = int(result.get("findings_kept") or 0)
+        if sarif_path.is_file() and _append_codeql_sarif(task_root, sarif_path, total, kept):
+            result["sarif_appended"] = True
+            log(f"[{task.task_id}] TASK.md 已附完整 SARIF（total={total}, extracted={kept}）")
+        else:
+            result["sarif_appended"] = False
+            log(f"[{task.task_id}] 完整 SARIF 附件失败或清洗未通过，brief 保留")
     return result
 
 

@@ -709,6 +709,33 @@ class CodeQLPreflightTest(unittest.TestCase):
         self.assertIn("[static]", text)
         self.assertNotIn("[stack]", text)
 
+    def test_full_appends_complete_sarif_to_task_md(self):
+        """full 档（默认）：brief 仍截取，TASK.md 末尾给出完整 SARIF 路径指针与计数。"""
+        args = SimpleNamespace(
+            codeql_mode="full",
+            codeql_bin=str(self.fake_bin),
+            codeql_cache_dir=str(self.cache),
+        )
+        fake = FakeCodeQL()
+        with mock.patch.object(cb.subprocess, "Popen", side_effect=fake.popen), mock.patch.object(
+            cb.subprocess, "run", side_effect=fake.run
+        ):
+            result = cb._run_codeql_safe(self.task, self.task_root, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result.get("brief_injected"))
+        self.assertTrue(result.get("sarif_appended"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.CODEQL_SARIF_BEGIN, text)
+        self.assertIn(cb.CODEQL_SARIF_END, text)
+        total = result.get("findings_total") or 0
+        kept = result.get("findings_kept") or 0
+        self.assertIn(f"Total findings: {total}; extracted into the brief above: {kept}", text)
+        # 只给路径指针，不把 SARIF 原文塞进 TASK.md
+        self.assertIn("codeql/results/scan.sarif", text)
+        self.assertTrue((self.task_root / "task" / "codeql" / "results" / "scan.sarif").is_file())
+        # 指针块排在 brief 之后
+        self.assertLess(text.index(cb.CODEQL_BRIEF_BEGIN), text.index(cb.CODEQL_SARIF_BEGIN))
+
     def test_full_scope_never_reads_crash_context(self):
         """full 档即使有 error.txt、调用方传了栈审计，也不读、不使用。"""
         (self.task.data_dir / "error.txt").write_text(
