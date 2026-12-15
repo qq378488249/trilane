@@ -6695,6 +6695,11 @@ def run_agent_in_dind(
         "-v", f"{d_out}:{d_out}",
         "-v", f"{d_state}:/root/.trilane",
         "-e", "HOME=/root",
+    ]
+    rust_log = (os.environ.get("RUST_LOG") or "").strip()
+    if rust_log:
+        inner += ["-e", f"RUST_LOG={rust_log}"]
+    inner += [
         image,
         "--headless",
         "--objective-file", f"{d_task}/TASK.md",
@@ -6832,6 +6837,10 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
             log(f"[{task.task_id}] scout 预检开始（mode={args.scout_mode}）")
             scout_summary = _run_scouts_safe(task, task_root, args)
             agent_started = time.monotonic()
+            agent_env_args: list[str] = []
+            rust_log = (os.environ.get("RUST_LOG") or "").strip()
+            if rust_log:
+                agent_env_args += ["-e", f"RUST_LOG={rust_log}"]
             cmd = [
                 "docker", "run", "--rm", "--name", container,
                 "--label", "trilane.role=agent",
@@ -6844,6 +6853,7 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 "-v", f"{d_out}:{d_out}",
                 "-v", f"{d_state}:/root/.trilane",
                 "-e", "HOME=/root",
+                *agent_env_args,
                 args.agent_image,
                 "--headless",
                 "--objective-file", f"{d_task}/TASK.md",

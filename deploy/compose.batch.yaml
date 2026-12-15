@@ -67,6 +67,8 @@ x-batch-common: &batch-common
     - ${DIND_DOCKER_ROOT:-${WORK_ROOT:-/var/lib/trilane}}:/docker-root:ro
   environment:
     TZ: ${TZ:-Asia/Shanghai}
+    # 智能体日志级别：透传给智能体容器（如 info,codex_core::session::turn=trace）
+    RUST_LOG: ${RUST_LOG:-}
     # 仅用于日志：镜像盘检查对应的宿主机目录（日志里展示宿主路径）
     DIND_DOCKER_ROOT_HOST: ${DIND_DOCKER_ROOT:-}
     # attempt 快照最多复制多少 PoC 文件 / MB；0 = 不限制。bundle.json / manifest.json 始终复制。
