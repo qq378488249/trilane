@@ -40,6 +40,7 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text;
 use futures::prelude::*;
 use tracing::error;
+use tracing::info;
 
 use codex_model_provider_info::ModelProviderInfo;
 
@@ -153,6 +154,9 @@ async fn run_compact_task_inner(
         Arc::clone(&turn_context),
         input,
         initial_context_injection,
+        trigger,
+        reason,
+        phase,
     )
     .await;
     let status = compaction_status_from_result(&result);
@@ -173,11 +177,16 @@ async fn run_compact_task_inner_impl(
     turn_context: Arc<TurnContext>,
     input: Vec<UserInput>,
     initial_context_injection: InitialContextInjection,
+    trigger: CompactionTrigger,
+    reason: CompactionReason,
+    phase: CompactionPhase,
 ) -> CodexResult<String> {
     let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
     sess.emit_turn_item_started(&turn_context, &compaction_item)
         .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
+
+    let before = sess.get_total_token_usage().await;
 
     let mut history = sess.clone_history().await;
     history.record_items(
@@ -281,9 +290,24 @@ async fn run_compact_task_inner_impl(
         message: summary_text.clone(),
         replacement_history: Some(new_history.clone()),
     };
+    let replacement_items = new_history.len();
     sess.replace_compacted_history(new_history, reference_context_item, compacted_item)
         .await;
     sess.recompute_token_usage(&turn_context).await;
+
+    let after = sess.get_total_token_usage().await;
+    info!(
+        thread_id = %sess.conversation_id,
+        turn_id = %turn_context.sub_id,
+        trigger = ?trigger,
+        reason = ?reason,
+        phase = ?phase,
+        active_context_tokens_before = before,
+        active_context_tokens_after = after,
+        summary_chars = summary_text.chars().count(),
+        replacement_items = replacement_items,
+        "auto compact completed",
+    );
 
     sess.emit_turn_item_completed(&turn_context, compaction_item)
         .await;

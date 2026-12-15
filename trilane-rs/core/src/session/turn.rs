@@ -796,6 +796,12 @@ async fn run_auto_compact(
 ) -> CodexResult<()> {
     if should_use_remote_compact_task(turn_context.provider.info()) {
         if turn_context.features.enabled(Feature::RemoteCompactionV2) {
+            tracing::trace!(
+                thread_id = %sess.conversation_id,
+                turn_id = %turn_context.sub_id,
+                phase = ?phase,
+                "auto compact dispatch: remote_v2",
+            );
             emit_compact_metric(
                 &sess.services.session_telemetry,
                 "remote_v2",
@@ -817,6 +823,12 @@ async fn run_auto_compact(
             "remote",
             /*manual*/ false,
         );
+        tracing::trace!(
+            thread_id = %sess.conversation_id,
+            turn_id = %turn_context.sub_id,
+            phase = ?phase,
+            "auto compact dispatch: remote",
+        );
         run_inline_remote_auto_compact_task(
             Arc::clone(sess),
             Arc::clone(turn_context),
@@ -830,6 +842,12 @@ async fn run_auto_compact(
             &sess.services.session_telemetry,
             "local",
             /*manual*/ false,
+        );
+        tracing::trace!(
+            thread_id = %sess.conversation_id,
+            turn_id = %turn_context.sub_id,
+            phase = ?phase,
+            "auto compact dispatch: local",
         );
         run_inline_auto_compact_task(
             Arc::clone(sess),
