@@ -3561,6 +3561,24 @@ def _codeql_cache_lookup(
     return merged
 
 
+def _codeql_process_starttime(pid: int) -> str:
+    """读 /proc/<pid>/stat 的 starttime（字段 22），作为进程身份指纹。
+
+    进程退出后 starttime 不会复用：容器重启后 pid=1 仍是 batch 进程，但
+    starttime 必然变化，据此可区分"当前活锁"与"上个容器泄漏的锁"。
+    Linux 以外（Windows）或 /proc 不可读时返回空串，调用方按老逻辑处理。
+    """
+    if os.name == "nt":
+        return ""
+    try:
+        # comm 字段形如 "(python3)"，可能含空格/括号，必须从最后一个 ')' 切分。
+        tail = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rpartition(")")[2]
+        # tail[0] 是字段 3（state），字段 22 = tail[19]。
+        return tail.split()[19]
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
 def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
     try:
         age = time.time() - lock_path.stat().st_mtime
@@ -3569,13 +3587,31 @@ def _codeql_lock_is_stale(lock_path: Path, stale_sec: float = 1800) -> bool:
     if age > stale_sec:
         return True
     try:
-        text = lock_path.read_text(encoding="utf-8", errors="replace")
-        pid = int(text.split()[0])
-    except (OSError, ValueError, IndexError):
+        parts = lock_path.read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
         return False
+    if len(parts) < 3:
+        return False
+    try:
+        pid = int(parts[0])
+    except ValueError:
+        return False
+
+    # 新格式：pid starttime uuid 时间。
+    if len(parts) >= 4:
+        recorded = parts[1]
+        if recorded == "-":
+            return False  # Windows 无 starttime，只能按年龄判断
+        current = _codeql_process_starttime(pid)
+        if not current:
+            return True  # /proc 读不到（进程已退出）→ 陈旧
+        return current != recorded  # pid 复用/容器重启 → 陈旧
+
+    # 老格式：pid uuid 时间。pid=1 的锁在容器重启后必然是泄漏锁。
     if os.name == "nt":
-        # os.kill(pid, 0) 在 Windows 上不是可靠的存活探测，只按时间判断。
         return False
+    if pid == 1:
+        return True
     try:
         os.kill(pid, 0)
     except OSError:
@@ -3594,7 +3630,10 @@ def _codeql_try_create_lock(lock_path: Path) -> tuple[bool, str | None]:
         return False, None
     except OSError:
         return True, None  # 锁文件建不了时不阻塞扫描
-    token = f"{os.getpid()} {uuid.uuid4().hex} {utc_stamp()}"
+    pid = os.getpid()
+    start = _codeql_process_starttime(pid)
+    # 四段格式：pid starttime uuid 时间；Windows 上 starttime 写 "-" 兼容老逻辑。
+    token = f"{pid} {start or '-'} {uuid.uuid4().hex} {utc_stamp()}"
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(token + "\n")
     return True, token

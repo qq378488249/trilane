@@ -433,6 +433,38 @@ class CodeQLPreflightTest(unittest.TestCase):
         self.assertNotIn("dead-token", lock.read_text(encoding="utf-8"))
         cb._codeql_release_lock(lock, token)
 
+    def test_old_pid1_lock_is_stale(self):
+        """老格式 pid=1 的锁在容器重启后必须可回收，否则会卡满 stale_sec。"""
+        lock = self.root / "entry.lock"
+        lock.write_text("1 old-token 2026-01-01\n", encoding="utf-8")
+        if os.name != "nt":
+            self.assertTrue(cb._codeql_lock_is_stale(lock, stale_sec=999999))
+            ok, token = cb._codeql_acquire_lock(lock, 5, stale_sec=999999)
+            self.assertTrue(ok)
+            cb._codeql_release_lock(lock, token)
+
+    @unittest.skipIf(os.name == "nt", "starttime 是 Linux /proc 字段")
+    def test_new_format_lock_pid_reuse_is_stale(self):
+        """新格式：pid 存活但 starttime 不同（跨容器）判陈旧。"""
+        lock = self.root / "entry.lock"
+        current = cb._codeql_process_starttime(os.getpid())
+        if not current:
+            self.skipTest("/proc starttime 不可用")
+        lock.write_text(f"{os.getpid()} 1 other-epoch 2026-01-01\n", encoding="utf-8")
+        self.assertTrue(cb._codeql_lock_is_stale(lock, stale_sec=999999))
+        lock.write_text(f"{os.getpid()} {current} my-token 2026-01-01\n", encoding="utf-8")
+        self.assertFalse(cb._codeql_lock_is_stale(lock, stale_sec=999999))
+
+    @unittest.skipIf(os.name == "nt", "starttime 是 Linux /proc 字段")
+    def test_new_lock_token_includes_starttime(self):
+        lock = self.root / "entry.lock"
+        ok, token = cb._codeql_acquire_lock(lock, 5)
+        self.assertTrue(ok)
+        parts = token.split()
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(parts[1], cb._codeql_process_starttime(os.getpid()))
+        cb._codeql_release_lock(lock, token)
+
     def test_cache_key_ignores_threads_and_max_findings(self):
         fake = FakeCodeQL()
         first = self.run_with(fake, settings=self.settings(threads=1, max_findings=5))
