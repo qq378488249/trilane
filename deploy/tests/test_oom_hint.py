@@ -46,6 +46,15 @@ class OomHintBlockTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(cb.oom_hint_block(text), "")
 
+    def test_with_crash_hint_marks_oom_block_secondary(self) -> None:
+        text = "An invalid buffer access occurs in out-of-memory (OOM) situations."
+        block = cb.oom_hint_block(text, has_crash_hint=True)
+        self.assertIn("derived from the secondary description", block)
+        self.assertIn("follow the crash hint", block)
+        self.assertIn("allocator_may_return_null=1", block)
+        plain = cb.oom_hint_block(text)
+        self.assertNotIn("derived from the secondary description", plain)
+
 
 class PrepareTaskPackageOomTest(unittest.TestCase):
     def setUp(self) -> None:

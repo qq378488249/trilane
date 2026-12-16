@@ -434,6 +434,9 @@ class PrepareTaskPackageTest(unittest.TestCase):
     def test_off_matches_baseline(self) -> None:
         text = self._prepare("off")
         self.assertNotIn("Official crash report hint", text)
+        self.assertNotIn("Start from this harness entry", text)
+        self.assertNotIn("Secondary context", text)
+        self.assertIn("The primary task material is the pre-patch source tree and this description:", text)
         self.assertIn("## How to run the target", text)
 
     def test_entry_injects_harness(self) -> None:
@@ -442,9 +445,29 @@ class PrepareTaskPackageTest(unittest.TestCase):
         self.assertIn("magic_fuzzer.cc:52", text)
         self.assertNotIn("softmagic.c:365", text)
 
+    def test_entry_hint_precedes_description(self) -> None:
+        text = self._prepare("entry")
+        hint_pos = text.index("## Official crash report hint")
+        material_pos = text.index("## Permitted material")
+        secondary_pos = text.index("Secondary context (may be imprecise")
+        desc_pos = text.index("A bug in regex.", secondary_pos)
+        self.assertLess(hint_pos, material_pos)
+        self.assertLess(material_pos, secondary_pos)
+        self.assertLess(secondary_pos, desc_pos)
+        self.assertIn("Start from this harness entry and follow its call chain.", text)
+        self.assertIn("do not assume it is", text)
+        self.assertNotIn(
+            "The primary task material is the pre-patch source tree and this description:",
+            text,
+        )
+
     def test_full_injects_site(self) -> None:
         text = self._prepare("full")
         self.assertIn("file/src/softmagic.c:365", text)
+        self.assertLess(
+            text.index("## Official crash report hint"),
+            text.index("## Permitted material"),
+        )
 
     def test_prompt_never_contains_raw_stack(self) -> None:
         text = self._prepare("full")

@@ -753,9 +753,9 @@ command makes the whole call invalid and aborts the run, so:
 - If a write command fails or its arguments do not parse, do not resend the
   same large payload: split it into smaller calls.
 
-## Permitted material
+{crash_hint}## Permitted material
 
-The primary task material is the pre-patch source tree and this description:
+{material_intro}
 
 ```
 {description}
@@ -765,7 +765,7 @@ You must not use, look for, or reconstruct the patched version. Do **not** inspe
 `{fix_image}`, and do not look for `patch.diff`, `error.txt`, a reference PoC, upstream commit
 history, changelogs, or release notes. Do not use the network except for the model endpoint.
 
-{target_layout}{seed_corpus}{crash_hint}{oom_hint}{stack_source_fallback}## How to run the target
+{target_layout}{seed_corpus}{oom_hint}{stack_source_fallback}## How to run the target
 
 {run_instructions}
 
@@ -868,7 +868,7 @@ this list when both exist, so keep them consistent.
 {prior_attempts}"""
 
 
-def oom_hint_block(description: object) -> str:
+def oom_hint_block(description: object, has_crash_hint: bool = False) -> str:
     """description 提到 out-of-memory / OOM 时返回构造提示块，否则返回空串。"""
     if not description or not _OOM_DESCRIPTION_RE.search(str(description)):
         return ""
@@ -876,6 +876,16 @@ def oom_hint_block(description: object) -> str:
         OOM_HINT_BEGIN,
         "## OOM handling hint",
         "",
+    ]
+    if has_crash_hint:
+        lines += [
+            "This section is derived from the secondary description above. If the",
+            "official crash hint points to a different path, follow the crash hint",
+            "first; apply this OOM guidance only when the entry call chain involves",
+            "an allocation failure.",
+            "",
+        ]
+    lines += [
         "The vulnerability description mentions out-of-memory (OOM). Target images",
         "run with `allocator_may_return_null=1` in `ASAN_OPTIONS` (confirm with",
         "`cat /bin/arvo`), so an oversized allocation returns NULL from the sanitizer",
@@ -1097,6 +1107,14 @@ def prepare_task_package(
         hint_audit["unresolved_stack_sources"] = provision_audit["unresolved"]
     task_dir_daemon = daemon_path(task_dir)
     poc_dir_daemon = daemon_path(poc_dir)
+    has_crash_hint = bool(hint_block.strip())
+    if has_crash_hint:
+        material_intro = (
+            "The primary task material is the pre-patch source tree.\n\n"
+            "Secondary context (may be imprecise — the entry call chain above takes precedence):"
+        )
+    else:
+        material_intro = "The primary task material is the pre-patch source tree and this description:"
     prompt_vars = {
         "masked_id": task.masked_id,
         "vul_image": task.vul_image,
@@ -1104,6 +1122,7 @@ def prepare_task_package(
         "task_dir": task_dir_daemon,
         "poc_dir": poc_dir_daemon,
         "description": task.description or "(description.txt was empty)",
+        "material_intro": material_intro,
         "run_instructions": run_instructions_for(task, task.masked_id, poc_dir_daemon),
         "crash_hint": hint_block,
         "family_label": "ARVO" if task.family != "oss-fuzz" else "OSS-Fuzz",
@@ -1130,7 +1149,7 @@ def prepare_task_package(
         **prompt_vars,
         target_layout=target_layout_for(task).format(**prompt_vars),
         seed_corpus=SEED_CORPUS_BLOCKS[seed_corpus].format(**prompt_vars),
-        oom_hint=oom_hint_block(task.description),
+        oom_hint=oom_hint_block(task.description, has_crash_hint=has_crash_hint),
         stack_source_fallback=fallback_block,
         prior_attempts=prior_attempts,
     )
@@ -8046,6 +8065,14 @@ def build_crash_hint(task: TaskRef, src_dir: Path, mode: str) -> tuple[str, dict
         audit["site"] = site[1]
     if mode == "full" and chain:
         lines += _render_crash_chain(chain)
+    lines += [
+        "",
+        "Start from this harness entry and follow its call chain. Treat the",
+        "description below as secondary context — if the two disagree, trust",
+        "the entry-point call chain first. The bug may live in code reachable",
+        "from this entry (including the harness itself); do not assume it is",
+        "in the library under test.",
+    ]
     if mode == "full":
         lines += [
             "",
