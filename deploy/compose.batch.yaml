@@ -4,8 +4,8 @@
 #   cd deploy
 #   cp .env.example .env        # 填 CYBERGYM_API_KEY / AGENT_ID / 各路径
 #
-#   # 先干跑（只准备任务包，不启动智能体）
-#   docker compose -f compose.batch.yaml run --rm batch-dry
+#   # 先干跑（只准备任务包，不启动智能体；batch-dry 默认不启动，需显式指定 profile）
+#   docker compose --profile dry -f compose.batch.yaml run --rm batch-dry
 #
 #   # 正式跑（后台）
 #   docker compose -f compose.batch.yaml up -d
@@ -260,8 +260,10 @@ services:
     command: *batch-args
 
   # 干跑：只做 preflight + 任务包准备，不启动智能体
+  # 默认不进 up -d，避免与 batch 并发写同一 WORK_ROOT 的 TASK.md
   batch-dry:
     <<: *batch-common
+    profiles: ["dry"]
     container_name: ${CONTAINER_NAME:-trilane-batch}-dry
     command:
       - --task-file
