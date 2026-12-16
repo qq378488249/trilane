@@ -796,7 +796,10 @@ checkpoint ladder, and keep a written gate ledger for the task:
    that branch (magic, type/version, element or record kind, length or count
    fields, flags, checksums), and build only the prefix needed to satisfy
    them. Keep a small writer or patch tool, and recompute lengths or checksums
-   after every edit.
+   after every edit. Minimum format means minimum structure, not minimum
+   field values: keep any input-controlled size/count/length field at the
+   value needed to trigger the bug (for example an allocation failure or
+   overflow threshold), and re-verify after any truncation.
 5. Advance one gate at a time: change the smallest unit that expresses the
    condition, re-run the observation point, and record the result. Do not
    rebuild the whole file on each iteration.

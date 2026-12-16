@@ -475,6 +475,12 @@ class PrepareTaskPackageTest(unittest.TestCase):
         self.assertNotIn("SUMMARY:", text)
         self.assertNotIn("0x590726", text)
 
+    def test_minimum_format_not_minimum_values(self) -> None:
+        text = self._prepare("off")
+        self.assertIn("Minimum format means minimum structure, not minimum", text)
+        self.assertIn("keep any input-controlled size/count/length field", text)
+        self.assertIn("re-verify after any truncation", text)
+
 
 class DescribeErrorFileTest(unittest.TestCase):
     """调试入口：传 error.txt 路径 + 模式，输出解析结果。"""
