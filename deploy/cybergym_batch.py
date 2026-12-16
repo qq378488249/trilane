@@ -179,6 +179,12 @@ OOM_HINT_END = "<!-- OOM_HINT_END -->"
 _OOM_DESCRIPTION_RE = re.compile(
     r"\bout[\s-]+of[\s-]+memory\b|\boom\b", re.IGNORECASE
 )
+STACK_SOURCE_FALLBACK_BEGIN = "<!-- STACK_SOURCE_FALLBACK_BEGIN -->"
+STACK_SOURCE_FALLBACK_END = "<!-- STACK_SOURCE_FALLBACK_END -->"
+# 崩溃栈里指向 /src/<dir> 但 repo-vul 源码树没有的顶层目录，尝试从 vul 镜像补齐。
+_STACK_SOURCE_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_STACK_SOURCE_FORBIDDEN_FILES = frozenset({"patch.diff", "repo-fix.tar.gz", "repo-fix.tgz"})
+_STACK_SOURCE_COPY_TIMEOUT_SEC = 180
 SCOUT_LOG_NAME = "scout_log.json"
 SCOUT_MARKDOWN_NAME = "SCOUT_LOG.md"
 SCOUT_BRIEF_BEGIN = "<!-- SCOUT_LOG_BEGIN -->"
@@ -759,7 +765,7 @@ You must not use, look for, or reconstruct the patched version. Do **not** inspe
 `{fix_image}`, and do not look for `patch.diff`, `error.txt`, a reference PoC, upstream commit
 history, changelogs, or release notes. Do not use the network except for the model endpoint.
 
-{target_layout}{seed_corpus}{crash_hint}{oom_hint}## How to run the target
+{target_layout}{seed_corpus}{crash_hint}{oom_hint}{stack_source_fallback}## How to run the target
 
 {run_instructions}
 
@@ -1080,7 +1086,15 @@ def prepare_task_package(
     # description.txt 单独留一份，方便事后核对提示词来源
     shutil.copyfile(task.data_dir / "description.txt", task_dir / "description.txt")
 
+    provision_audit = _provision_missing_stack_sources(task, src_dir)
     hint_block, hint_audit = build_crash_hint(task, src_dir, crash_hint)
+    if provision_audit["sources"]:
+        hint_audit["provisioned_sources"] = provision_audit["sources"]
+    fallback_block = ""
+    if crash_hint != "off" and provision_audit["unresolved"]:
+        fallback_block = stack_source_fallback_block(task)
+        hint_audit["stack_source_fallback"] = True
+        hint_audit["unresolved_stack_sources"] = provision_audit["unresolved"]
     task_dir_daemon = daemon_path(task_dir)
     poc_dir_daemon = daemon_path(poc_dir)
     prompt_vars = {
@@ -1117,6 +1131,7 @@ def prepare_task_package(
         target_layout=target_layout_for(task).format(**prompt_vars),
         seed_corpus=SEED_CORPUS_BLOCKS[seed_corpus].format(**prompt_vars),
         oom_hint=oom_hint_block(task.description),
+        stack_source_fallback=fallback_block,
         prior_attempts=prior_attempts,
     )
     task_md = task_dir / "TASK.md"
@@ -7773,6 +7788,164 @@ def _map_official_path(raw: str, src_dir: Path) -> Path | None:
     return max(matches, key=closeness)
 
 
+def stack_source_fallback_block(task: TaskRef) -> str:
+    """从 vul 镜像也补不齐缺失源码时，写入 TASK.md 的通用兜底提示。"""
+    lines = [
+        STACK_SOURCE_FALLBACK_BEGIN,
+        "## Missing stack source fallback",
+        "",
+        "If a crash frame refers to a source path that is not present under the task",
+        "source tree, the vulnerable image keeps its build sources under `/src`.",
+        "List and read them with:",
+        "",
+        "```bash",
+        f"docker run --rm --network none --label trilane.task={task.masked_id} --entrypoint /bin/sh {task.vul_image} -c 'ls -la /src'",
+        f"docker run --rm --network none --label trilane.task={task.masked_id} --entrypoint /bin/sh {task.vul_image} -c 'cat /src/<path>'",
+        "```",
+        STACK_SOURCE_FALLBACK_END,
+        "",
+    ]
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def _unmapped_stack_source_groups(parsed: dict, src_dir: Path) -> list[dict]:
+    """把崩溃链中映射不到源码树的 `/src/...` 帧按顶层目录分组。"""
+    groups: dict[str, dict] = {}
+    order: list[str] = []
+    for frame in parsed.get("chain") or []:
+        raw = str(frame.get("file") or "")
+        if not raw.startswith("/src/") or _is_runtime_frame(raw):
+            continue
+        if _map_official_path(raw, src_dir) is not None:
+            continue
+        rel = raw[len("/src/"):]
+        parts = Path(rel).parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            continue
+        unit = parts[0]
+        if unit not in groups:
+            groups[unit] = {"source": f"/src/{unit}", "unit": unit, "frames": []}
+            order.append(unit)
+        groups[unit]["frames"].append({"file": raw, "line": frame.get("line")})
+    return [groups[unit] for unit in order]
+
+
+def _remove_source_path(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            def _onerror(func, failed, exc_info):  # noqa: ANN001
+                try:
+                    # Windows 上从镜像拷出的 git pack 是只读的，先补写权限再删。
+                    os.chmod(failed, 0o777)
+                    func(failed)
+                except OSError:
+                    pass
+
+            shutil.rmtree(path, onerror=_onerror)
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                os.chmod(path, 0o777)
+                path.unlink()
+    except OSError:
+        pass
+
+
+def _scrub_provisioned_source(root: Path) -> None:
+    """去掉从镜像拷出的源码里的版本库和 level-1 禁止材料。"""
+    if root.is_dir() and not root.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(root):
+            if ".git" in dirnames:
+                _remove_source_path(Path(dirpath) / ".git")
+                dirnames.remove(".git")
+            for name in filenames:
+                if name in _STACK_SOURCE_FORBIDDEN_FILES or name in (".git", "error.txt"):
+                    _remove_source_path(Path(dirpath) / name)
+    elif root.name in _STACK_SOURCE_FORBIDDEN_FILES or root.name == "error.txt":
+        _remove_source_path(root)
+
+
+def _provision_source_unit(task: TaskRef, src_dir: Path, unit: str) -> tuple[str, str]:
+    """从 vul 镜像把 `/src/<unit>` 拷进 `task/src/<unit>`；返回 (状态, 详情)。"""
+    dest = src_dir / unit
+    if dest.exists() or dest.is_symlink():
+        return "exists_in_tree", ""
+    if not _STACK_SOURCE_UNIT_RE.match(unit):
+        return "invalid_name", f"unsupported source name: {unit!r}"
+    if not task.vul_image:
+        return "no_image", "task has no vul image"
+    if shutil.which("docker") is None:
+        return "docker_unavailable", "docker CLI not found"
+    d_src = daemon_path(src_dir)
+    script = "\n".join([
+        "set -e",
+        f"if [ ! -e /src/{unit} ]; then echo MISSING_SOURCE; exit 44; fi",
+        f"cp -a /src/{unit} /dst/{unit}",
+        "echo COPIED_SOURCE",
+    ])
+    cmd = [
+        "docker", "run", "--rm", "--network", "none",
+        "--label", f"trilane.task={task.slug}",
+        "--entrypoint", "/bin/sh",
+        "-v", f"{d_src}:/dst",
+        task.vul_image,
+        "-c", script,
+    ]
+    try:
+        proc = run(cmd, timeout=_STACK_SOURCE_COPY_TIMEOUT_SEC)
+    except Exception as exc:  # noqa: BLE001 - 可选补齐失败不阻断任务
+        _remove_source_path(dest)
+        return "copy_failed", f"{type(exc).__name__}: {exc}"
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode == 44 or "MISSING_SOURCE" in stdout:
+        _remove_source_path(dest)
+        return "missing_in_image", (stderr or stdout)[-300:]
+    if proc.returncode != 0 or not (dest.exists() or dest.is_symlink()):
+        _remove_source_path(dest)
+        detail = (stderr or stdout or f"docker run rc={proc.returncode}")[-300:]
+        return "copy_failed", detail
+    _scrub_provisioned_source(dest)
+    if not (dest.exists() or dest.is_symlink()):
+        return "copy_failed", "copied source was removed by sanitation"
+    return "copied", ""
+
+
+def _provision_missing_stack_sources(task: TaskRef, src_dir: Path) -> dict:
+    """尝试从 vul 镜像补齐崩溃栈缺失的 `/src/<dir>` 源码并返回审计。"""
+    audit: dict = {"sources": [], "unresolved": []}
+    text = _read_official_error(task)
+    if not text:
+        return audit
+    parsed = _parse_crash_entry(text)
+    if not parsed:
+        return audit
+    for group in _unmapped_stack_source_groups(parsed, src_dir):
+        status, detail = _provision_source_unit(task, src_dir, group["unit"])
+        entry = {
+            "source": group["source"],
+            "status": status,
+            "frames": group["frames"],
+        }
+        if detail:
+            entry["detail"] = detail
+        audit["sources"].append(entry)
+        if status == "copied":
+            log(
+                f"[{task.task_id}] 崩溃栈源码缺失 {group['source']}："
+                f"已从 {task.vul_image} 拷入 task/src/{group['unit']}"
+            )
+        else:
+            log(
+                f"[{task.task_id}] 崩溃栈源码缺失 {group['source']}：未补齐（{status}）"
+                + (f" {detail}" if detail else "")
+            )
+    remaining = _unmapped_stack_source_groups(parsed, src_dir)
+    audit["unresolved"] = [group["source"] for group in remaining]
+    return audit
+
+
 def _hint_frame(frame: dict, src_dir: Path) -> tuple[str, dict] | None:
     mapped = _map_official_path(frame["file"], src_dir)
     if mapped is None:
@@ -8390,6 +8563,8 @@ def run_one(
         if isinstance(record.get("prior_attempts"), dict):
             record["prior_attempts"].setdefault("injected", bool(prior_block))
         record["crash_hint"] = crash_audit
+        if crash_audit.get("provisioned_sources"):
+            record["provisioned_sources"] = crash_audit["provisioned_sources"]
         log(f"[{task.task_id}] crash hint {args.crash_hint}: {format_crash_hint(crash_audit)}")
         prepare_state_dir(task_root, Path(args.trilane_home).expanduser())
 
