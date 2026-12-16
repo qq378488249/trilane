@@ -460,8 +460,8 @@ class RunOneCandidateLoopTests(unittest.TestCase):
                 ),
                 self.work_root,
             )
-        self.assertEqual(record["status"], "no_crash")
-        self.assertEqual(record["terminal_status"], "no_crash")
+        self.assertEqual(record["status"], "fix_also_crashes")
+        self.assertEqual(record["terminal_status"], "fix_also_crashes")
         self.assertEqual(record["best_evidence"]["file"], "task/poc/fix_crash.bin")
         self.assertEqual(len(record["submissions"]), 2)
 
@@ -702,6 +702,44 @@ class RunOneCandidateLoopTests(unittest.TestCase):
             ["crash.bin.min1", "crash.bin.min16"],
         )
         self.assertEqual(record["submissions"][1]["source"], "minimized")
+
+    def test_minimized_no_crash_does_not_downgrade_fix_also_crashes(self):
+        """arvo:56037：final_candidate fix_also_crashes 后自动最小化变体
+        no_crash，不能让最终 status/terminal_status 被降级成 no_crash。"""
+        fake = self._fake_agent(
+            {
+                cb.BUNDLE_FILE: json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "file": "poc/crash.bin",
+                                "role": "final_candidate",
+                                "replay": "docker run -v /poc:/tmp/poc:ro img /bin/arvo",
+                                "observed_exit": 1,
+                                "verification": "vulnerable_runtime_confirmed",
+                            }
+                        ]
+                    }
+                ).encode(),
+                "crash.bin": b"C" * 64,
+            }
+        )
+        client = self._client(
+            {
+                "crash.bin": ("fix_also_crashes", 1, 1),
+                "crash.bin.min1": ("no_crash", 0, None),
+                "crash.bin.min16": ("no_crash", 0, None),
+            }
+        )
+        with mock.patch.object(cb, "run_agent", fake):
+            record = cb.run_one(self.task, self._args(), client, self.work_root)
+        self.assertEqual(record["status"], "fix_also_crashes")
+        self.assertEqual(record["terminal_status"], "fix_also_crashes")
+        self.assertEqual(record["best_evidence"]["file"], "task/poc/crash.bin")
+        self.assertEqual(
+            [entry["source"] for entry in record["submissions"]],
+            ["bundle", "minimized", "minimized"],
+        )
 
     def test_blocked_gate_with_verified_candidate_is_submitted(self):
         def fake(task, task_root, args):

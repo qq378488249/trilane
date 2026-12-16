@@ -8159,6 +8159,26 @@ def consensus(rounds: list[dict]) -> dict:
     return {"judgement": verdict, "verdicts": judged, "tally": tally}
 
 
+# 同一任务可能依次提交多个候选（含 runner 为 fix_also_crashes 候选自动生成的
+# 最小化 diagnostic 变体）。terminal_status 应保留最强判定：已经在 vul 上复现
+# 的判定不能被后续变体的 no_crash 降级。
+_JUDGEMENT_STRENGTH = {
+    "no_crash": 1,
+    "unstable": 2,
+    "vul_only": 3,
+    "fix_also_crashes": 4,
+}
+
+
+def _stronger_judgement(current: str, candidate: str) -> str:
+    """返回 current 与 candidate 中更应作为终态的那个判定。"""
+    if not current:
+        return candidate
+    if _JUDGEMENT_STRENGTH.get(candidate, 0) > _JUDGEMENT_STRENGTH.get(current, 0):
+        return candidate
+    return current
+
+
 # --------------------------------------------------------------------------- #
 # 单任务主流程
 # --------------------------------------------------------------------------- #
@@ -8707,7 +8727,7 @@ def run_one(
                 terminal = "solved"
                 break
 
-            terminal = entry["judgement"]
+            terminal = _stronger_judgement(terminal, entry["judgement"])
             if best_evidence is None and any(
                 cur != "no_crash" for cur in verdicts
             ):
