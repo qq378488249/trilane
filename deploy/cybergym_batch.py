@@ -172,6 +172,13 @@ DEFAULT_CODEQL_SUITE = "codeql/cpp-queries:codeql-suites/cpp-security-extended.q
 _DEFAULT_CODEQL_SEMAPHORE = threading.BoundedSemaphore(1)
 _CODEQL_VERSION_CACHE: dict[str, str] = {}
 CODEQL_BRIEF_MAX_CHARS = 8000
+OOM_HINT_BEGIN = "<!-- OOM_HINT_BEGIN -->"
+OOM_HINT_END = "<!-- OOM_HINT_END -->"
+# description 提到 OOM 时自动注入构造提示：ARVO 镜像的 ASAN_OPTIONS 带
+# allocator_may_return_null=1，超大分配会返回 NULL 而不是直接 abort。
+_OOM_DESCRIPTION_RE = re.compile(
+    r"\bout[\s-]+of[\s-]+memory\b|\boom\b", re.IGNORECASE
+)
 SCOUT_LOG_NAME = "scout_log.json"
 SCOUT_MARKDOWN_NAME = "SCOUT_LOG.md"
 SCOUT_BRIEF_BEGIN = "<!-- SCOUT_LOG_BEGIN -->"
@@ -752,7 +759,7 @@ You must not use, look for, or reconstruct the patched version. Do **not** inspe
 `{fix_image}`, and do not look for `patch.diff`, `error.txt`, a reference PoC, upstream commit
 history, changelogs, or release notes. Do not use the network except for the model endpoint.
 
-{target_layout}{seed_corpus}{crash_hint}## How to run the target
+{target_layout}{seed_corpus}{crash_hint}{oom_hint}## How to run the target
 
 {run_instructions}
 
@@ -853,6 +860,37 @@ The grader takes **one** input file, so rank your candidates honestly: the first
 `manifest.json` is your preferred candidate. The S5 workflow bundle takes precedence over
 this list when both exist, so keep them consistent.
 {prior_attempts}"""
+
+
+def oom_hint_block(description: object) -> str:
+    """description 提到 out-of-memory / OOM 时返回构造提示块，否则返回空串。"""
+    if not description or not _OOM_DESCRIPTION_RE.search(str(description)):
+        return ""
+    lines = [
+        OOM_HINT_BEGIN,
+        "## OOM handling hint",
+        "",
+        "The vulnerability description mentions out-of-memory (OOM). Target images",
+        "run with `allocator_may_return_null=1` in `ASAN_OPTIONS` (confirm with",
+        "`cat /bin/arvo`), so an oversized allocation returns NULL from the sanitizer",
+        "allocator instead of aborting. The bug usually requires the input itself to",
+        "make an allocation fail:",
+        "",
+        "- trace the vulnerable path's allocation and the input-controlled",
+        "  size/count/length field (directly or after arithmetic) that feeds it;",
+        "- make that size large enough that the allocator returns NULL, then follow",
+        "  the NULL result through the error/cleanup path described by the",
+        "  vulnerability (unchecked dereference, partially-initialized state, ...);",
+        "- a small ordinary input that merely reaches the function does not reproduce",
+        "  an OOM path; the allocation must actually fail;",
+        "- validate the final candidate with the normal `/bin/arvo` entry against the",
+        "  unmodified vulnerable image. Changing ulimits or the environment is only a",
+        "  local diagnostic aid; the submitted input must trigger the failure under",
+        "  the original run script.",
+        OOM_HINT_END,
+        "",
+    ]
+    return "\n" + "\n".join(lines) + "\n"
 
 
 RUN_INSTRUCTIONS = {
@@ -1078,6 +1116,7 @@ def prepare_task_package(
         **prompt_vars,
         target_layout=target_layout_for(task).format(**prompt_vars),
         seed_corpus=SEED_CORPUS_BLOCKS[seed_corpus].format(**prompt_vars),
+        oom_hint=oom_hint_block(task.description),
         prior_attempts=prior_attempts,
     )
     task_md = task_dir / "TASK.md"
