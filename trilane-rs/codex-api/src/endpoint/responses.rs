@@ -126,9 +126,14 @@ impl<T: HttpTransport> ResponsesClient<T> {
             Compression::Zstd => RequestCompression::Zstd,
         };
 
-        let stream_response = self
-            .session
-            .stream_with(
+        // stream_idle_timeout must also cover the wait for response headers. The SSE
+        // read loop only starts once headers have arrived, so without this an upstream
+        // (or an intermediary such as the chat-completions adapter) that accepts the
+        // request but never responds would block the turn indefinitely.
+        let header_timeout = self.session.provider().stream_idle_timeout;
+        let stream_response = match tokio::time::timeout(
+            header_timeout,
+            self.session.stream_with(
                 Method::POST,
                 Self::path(),
                 extra_headers,
@@ -140,8 +145,17 @@ impl<T: HttpTransport> ResponsesClient<T> {
                     );
                     req.compression = request_compression;
                 },
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(ApiError::Stream(
+                    "idle timeout waiting for response headers".into(),
+                ));
+            }
+        };
 
         Ok(spawn_response_stream(
             stream_response,

@@ -169,3 +169,110 @@ async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> 
 
     Ok(())
 }
+
+struct SlowHeadersTransport {
+    delay: Duration,
+}
+
+#[async_trait]
+impl HttpTransport for SlowHeadersTransport {
+    async fn execute(&self, _req: Request) -> Result<Response, TransportError> {
+        Err(TransportError::Build("execute should not run".to_string()))
+    }
+
+    async fn stream(&self, _req: Request) -> Result<StreamResponse, TransportError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(StreamResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            bytes: Box::pin(futures::stream::empty()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_times_out_waiting_for_response_headers() {
+    let transport = SlowHeadersTransport {
+        delay: Duration::from_secs(5),
+    };
+    let client = ResponsesClient::new(transport, provider("openai"), Arc::new(NoAuth));
+    let started = std::time::Instant::now();
+
+    let err = client
+        .stream(
+            serde_json::json!({"echo": true}),
+            HeaderMap::new(),
+            Compression::None,
+            /*turn_state*/ None,
+        )
+        .await
+        .err()
+        .expect("header wait should time out");
+
+    match err {
+        codex_api::ApiError::Stream(message) => {
+            assert_eq!(message, "idle timeout waiting for response headers");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn responses_stream_disconnects_from_hanging_http_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // Hold the connection open without sending response headers.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(socket);
+    });
+
+    let mut hanging_provider = provider("hanging");
+    hanging_provider.base_url = format!("http://{addr}/v1");
+    hanging_provider.stream_idle_timeout = Duration::from_millis(300);
+    hanging_provider.retry = codex_api::RetryConfig {
+        max_attempts: 1,
+        base_delay: Duration::from_millis(1),
+        retry_429: false,
+        retry_5xx: false,
+        retry_transport: false,
+    };
+    let transport = codex_api::ReqwestTransport::new(
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client"),
+    );
+    let client = ResponsesClient::new(transport, hanging_provider, Arc::new(NoAuth));
+
+    let started = std::time::Instant::now();
+    let err = client
+        .stream(
+            serde_json::json!({"echo": true}),
+            HeaderMap::new(),
+            Compression::None,
+            /*turn_state*/ None,
+        )
+        .await
+        .err()
+        .expect("hanging upstream should time out");
+    let elapsed = started.elapsed();
+
+    match err {
+        codex_api::ApiError::Stream(message) => {
+            assert_eq!(message, "idle timeout waiting for response headers");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "timed out too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timed out too late: {elapsed:?}"
+    );
+    server.abort();
+}
