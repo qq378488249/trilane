@@ -156,6 +156,7 @@ struct MimoAdapterConfig {
     env_key: String,
     multimodal_model: Option<String>,
     no_proxy: bool,
+    stream_idle_timeout: Duration,
     headers: Vec<(String, String)>,
 }
 
@@ -202,6 +203,14 @@ fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
     ) {
         return Ok(None);
     }
+    let stream_idle_timeout = Duration::from_millis(
+        provider
+            .and_then(|provider| provider.get("stream_idle_timeout_ms"))
+            .and_then(|value| value.as_integer())
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms as u64)
+            .unwrap_or(mimo_adapter::DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+    );
     let Some(provider) = provider else {
         if provider_id != MIMO_PROVIDER_ID {
             return Err(format!(
@@ -214,6 +223,7 @@ fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
             env_key: MIMO_API_KEY_ENV.to_string(),
             multimodal_model: Some(MIMO_DEFAULT_MULTIMODAL_MODEL.to_string()),
             no_proxy: false,
+            stream_idle_timeout,
             headers: Vec::new(),
         }));
     };
@@ -247,6 +257,7 @@ fn mimo_adapter_config() -> Result<Option<MimoAdapterConfig>, String> {
         env_key: provider_env_key(provider_id, Some(provider)),
         multimodal_model,
         no_proxy: adapter == "chat-completions-direct",
+        stream_idle_timeout,
         headers: provider_http_headers(Some(provider)),
     }))
 }

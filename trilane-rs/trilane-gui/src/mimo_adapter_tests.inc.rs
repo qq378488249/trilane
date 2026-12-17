@@ -404,3 +404,105 @@
         assert!(sse.contains("\\\"plan\\\":[{\\\"status\\\":\\\"completed\\\",\\\"step\\\":\\\"S0\\\"},{\\\"status\\\":\\\"in_progress\\\",\\\"step\\\":\\\"S1\\\"}]"));
         assert!(!sse.contains("<tool_call>"));
     }
+
+#[tokio::test]
+async fn upstream_header_wait_times_out_with_gateway_timeout() {
+    use super::AdapterState;
+    use super::build_upstream_client;
+    use super::forward_to_chat_completions;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Accept the connection but never send response headers, mimicking a hung upstream.
+    let _server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+
+    let state = AdapterState {
+        upstream_base_url: format!("http://{addr}"),
+        api_key: "test-key".to_string(),
+        multimodal_model: None,
+        headers: Vec::new(),
+        client: build_upstream_client(
+            /*no_proxy*/ true,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap(),
+    };
+
+    let started = std::time::Instant::now();
+    let err = match forward_to_chat_completions(
+        &state,
+        json!({"model": "test-model", "input": "hi", "stream": true}),
+    )
+    .await
+    {
+        Ok(_) => panic!("hung upstream should time out"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.0, axum::http::StatusCode::GATEWAY_TIMEOUT);
+    assert!(err.1.contains("timed out"), "unexpected message: {}", err.1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn streaming_upstream_stall_emits_response_failed_event() {
+    use super::AdapterState;
+    use super::build_upstream_client;
+    use super::forward_to_chat_completions;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let chunk =
+            "data: {\"id\":\"chatcmpl-test\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let framed = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+        socket.write_all(framed.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+        // Stall mid-stream without closing the connection.
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+
+    let state = AdapterState {
+        upstream_base_url: format!("http://{addr}"),
+        api_key: "test-key".to_string(),
+        multimodal_model: None,
+        headers: Vec::new(),
+        client: build_upstream_client(
+            /*no_proxy*/ true,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap(),
+    };
+
+    let response = forward_to_chat_completions(
+        &state,
+        json!({"model": "test-model", "input": "hi", "stream": true}),
+    )
+    .await
+    .unwrap();
+
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("adapter stream should finish after upstream idle timeout")
+    .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("response.created"), "body: {body}");
+    assert!(body.contains("response.failed"), "body: {body}");
+}

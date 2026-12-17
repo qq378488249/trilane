@@ -44,6 +44,7 @@ async fn start_agent(
             api_key,
             proxy_config.multimodal_model,
             proxy_config.no_proxy,
+            proxy_config.stream_idle_timeout,
             proxy_config.headers,
         )
         .await?;

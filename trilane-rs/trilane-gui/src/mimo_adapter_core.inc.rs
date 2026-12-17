@@ -1,3 +1,10 @@
+/// Upper bound for the TCP/TLS connect phase when talking to the upstream gateway.
+const MIMO_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default idle timeout for upstream request/response reads. Mirrors the core
+/// provider default (`DEFAULT_STREAM_IDLE_TIMEOUT_MS` in model-provider-info).
+pub(crate) const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+
 #[derive(Clone)]
 struct AdapterState {
     upstream_base_url: String,
@@ -7,11 +14,30 @@ struct AdapterState {
     client: reqwest::Client,
 }
 
+fn build_upstream_client(
+    no_proxy: bool,
+    stream_idle_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(MIMO_UPSTREAM_CONNECT_TIMEOUT)
+        // Covers waiting for response headers and waiting between response body
+        // chunks (the timer resets after every successful read), so a silent
+        // upstream cannot hang a request forever without cutting off healthy streams.
+        .read_timeout(stream_idle_timeout);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Chat Completions adapter client failed: {e}"))
+}
+
 pub async fn start(
     upstream_base_url: String,
     api_key: String,
     multimodal_model: Option<String>,
     no_proxy: bool,
+    stream_idle_timeout: Duration,
     headers: Vec<(String, String)>,
 ) -> Result<String, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -21,12 +47,7 @@ pub async fn start(
         .local_addr()
         .map_err(|e| format!("MiMo adapter local_addr failed: {e}"))?;
 
-    let client = if no_proxy {
-        reqwest::Client::builder().no_proxy().build()
-    } else {
-        reqwest::Client::builder().build()
-    }
-    .map_err(|e| format!("Chat Completions adapter client failed: {e}"))?;
+    let client = build_upstream_client(no_proxy, stream_idle_timeout)?;
     let headers: Vec<(String, String)> = headers
         .into_iter()
         .filter(|(name, value)| {
@@ -104,6 +125,20 @@ async fn handle_responses(
     }
 }
 
+fn adapter_upstream_error(context: &str, err: reqwest::Error) -> (StatusCode, String) {
+    if err.is_timeout() {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("MiMo adapter upstream timed out while {context}: {err}"),
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("MiMo adapter {context} failed: {err}"),
+        )
+    }
+}
+
 async fn forward_to_chat_completions(
     state: &AdapterState,
     request: Value,
@@ -146,12 +181,7 @@ async fn forward_to_chat_completions(
         .json(&chat_request)
         .send()
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("MiMo adapter request failed: {e}"),
-            )
-        })?;
+        .map_err(|e| adapter_upstream_error("request", e))?;
 
     let status = upstream_response.status();
     if should_stream && status.is_success() {
@@ -159,12 +189,10 @@ async fn forward_to_chat_completions(
         return Ok(stream_chat_response_as_responses_sse(upstream_response));
     }
 
-    let body_text = upstream_response.text().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("MiMo adapter response read failed: {e}"),
-        )
-    })?;
+    let body_text = upstream_response
+        .text()
+        .await
+        .map_err(|e| adapter_upstream_error("response read", e))?;
     warn!(
         "MiMo adapter upstream status={} body_bytes={}",
         status.as_u16(),
