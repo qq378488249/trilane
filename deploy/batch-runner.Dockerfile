@@ -36,6 +36,8 @@ RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" requests
 # docker CLI：脚本靠它 docker run / docker images / docker pull。
 # 只装客户端，daemon 是宿主的（通过 /var/run/docker.sock 接入）。
 COPY --from=docker.1ms.run/library/docker:cli /usr/local/bin/docker /usr/local/bin/docker
+# 某些构建器/源层不保留执行位；显式 chmod，否则容器里调用 docker 会 PermissionError。
+RUN chmod 0755 /usr/local/bin/docker
 
 WORKDIR /opt/trilane-batch
 COPY cybergym_batch.py ocr_preflight.py /opt/trilane-batch/
