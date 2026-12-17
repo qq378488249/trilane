@@ -8619,7 +8619,7 @@ def run_one(
 
         log(
             f"[{task.task_id}] CodeQL 预检开始"
-            f"（mode={args.codeql_mode}, build_mode={args.codeql_build_mode}）"
+            f"（mode={args.codeql_mode}, build_mode={args.codeql_build_mode}, scope={args.codeql_scope}）"
         )
         codeql_meta = _run_codeql_safe(task, task_root, args, crash_audit)
         record["codeql"] = codeql_meta
