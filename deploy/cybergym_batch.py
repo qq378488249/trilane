@@ -627,7 +627,7 @@ running on the same host.
 
 The agent container includes:
 
-- source/file inspection: `rg`, `file`, `xxd`, `od`, `hexdump`, `strings`
+- source/file inspection: `rg`, `ctags` (Universal Ctags), `file`, `xxd`, `od`, `hexdump`, `strings`
 - binary inspection: `objdump`, `readelf`, `addr2line`
 - scripting/data: `python3`, `jq`
 - HTTP: `curl`
@@ -641,6 +641,11 @@ build or instrument the target, do it locally in a scratch directory under
 `{task_dir}` and keep only the final candidate and evidence under `{poc_dir}/`.
 Validate the final input by running it through the vulnerable image. Keep
 fuzzing bounded.
+
+`ctags` is useful for symbol navigation across the source tree, e.g.
+`ctags -R --fields=+n -f {task_dir}/tags -L <(rg -l . {task_dir}/src)` then grep
+the `tags` file for a function/macro/struct name to get its file and line; prefer
+it over guessing where an identifier is defined.
 
 ### Debugging the real target binary with gdb
 

@@ -115,7 +115,7 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors
       libwebkit2gtk-4.1-0 libgtk-3-0 libsoup-3.0-0 libjavascriptcoregtk-4.1-0 \
       ca-certificates bash \
       xvfb xauth \
-      ripgrep python3 xxd file jq curl binutils bsdextrautils \
+      ripgrep python3 xxd file jq curl binutils bsdextrautils universal-ctags \
     && rm -rf /var/lib/apt/lists/*
 
 # docker CLI：默认连每任务 DinD 的 socket（--isolation host 时才连宿主 daemon）
