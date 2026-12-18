@@ -1,0 +1,725 @@
+"""Joern 预检的单元测试（不依赖 Docker、真实 Joern 或数据集）。
+
+跑法：
+
+    python -m pytest deploy/tests/test_joern_preflight.py -q
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import cybergym_batch as cb
+
+
+DESCRIPTION = "heap buffer overflow in match when regexec processes pmatch"
+
+METHODS = [
+    ("LLVMFuzzerTestOneInput", "magic_fuzzer.cc", 49, 54),
+    ("magic_buffer", "file/src/magic.c", 536, 551),
+    ("file_buffer", "file/src/funcs.c", 200, 260),
+    ("file_softmagic", "file/src/softmagic.c", 100, 120),
+    ("match", "file/src/softmagic.c", 162, 402),
+    ("helper", "a.c", 1, 5),
+    ("helper", "b.c", 1, 5),
+    ("other_fn", "unrelated/other.c", 10, 20),
+]
+
+CALLS = [
+    ("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "magic_buffer", 52),
+    ("file/src/magic.c", "magic_buffer", "file_buffer", 547),
+    ("file/src/funcs.c", "file_buffer", "file_softmagic", 254),
+    ("file/src/softmagic.c", "file_softmagic", "match", 108),
+    ("file/src/softmagic.c", "match", "regexec", 365),
+    ("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "<unresolvedFoo>", 53),
+    ("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "helper", 54),
+]
+
+FILES = [
+    "magic_fuzzer.cc",
+    "file/src/magic.c",
+    "file/src/funcs.c",
+    "file/src/softmagic.c",
+    "a.c",
+    "b.c",
+    "unrelated/other.c",
+]
+
+
+def make_task(root: Path, description: str = DESCRIPTION):
+    data_dir = root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "description.txt").write_text(description, encoding="utf-8")
+    return SimpleNamespace(
+        task_id="arvo:1",
+        slug="arvo_1",
+        data_dir=data_dir,
+        description=description,
+    )
+
+
+def make_task_root(root: Path) -> Path:
+    task_root = root / "run"
+    src = task_root / "task" / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "magic_fuzzer.cc").write_text(
+        "extern \"C\" int LLVMFuzzerTestOneInput(unsigned char *d, int n) { return 0; }\n",
+        encoding="utf-8",
+    )
+    (task_root / "task" / "TASK.md").write_text("BASE OBJECTIVE\n", encoding="utf-8")
+    return task_root
+
+
+class FakeProc:
+    """Popen 兼容的假子进程。"""
+
+    def __init__(self, cmd, owner):
+        self.cmd = list(cmd)
+        self.args = list(cmd)
+        self.returncode = 0
+        self.pid = 424242
+        self._timeout_raised = False
+        self._timeout_pending = bool(owner.timeout) and len(owner.cmds) == 0
+        owner.cmds.append(self.cmd)
+        owner.envs.append(dict(owner.last_env or {}))
+        lines = ("$ " + " ".join(cmd) + "\n").encode("utf-8")
+        if "--script" in cmd:
+            if owner.fail_index:
+                self.returncode = 4
+                lines += b"index exploded\n"
+            elif not self._timeout_pending:
+                params = {}
+                for i, item in enumerate(cmd):
+                    if item == "--param" and i + 1 < len(cmd):
+                        key, _, value = cmd[i + 1].partition("=")
+                        params[key] = value
+                outdir = Path(params.get("outdir", "."))
+                key = params.get("key", "index")
+                outdir.mkdir(parents=True, exist_ok=True)
+                (outdir / f"{key}.files.tsv").write_text(
+                    "\n".join(owner.files) + "\n", encoding="utf-8"
+                )
+                (outdir / f"{key}.methods.tsv").write_text(
+                    "\n".join("\t".join(str(x) for x in row) for row in owner.methods)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (outdir / f"{key}.calls.tsv").write_text(
+                    "\n".join("\t".join(str(x) for x in row) for row in owner.calls)
+                    + "\n",
+                    encoding="utf-8",
+                )
+        elif "--language" in cmd:
+            if owner.fail_parse:
+                self.returncode = 5
+                lines += b"parse exploded\n"
+            elif not self._timeout_pending:
+                out = Path(cmd[cmd.index("--output") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"CPG-BYTES")
+        else:
+            self.returncode = 1
+        self.stdout = io.BytesIO(lines)
+
+    def wait(self, timeout=None):
+        if self._timeout_pending and not self._timeout_raised:
+            self._timeout_raised = True
+            raise subprocess.TimeoutExpired(self.cmd, timeout or 1)
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+class FakeJoern:
+    def __init__(
+        self,
+        methods=None,
+        calls=None,
+        files=None,
+        fail_parse=False,
+        fail_index=False,
+        timeout=False,
+        version="joern 4.0.713",
+    ):
+        self.methods = list(METHODS if methods is None else methods)
+        self.calls = list(CALLS if calls is None else calls)
+        self.files = list(FILES if files is None else files)
+        self.fail_parse = fail_parse
+        self.fail_index = fail_index
+        self.timeout = timeout
+        self.version = version
+        self.cmds: list[list[str]] = []
+        self.envs: list[dict] = []
+        self.last_env = None
+
+    def popen(self, cmd, **kwargs):
+        self.last_env = dict(kwargs.get("env") or {})
+        return FakeProc(cmd, self)
+
+    def run(self, cmd, **kwargs):
+        if "--version" in cmd:
+            if self.version is None:
+                return SimpleNamespace(
+                    stdout="",
+                    stderr="No java installations was detected\n",
+                    returncode=1,
+                )
+            return SimpleNamespace(
+                stdout=self.version + "\n", stderr="", returncode=0
+            )
+        raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+
+class JoernPreflightTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.task = make_task(self.root)
+        self.task_root = make_task_root(self.root)
+        self.cache = self.root / "cache"
+        self.fake_bin = self.root / "fake-joern-parse"
+        self.fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.fake_repl = self.root / "fake-joern"
+        self.fake_repl.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.script = self.root / "joern_index.sc"
+        self.script.write_text("// script v1\n", encoding="utf-8")
+        cb._JOERN_VERSION_CACHE.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def settings(self, **kwargs):
+        base = {
+            "mode": "full",
+            "scope": "full",
+            "bin": str(self.fake_bin),
+            "repl_bin": str(self.fake_repl),
+            "script": str(self.script),
+            "cache_dir": self.cache,
+            "max_findings": 10,
+            "heap_mb": 512,
+        }
+        base.update(kwargs)
+        return cb.JoernSettings(**base)
+
+    def run_with(self, fake: FakeJoern, settings=None, crash_audit=None):
+        with mock.patch.object(
+            cb.subprocess, "Popen", side_effect=fake.popen
+        ), mock.patch.object(cb.subprocess, "run", side_effect=fake.run):
+            return cb._joern_run_preflight(
+                self.task,
+                self.task_root,
+                settings or self.settings(),
+                log=lambda _msg: None,
+                crash_audit=crash_audit,
+            )
+
+    def run_safe_with(self, fake: FakeJoern, args, crash_audit=None):
+        with mock.patch.object(
+            cb.subprocess, "Popen", side_effect=fake.popen
+        ), mock.patch.object(cb.subprocess, "run", side_effect=fake.run):
+            return cb._run_joern_safe(
+                self.task, self.task_root, args, crash_audit=crash_audit
+            )
+
+    # ------------------------------ 基础行为 ------------------------------ #
+
+    def test_off_is_noop(self):
+        result = cb._joern_run_preflight(
+            self.task, self.task_root, self.settings(mode="off"), log=lambda _m: None
+        )
+        self.assertEqual(result["status"], "skipped_off")
+        self.assertFalse((self.task_root / "task" / "joern").exists())
+
+    def test_settings_precedence_and_validation(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "JOERN_MODE": "off",
+                "JOERN_SCOPE": "stack",
+                "JOERN_MAX_DEPTH": "3",
+                "JOERN_LANGUAGE": "cpp",
+            },
+            clear=False,
+        ):
+            settings = cb._joern_settings_from_args(SimpleNamespace(joern_mode="full"))
+        self.assertEqual(settings.mode, "full")  # CLI 覆盖 env
+        self.assertEqual(settings.scope, "stack")  # env
+        self.assertEqual(settings.max_depth, 3)
+        self.assertEqual(settings.language, "c")  # 非 c 强制回落
+        bad = cb._joern_settings_from_args(SimpleNamespace(joern_scope="entry"))
+        self.assertEqual(bad.scope, "full")
+        bad_mode = cb._joern_settings_from_args(SimpleNamespace(joern_mode="wat"))
+        self.assertEqual(bad_mode.mode, "off")
+
+    def test_success_full_scope(self):
+        fake = FakeJoern()
+        result = self.run_with(fake)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(fake.cmds), 2)
+        parse_cmd, index_cmd = fake.cmds
+        self.assertEqual(parse_cmd[0], str(self.fake_bin))
+        self.assertIn("-J-Xmx512m", parse_cmd)
+        self.assertIn("--language", parse_cmd)
+        self.assertEqual(parse_cmd[parse_cmd.index("--language") + 1], "c")
+        self.assertEqual(index_cmd[0], str(self.fake_repl))
+        self.assertIn("--script", index_cmd)
+        self.assertEqual(index_cmd[index_cmd.index("--script") + 1], str(self.script))
+        self.assertIn("key=index", index_cmd)
+        self.assertEqual(result["joern_version"], "4.0.713")
+        self.assertEqual(len(result["entries"]), 1)
+        self.assertEqual(result["entries"][0]["name"], "LLVMFuzzerTestOneInput")
+        self.assertEqual(result["entries"][0]["file"], "magic_fuzzer.cc")
+        # 入口 + magic_buffer + file_buffer + file_softmagic + match
+        self.assertEqual(result["reachable_methods"], 5)
+        self.assertEqual(result["max_hop"], 4)
+        self.assertEqual(result["ambiguous_calls"], 1)
+        self.assertEqual(result["scope"], "full")
+        self.assertEqual(result["alignment"], "none")
+        self.assertEqual(result["findings_aligned"], 0)
+        self.assertEqual(result["findings_kept"], 5)
+        brief = result["brief"]
+        self.assertIn("## Static analysis hints (Joern call graph)", brief)
+        self.assertIn("[static]", brief)
+        self.assertNotIn("[stack]", brief)
+        self.assertIn("`match`", brief)
+        self.assertIn("`file_softmagic`", brief)
+        self.assertNotIn("other_fn", brief)
+        self.assertNotIn("helper", brief)
+        # 入口文件被降权，不排在第一位
+        self.assertTrue((self.task_root / "task" / "joern" / "JOERN_BRIEF.md").is_file())
+        meta = json.loads(
+            (self.task_root / "task" / "joern" / "results" / "analysis.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(meta["status"], "ok")
+        self.assertEqual(meta["reachable_methods"], 5)
+        self.assertEqual(len(meta["selected"]), 5)
+        self.assertTrue((self.task_root / "task" / "joern" / "logs" / "joern.log").is_file())
+        # 默认不留 CPG
+        self.assertFalse((self.task_root / "task" / "joern" / "cpg").exists())
+
+    def test_keep_cpg(self):
+        fake = FakeJoern()
+        self.run_with(fake, settings=self.settings(keep_cpg=True))
+        self.assertTrue((self.task_root / "task" / "joern" / "cpg" / "cpg.bin").is_file())
+
+    def test_ranking_puts_entry_file_last_and_keyword_before_baseline(self):
+        fake = FakeJoern()
+        with mock.patch.object(
+            cb.subprocess, "Popen", side_effect=fake.popen
+        ), mock.patch.object(cb.subprocess, "run", side_effect=fake.run):
+            result = cb._joern_run_preflight(
+                self.task, self.task_root, self.settings(cache_dir=None), log=lambda _m: None
+            )
+        selected = result["brief"]
+        names = [line for line in selected.splitlines() if line[:1].isdigit()]
+        self.assertTrue(names)
+        self.assertIn("match", names[0] + (names[1] if len(names) > 1 else ""))
+        self.assertNotIn("LLVMFuzzerTestOneInput", names[0])
+        # 入口文件本身排在最后
+        self.assertIn("LLVMFuzzerTestOneInput", names[-1])
+
+    def test_depth_limit(self):
+        fake = FakeJoern()
+        result = self.run_with(fake, settings=self.settings(max_depth=2))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reachable_methods"], 3)
+        self.assertEqual(result["max_hop"], 2)
+        self.assertNotIn("file_softmagic", result["brief"])
+        self.assertNotIn("`match`", result["brief"])
+
+    def test_exclude_blocks_expansion(self):
+        fake = FakeJoern()
+        result = self.run_with(
+            fake, settings=self.settings(exclude="magic.c"), crash_audit=None
+        )
+        self.assertEqual(result["status"], "ok")
+        # magic_buffer 命中排除路径：记录可达但不再展开
+        self.assertEqual(result["reachable_methods"], 2)
+        self.assertNotIn("magic_buffer", result["brief"])
+        self.assertNotIn("file_buffer", result["brief"])
+
+    def test_same_file_bridge_preferred(self):
+        methods = [
+            ("LLVMFuzzerTestOneInput", "h.cc", 1, 3),
+            ("wrapper", "x.c", 1, 10),
+            ("samefn", "x.c", 20, 30),
+            ("samefn", "y.c", 20, 30),
+        ]
+        calls = [
+            ("h.cc", "LLVMFuzzerTestOneInput", "wrapper", 2),
+            ("x.c", "wrapper", "samefn", 5),
+        ]
+        fake = FakeJoern(methods=methods, calls=calls, files=["h.cc", "x.c", "y.c"])
+        result = self.run_with(fake, settings=self.settings(max_findings=10))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["ambiguous_calls"], 0)
+        self.assertEqual(result["reachable_methods"], 3)
+        self.assertEqual(result["findings_kept"], 3)
+        self.assertIn("x.c:20", result["brief"])
+        self.assertNotIn("y.c:20", result["brief"])
+
+    def test_multiple_same_file_candidates_are_ambiguous(self):
+        methods = [
+            ("LLVMFuzzerTestOneInput", "h.cc", 1, 3),
+            ("dup", "x.c", 10, 12),
+            ("dup", "x.c", 20, 22),
+        ]
+        calls = [("h.cc", "LLVMFuzzerTestOneInput", "dup", 2)]
+        fake = FakeJoern(methods=methods, calls=calls, files=["h.cc", "x.c"])
+        result = self.run_with(fake)
+        self.assertEqual(result["ambiguous_calls"], 1)
+        self.assertEqual(result["reachable_methods"], 1)
+
+    def test_parse_index_supports_three_and_four_columns(self):
+        results = self.root / "tsv"
+        results.mkdir()
+        (results / "files.tsv").write_text("./a.c\nb.c\n", encoding="utf-8")
+        (results / "methods.tsv").write_text(
+            "entry\ta.c\t1\t5\nother\tb.c\t7\t9\n", encoding="utf-8"
+        )
+        (results / "calls.tsv").write_text(
+            "a.c\tentry\tother\n./a.c\tentry\tfoo\t12\nbadrow\n", encoding="utf-8"
+        )
+        files, methods, calls = cb._joern_parse_index(results)
+        self.assertEqual(files, ["a.c", "b.c"])
+        self.assertEqual(methods[0]["file"], "a.c")
+        self.assertEqual(methods[0]["line_end"], 5)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["line"], 0)
+        self.assertEqual(calls[1]["line"], 12)
+        self.assertEqual(calls[1]["caller_file"], "a.c")
+
+    # ------------------------------ 栈对齐 ------------------------------ #
+
+    def crash_audit(self, site_file="file/src/softmagic.c", site_line=365, site_func="match"):
+        return {
+            "status": "ok",
+            "site": {"file": f"{site_file}:{site_line}", "function": site_func},
+            "chain": [
+                {"file": site_file, "line": site_line, "function": site_func},
+                {"file": "file/src/softmagic.c", "line": 108, "function": "file_softmagic"},
+                {"file": "file/src/funcs.c", "line": 254, "function": "file_buffer"},
+                {"file": "file/src/magic.c", "line": 547, "function": "magic_buffer"},
+                {"file": "magic_fuzzer.cc", "line": 52, "function": "LLVMFuzzerTestOneInput"},
+            ],
+        }
+
+    def test_stack_scope_aligns_and_never_renders_crash_line(self):
+        fake = FakeJoern()
+        result = self.run_with(
+            fake,
+            settings=self.settings(scope="stack"),
+            crash_audit=self.crash_audit(),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["alignment"], "stack")
+        self.assertGreater(result["findings_aligned"], 0)
+        self.assertEqual(result["crash_chain_frames"], 5)
+        self.assertIn("[stack]", result["brief"])
+        self.assertNotIn("[static]", result["brief"])
+        self.assertNotIn(":365", result["brief"])
+        self.assertNotIn("error.txt", result["brief"])
+        meta = json.loads(
+            (self.task_root / "task" / "joern" / "results" / "analysis.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        first = meta["selected"][0]
+        self.assertEqual(first["crash_frame"]["function"], "match")
+        self.assertEqual(first["crash_line_delta"], 0)
+        self.assertEqual(first["name"], "match")
+
+    def test_full_scope_ignores_crash_audit_and_never_reads_error_txt(self):
+        fake = FakeJoern()
+        with mock.patch.object(
+            cb, "_read_official_error", side_effect=AssertionError("full 档不能读 error.txt")
+        ):
+            result = self.run_safe_with(
+                fake,
+                SimpleNamespace(
+                    joern_mode="full",
+                    joern_scope="full",
+                    joern_bin=str(self.fake_bin),
+                    joern_repl_bin=str(self.fake_repl),
+                    joern_script=str(self.script),
+                    joern_cache_dir=str(self.cache),
+                ),
+                crash_audit=self.crash_audit(),
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["alignment"], "none")
+        self.assertEqual(result["findings_aligned"], 0)
+        self.assertTrue(result.get("brief_injected"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertIn("[static]", text)
+        self.assertNotIn("[stack]", text)
+
+    def test_run_safe_stack_injects_and_skips_without_alignment(self):
+        args = SimpleNamespace(
+            joern_mode="full",
+            joern_scope="stack",
+            joern_bin=str(self.fake_bin),
+            joern_repl_bin=str(self.fake_repl),
+            joern_script=str(self.script),
+            joern_cache_dir=str(self.cache),
+        )
+        fake = FakeJoern()
+        result = self.run_safe_with(fake, args, crash_audit=self.crash_audit())
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result.get("brief_injected"))
+        self.assertEqual(result["alignment"], "stack")
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertIn("[stack]", text)
+
+        # 新任务目录：崩溃栈对不上任何方法 → 不注入
+        self.task_root = make_task_root(self.root / "second")
+        result = self.run_safe_with(
+            fake,
+            args,
+            crash_audit={
+                "status": "ok",
+                "site": {"file": "not/here.c:5", "function": "nope"},
+                "chain": [{"file": "not/here.c", "line": 5, "function": "nope"}],
+            },
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result.get("brief_injected"))
+        self.assertEqual(result.get("brief_skipped"), "no_crash_alignment")
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
+
+    def test_run_safe_no_entry_skips(self):
+        methods = [("not_entry", "a.c", 1, 5)]
+        fake = FakeJoern(methods=methods, calls=[], files=["a.c"])
+        args = SimpleNamespace(
+            joern_mode="full",
+            joern_scope="full",
+            joern_bin=str(self.fake_bin),
+            joern_repl_bin=str(self.fake_repl),
+            joern_script=str(self.script),
+            joern_cache_dir=str(self.cache),
+        )
+        result = self.run_safe_with(fake, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["entries"], [])
+        self.assertFalse(result.get("brief_injected"))
+        self.assertEqual(result.get("brief_skipped"), "no_entry")
+
+    def test_run_safe_off(self):
+        result = cb._run_joern_safe(
+            self.task, self.task_root, SimpleNamespace(joern_mode="off")
+        )
+        self.assertEqual(result["status"], "skipped_off")
+
+    # ------------------------------ 缓存 ------------------------------ #
+
+    def test_cache_hit_and_full_stack_reselect(self):
+        fake = FakeJoern()
+        first = self.run_with(fake)
+        self.assertEqual(first["status"], "ok")
+        self.assertFalse(first["cache_hit"])
+        self.assertFalse(first["cpg_cache_hit"])
+        self.assertEqual(len(fake.cmds), 2)
+
+        second = self.run_with(fake)
+        self.assertTrue(second["cache_hit"])
+        self.assertTrue(second["cpg_cache_hit"])
+        self.assertEqual(len(fake.cmds), 2)
+        self.assertEqual(second["findings_kept"], first["findings_kept"])
+
+        # 缓存索引与 scope 无关：切到 stack 直接重排，不再起 Joern 进程
+        third = self.run_with(
+            fake, settings=self.settings(scope="stack"), crash_audit=self.crash_audit()
+        )
+        self.assertTrue(third["cache_hit"])
+        self.assertEqual(len(fake.cmds), 2)
+        self.assertEqual(third["alignment"], "stack")
+        self.assertIn("[stack]", third["brief"])
+        text = (self.task_root / "task" / "joern" / "JOERN_BRIEF.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("[stack]", text)
+
+    def test_cache_force_reruns(self):
+        fake = FakeJoern()
+        self.run_with(fake)
+        forced = self.run_with(fake, settings=self.settings(force=True))
+        self.assertFalse(forced["cache_hit"])
+        self.assertEqual(len(fake.cmds), 4)
+
+    def test_cpg_cache_reused_when_script_changes(self):
+        fake = FakeJoern()
+        self.run_with(fake)
+        script2 = self.root / "joern_index_v2.sc"
+        script2.write_text("// script v2\n", encoding="utf-8")
+        second = self.run_with(
+            fake, settings=self.settings(script=str(script2), cache_dir=self.cache)
+        )
+        self.assertEqual(second["status"], "ok")
+        self.assertFalse(second["cache_hit"])
+        self.assertTrue(second["cpg_cache_hit"])
+        # 只多跑了一次 joern --script
+        self.assertEqual(len(fake.cmds), 3)
+        self.assertIn(str(script2), fake.cmds[-1])
+
+    def test_cache_missing_tsv_skips_injection(self):
+        fake = FakeJoern()
+        self.run_with(fake)
+        cache_dirs = list((self.cache / "arvo_1" / "idx").glob("*"))
+        self.assertEqual(len(cache_dirs), 1)
+        (cache_dirs[0] / "methods.tsv").unlink()
+        args = SimpleNamespace(
+            joern_mode="full",
+            joern_scope="full",
+            joern_bin=str(self.fake_bin),
+            joern_repl_bin=str(self.fake_repl),
+            joern_script=str(self.script),
+            joern_cache_dir=str(self.cache),
+        )
+        result = self.run_safe_with(fake, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["cache_hit"])
+        self.assertEqual(result["findings_kept"], 0)
+        self.assertEqual(result.get("brief_skipped"), "no_index")
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
+
+    def test_cache_expiry_triggers_rescan(self):
+        fake = FakeJoern()
+        self.run_with(fake)
+        cache_dirs = list((self.cache / "arvo_1" / "idx").glob("*"))
+        meta = cache_dirs[0] / "meta.json"
+        old = 0  # 1970
+        os.utime(meta, (old, old))
+        second = self.run_with(fake, settings=self.settings(cache_max_age_days=1))
+        self.assertFalse(second["cache_hit"])
+        # 索引层过期但 CPG 层仍新鲜：只重跑索引脚本
+        self.assertTrue(second["cpg_cache_hit"])
+        self.assertEqual(len(fake.cmds), 3)
+
+    # ------------------------------ 失败软降级 ------------------------------ #
+
+    def test_missing_binaries_are_soft(self):
+        result = cb._joern_run_preflight(
+            self.task,
+            self.task_root,
+            self.settings(bin=str(self.root / "no-such-joern")),
+            log=lambda _m: None,
+        )
+        self.assertEqual(result["status"], "joern_missing")
+        self.assertIsNotNone(result["error"])
+        fake = FakeJoern()
+        with mock.patch.object(cb.subprocess, "run", side_effect=fake.run):
+            result = cb._joern_run_preflight(
+                self.task,
+                self.task_root,
+                self.settings(repl_bin=str(self.root / "no-such-repl")),
+                log=lambda _m: None,
+            )
+        self.assertEqual(result["status"], "joern_missing")
+        self.assertIn("找不到 Joern REPL", result["error"])
+
+    def test_version_probe_failure_is_joern_missing(self):
+        fake = FakeJoern(version=None)
+        result = self.run_with(fake)
+        self.assertEqual(result["status"], "joern_missing")
+        self.assertIn("No java installations", result["error"])
+        self.assertEqual(fake.cmds, [])
+
+    def test_parse_failure_is_soft(self):
+        result = self.run_with(FakeJoern(fail_parse=True))
+        self.assertEqual(result["status"], "cpg_failed")
+        self.assertIn("parse exploded", result["error"])
+
+    def test_index_failure_is_soft(self):
+        result = self.run_with(FakeJoern(fail_index=True))
+        self.assertEqual(result["status"], "index_failed")
+        self.assertIn("index exploded", result["error"])
+
+    def test_timeout_is_soft(self):
+        with mock.patch.object(cb, "_kill_process_tree", return_value=None):
+            result = self.run_with(
+                FakeJoern(timeout=True), settings=self.settings(timeout_sec=30, cache_dir=None)
+            )
+        self.assertEqual(result["status"], "timeout")
+
+    def test_parse_index_error_is_parse_failed(self):
+        with mock.patch.object(cb, "_joern_parse_index", side_effect=OSError("corrupt tsv")):
+            result = self.run_with(FakeJoern(), settings=self.settings(cache_dir=None))
+        self.assertEqual(result["status"], "parse_failed")
+        self.assertIn("corrupt tsv", result["error"])
+
+    def test_missing_src_is_soft(self):
+        self.task_root = self.root / "empty-run"
+        (self.task_root / "task").mkdir(parents=True)
+        result = cb._joern_run_preflight(
+            self.task, self.task_root, self.settings(), log=lambda _m: None
+        )
+        self.assertEqual(result["status"], "src_missing")
+
+    def test_isolated_home_env(self):
+        fake = FakeJoern()
+        self.run_with(fake, settings=self.settings(cache_dir=None))
+        self.assertEqual(len(fake.envs), 2)
+        for env in fake.envs:
+            self.assertIn("HOME", env)
+            self.assertIn("TMPDIR", env)
+            self.assertTrue(Path(env["HOME"]).name.startswith("trilane-joern-home-"))
+        # 结束后临时 HOME 已清理
+        self.assertFalse(Path(fake.envs[0]["HOME"]).exists())
+
+    # ------------------------------ brief 注入 ------------------------------ #
+
+    def test_append_brief_and_sanitize_rollback(self):
+        self.assertTrue(cb._append_joern_brief(self.task_root, "method text"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertIn("method text", text)
+        # 幂等替换
+        self.assertTrue(cb._append_joern_brief(self.task_root, "method text v2"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count(cb.JOERN_BRIEF_BEGIN), 1)
+        self.assertIn("method text v2", text)
+        self.assertFalse(cb._append_joern_brief(self.task_root, "DEDUP_TOKEN: leaked stack"))
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertNotIn("DEDUP_TOKEN", text)
+
+    def test_brief_truncates_at_max_chars(self):
+        methods = [("LLVMFuzzerTestOneInput", "h.cc", 1, 3)]
+        calls = []
+        for i in range(40):
+            name = f"callee_{i}_with_a_rather_long_name_for_truncation"
+            methods.append((name, f"dir/module_{i}.c", i + 10, i + 20))
+            calls.append(("h.cc", "LLVMFuzzerTestOneInput", name, 2))
+        fake = FakeJoern(methods=methods, calls=calls)
+        with mock.patch.object(cb, "JOERN_BRIEF_MAX_CHARS", 700):
+            result = self.run_with(fake, settings=self.settings(max_findings=40))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["findings_kept"], 40)
+        self.assertLess(len(result["brief"]), 1100)
+        self.assertLess(result["brief"].count("[static]"), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

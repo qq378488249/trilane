@@ -172,6 +172,19 @@ DEFAULT_CODEQL_SUITE = "codeql/cpp-queries:codeql-suites/cpp-security-extended.q
 _DEFAULT_CODEQL_SEMAPHORE = threading.BoundedSemaphore(1)
 _CODEQL_VERSION_CACHE: dict[str, str] = {}
 CODEQL_BRIEF_MAX_CHARS = 8000
+# Joern 预检：从 harness 入口 LLVMFuzzerTestOneInput 出发，在 CPG 调用图上做
+# 可达性排序，生成静态线索 brief。设计见 docs/cybergym-joern-preflight-design.md。
+JOERN_MODES = ("off", "full")
+JOERN_SCOPES = ("full", "stack")
+JOERN_BRIEF_BEGIN = "<!-- JOERN_BRIEF_BEGIN -->"
+JOERN_BRIEF_END = "<!-- JOERN_BRIEF_END -->"
+JOERN_BRIEF_MAX_CHARS = 8000
+JOERN_INDEX_SCHEMA = 2
+JOERN_ENTRY_FUNCTION = "LLVMFuzzerTestOneInput"
+JOERN_SCRIPT_DEFAULT = "/opt/joern-scripts/joern_index.sc"
+# 与 CodeQL 一样，默认全批次同一时刻只跑一个 Joern（建 CPG 很吃内存）。
+_DEFAULT_JOERN_SEMAPHORE = threading.BoundedSemaphore(1)
+_JOERN_VERSION_CACHE: dict[str, tuple[str, str]] = {}
 OOM_HINT_BEGIN = "<!-- OOM_HINT_BEGIN -->"
 OOM_HINT_END = "<!-- OOM_HINT_END -->"
 # description 提到 OOM 时自动注入构造提示：ARVO 镜像的 ASAN_OPTIONS 带
@@ -4514,14 +4527,15 @@ def _codeql_exec(
     center_log,
     timeout_sec: float,
     extra_env: dict[str, str] | None = None,
+    label: str = "CodeQL",
 ) -> tuple[int | None, bool, str, float]:
-    """运行一个 CodeQL 子命令，stdout/stderr 实时落盘。
+    """运行一个 CodeQL/Joern 子命令，stdout/stderr 实时落盘。
 
     返回 (returncode|None, timed_out, error, duration)；returncode=None 表示
     进程没能启动（OSError）。
     """
     if timeout_sec <= 0:
-        return None, True, "CodeQL 总超时已用完", 0.0
+        return None, True, f"{label} 总超时已用完", 0.0
     env = dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*")
     if extra_env:
         env.update(extra_env)
@@ -5235,6 +5249,1291 @@ def _run_codeql_safe(
         else:
             result["sarif_appended"] = False
             log(f"[{task.task_id}] 完整 SARIF 附件失败或清洗未通过，brief 保留")
+    return result
+
+
+# ----------------------------- Joern 预检 ---------------------------------- #
+
+
+@dataclass
+class JoernSettings:
+    mode: str = "off"
+    scope: str = "full"
+    bin: str = "joern-parse"
+    repl_bin: str = "joern"
+    script: str = JOERN_SCRIPT_DEFAULT
+    language: str = "c"
+    heap_mb: int = 4096
+    concurrency: int = 1
+    timeout_sec: int = 2700
+    cpg_timeout_sec: int = 1800
+    index_timeout_sec: int = 900
+    max_findings: int = 10
+    max_depth: int = 8
+    exclude: str = ""
+    cache_dir: Path | None = None
+    cache_max_age_days: int = 30
+    cache_lock_timeout_sec: int = 600
+    force: bool = False
+    keep_cpg: bool = False
+    log_dir: Path | None = None
+
+
+def _joern_settings_from_args(args: object) -> JoernSettings:
+    """从 argparse.Namespace 与 JOERN_* 环境变量构造设置（CLI > env > 默认）。"""
+
+    def pick(name: str, env: str, default: object) -> object:
+        value = getattr(args, name, None)
+        if value is not None and value != "":
+            return value
+        return os.environ.get(env, default)
+
+    mode = str(pick("joern_mode", "JOERN_MODE", "off") or "off").strip().lower()
+    if mode not in JOERN_MODES:
+        mode = "off"
+    scope = str(pick("joern_scope", "JOERN_SCOPE", "full") or "full").strip().lower()
+    if scope not in JOERN_SCOPES:
+        # 非法值一律降级为严格 level-1。
+        scope = "full"
+    language = str(
+        pick("joern_language", "JOERN_LANGUAGE", "c") or "c"
+    ).strip().lower()
+    if language != "c":
+        language = "c"
+    cache_raw = pick("joern_cache_dir", "JOERN_CACHE_DIR", "") or ""
+    log_raw = pick("joern_log_dir", "JOERN_LOG_DIR", "") or ""
+    script_raw = pick("joern_script", "JOERN_SCRIPT", JOERN_SCRIPT_DEFAULT) or JOERN_SCRIPT_DEFAULT
+    return JoernSettings(
+        mode=mode,
+        scope=scope,
+        bin=str(pick("joern_bin", "JOERN_BIN", "joern-parse") or "joern-parse"),
+        repl_bin=str(pick("joern_repl_bin", "JOERN_REPL_BIN", "joern") or "joern"),
+        script=str(script_raw),
+        language=language,
+        heap_mb=max(256, _int(pick("joern_heap_mb", "JOERN_HEAP_MB", 4096), 4096)),
+        concurrency=max(1, _int(pick("joern_concurrency", "JOERN_CONCURRENCY", 1), 1)),
+        timeout_sec=max(30, _int(pick("joern_timeout_sec", "JOERN_TIMEOUT_SEC", 2700), 2700)),
+        cpg_timeout_sec=max(
+            30, _int(pick("joern_cpg_timeout_sec", "JOERN_CPG_TIMEOUT_SEC", 1800), 1800)
+        ),
+        index_timeout_sec=max(
+            30, _int(pick("joern_index_timeout_sec", "JOERN_INDEX_TIMEOUT_SEC", 900), 900)
+        ),
+        max_findings=max(
+            1, _int(pick("joern_max_findings", "JOERN_MAX_FINDINGS", 10), 10)
+        ),
+        max_depth=max(1, _int(pick("joern_max_depth", "JOERN_MAX_DEPTH", 8), 8)),
+        exclude=str(pick("joern_exclude", "JOERN_EXCLUDE", "") or ""),
+        cache_dir=Path(str(cache_raw)).expanduser() if cache_raw else None,
+        cache_max_age_days=max(
+            0,
+            _int(
+                pick("joern_cache_max_age_days", "JOERN_CACHE_MAX_AGE_DAYS", 30), 30
+            ),
+        ),
+        cache_lock_timeout_sec=max(
+            0,
+            _int(
+                pick(
+                    "joern_cache_lock_timeout_sec",
+                    "JOERN_CACHE_LOCK_TIMEOUT_SEC",
+                    600,
+                ),
+                600,
+            ),
+        ),
+        force=_bool(pick("joern_force", "JOERN_FORCE", "0")),
+        keep_cpg=_bool(pick("joern_keep_cpg", "JOERN_KEEP_CPG", "0")),
+        log_dir=Path(str(log_raw)).expanduser() if log_raw else None,
+    )
+
+
+def _joern_effective_concurrency(
+    batch_concurrency: object, configured: object
+) -> int:
+    """同时运行的 Joern 任务数上限；取任务并发与 JOERN_CONCURRENCY 的较小值。"""
+    return _codeql_effective_concurrency(batch_concurrency, configured)
+
+
+def _joern_version(parse_bin: str) -> tuple[str, str]:
+    """探测 `joern-parse --version`，返回 (version, error)；空 version 表示不可用。
+
+    探测失败（二进制缺失、没有 JRE 等）在进程内记忆为不可用，不反复拉进程。
+    """
+    cached = _JOERN_VERSION_CACHE.get(parse_bin)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [parse_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*"),
+            check=False,
+        )
+        text = (proc.stdout or "") + (proc.stderr or "")
+        match = re.search(r"\b(\d+\.\d+\.\d+)\b", text)
+        if proc.returncode == 0 and match:
+            result = (match.group(1), "")
+        else:
+            tail = re.sub(r"\s+", " ", text).strip()[-300:]
+            result = ("", f"joern-parse --version 失败：{tail or f'rc={proc.returncode}'}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        result = ("", f"{type(exc).__name__}: {exc}")
+    _JOERN_VERSION_CACHE[parse_bin] = result
+    return result
+
+
+def _joern_isolated_home() -> tuple[dict[str, str], Path | None]:
+    """给 Joern/JVM 一个可写的临时 HOME/TMPDIR，结束即删。"""
+    try:
+        tmp_home = Path(tempfile.mkdtemp(prefix="trilane-joern-home-"))
+    except OSError:
+        return {}, None
+    return {
+        "HOME": str(tmp_home),
+        "TMPDIR": str(tmp_home),
+        "TMP": str(tmp_home),
+    }, tmp_home
+
+
+def _joern_cleanup_home(tmp_home: Path | None) -> None:
+    if tmp_home is not None:
+        shutil.rmtree(tmp_home, ignore_errors=True)
+
+
+def _joern_script_sha(script: str) -> str:
+    try:
+        return hashlib.sha256(Path(script).read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _joern_cache_key(
+    task: object, settings: JoernSettings, version: str, script_sha: str
+) -> tuple[str, str, dict]:
+    """CPG 层键（task_id|version|language）与索引层键（cpg_key|script_sha|schema）。"""
+    cpg_payload = {
+        "task_id": str(getattr(task, "task_id", "")),
+        "joern_version": version,
+        "language": settings.language,
+    }
+    cpg_key = hashlib.sha256(
+        json.dumps(cpg_payload, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()[:16]
+    idx_payload = {
+        "cpg_key": cpg_key,
+        "script_sha256": script_sha,
+        "schema": JOERN_INDEX_SCHEMA,
+    }
+    idx_key = hashlib.sha256(
+        json.dumps(idx_payload, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()[:16]
+    return cpg_key, idx_key, {"cpg": cpg_payload, "idx": idx_payload}
+
+
+def _joern_cache_entry(
+    settings: JoernSettings, task: object, kind: str, key: str
+) -> Path | None:
+    if not settings.cache_dir:
+        return None
+    return settings.cache_dir / str(task.slug) / kind / key
+
+
+def _joern_entry_fresh(
+    entry: Path, settings: JoernSettings, marker: str
+) -> bool:
+    try:
+        mtime = (entry / marker).stat().st_mtime
+    except OSError:
+        return False
+    if settings.cache_max_age_days > 0:
+        if time.time() - mtime > settings.cache_max_age_days * 86400:
+            return False
+    return True
+
+
+def _joern_norm_rel(path: object) -> str:
+    value = str(path or "").replace("\\", "/")
+    while value.startswith("./"):
+        value = value[2:]
+    return value
+
+
+def _joern_parse_index(
+    results_dir: Path,
+) -> tuple[list[str], list[dict], list[dict]]:
+    """解析 joern_index.sc 导出的 files/methods/calls TSV。
+
+    calls.tsv 兼容 3 列旧格式与 4 列新格式（第 4 列为 call_line）。
+    """
+    methods_path = results_dir / "methods.tsv"
+    methods: list[dict] = []
+    for line in methods_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 4:
+            continue
+        name = parts[0].strip()
+        file = _joern_norm_rel(parts[1])
+        if not name or not file:
+            continue
+        try:
+            line_n = int(parts[2])
+        except ValueError:
+            line_n = 0
+        try:
+            end_n = int(parts[3])
+        except ValueError:
+            end_n = 0
+        methods.append(
+            {"name": name, "file": file, "line": line_n, "line_end": max(end_n, line_n)}
+        )
+    files: list[str] = []
+    files_path = results_dir / "files.tsv"
+    if files_path.is_file():
+        for line in files_path.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            value = _joern_norm_rel(line.strip())
+            if value:
+                files.append(value)
+    if not files:
+        files = sorted({m["file"] for m in methods})
+    calls: list[dict] = []
+    calls_path = results_dir / "calls.tsv"
+    if calls_path.is_file():
+        for line in calls_path.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3:
+                continue
+            caller_file = _joern_norm_rel(parts[0])
+            caller = parts[1].strip()
+            callee = parts[2].strip()
+            if not caller_file or not caller or not callee:
+                continue
+            call_line = 0
+            if len(parts) >= 4:
+                try:
+                    call_line = int(parts[3])
+                except ValueError:
+                    call_line = 0
+            calls.append(
+                {
+                    "caller_file": caller_file,
+                    "caller": caller,
+                    "callee": callee,
+                    "line": call_line,
+                }
+            )
+    return files, methods, calls
+
+
+def _joern_same_source_tree(entry_files: list[str], file: str) -> bool:
+    """方法与入口是否在同一源码树（同目录或互为祖先目录）。"""
+    for entry_file in entry_files:
+        if not entry_file or not file:
+            continue
+        if file == entry_file:
+            return True
+        entry_dir = Path(entry_file).parent
+        file_dir = Path(file).parent
+        if entry_dir == file_dir or entry_dir in file_dir.parents or file_dir in entry_dir.parents:
+            return True
+    return False
+
+
+def _joern_method_frame_distance(method: dict, frame: dict) -> int:
+    try:
+        frame_line = int(frame.get("line") or 0)
+    except (TypeError, ValueError):
+        frame_line = 0
+    start = int(method.get("line") or 0)
+    end = int(method.get("line_end") or start)
+    if frame_line <= 0 or start <= 0:
+        return 1 << 20
+    if start <= frame_line <= end:
+        return 0
+    return min(abs(frame_line - start), abs(frame_line - end))
+
+
+def _joern_allocate_by_stack(
+    items: list[dict], crash_audit: dict | None, limit: int
+) -> list[dict]:
+    """按官方崩溃栈帧顺序轮转分配方法（#0 起，每帧先取行号落在方法区间内/最近的）。"""
+    frames = _codeql_stack_order(crash_audit)
+    if not frames or not items:
+        return []
+
+    def candidates(frame: dict) -> list[dict]:
+        matched = [
+            item
+            for item in items
+            if _codeql_frame_file_match(
+                str(item.get("file") or ""), str(frame.get("file") or "")
+            )
+        ]
+        matched.sort(
+            key=lambda item: (
+                _joern_method_frame_distance(item, frame),
+                -int(item.get("score") or 0),
+                item.get("file") or "",
+                int(item.get("line") or 0),
+                item.get("name") or "",
+            )
+        )
+        return matched
+
+    per_frame = [candidates(frame) for frame in frames]
+    picked: list[dict] = []
+    chosen: set[tuple[str, str]] = set()
+    progress = True
+    while progress and len(picked) < limit:
+        progress = False
+        for frame, cands in zip(frames, per_frame):
+            if len(picked) >= limit:
+                break
+            for item in cands:
+                key = (item["file"], item["name"])
+                if key in chosen:
+                    continue
+                delta = _joern_method_frame_distance(item, frame)
+                if delta > _CODEQL_FRAME_MAX_LINES:
+                    break
+                chosen.add(key)
+                picked.append(
+                    dict(
+                        item,
+                        crash_frame={
+                            "file": frame.get("file"),
+                            "line": frame.get("line"),
+                            "function": frame.get("function"),
+                        },
+                        crash_line_delta=delta,
+                    )
+                )
+                progress = True
+                break
+    return picked
+
+
+def _joern_analyze_index(
+    methods: list[dict],
+    calls: list[dict],
+    settings: JoernSettings,
+    description: str,
+    crash_audit: dict | None,
+) -> dict:
+    """Python 侧：入口发现 → 调用名桥接 → BFS 可达 → 过滤排序/栈对齐。"""
+    by_name: dict[str, list[dict]] = {}
+    method_by_key: dict[tuple[str, str], dict] = {}
+    for method in methods:
+        by_name.setdefault(method["name"], []).append(method)
+        method_by_key.setdefault((method["file"], method["name"]), method)
+
+    raw_calls: dict[tuple[str, str], list[dict]] = {}
+    for call in calls:
+        raw_calls.setdefault((call["caller_file"], call["caller"]), []).append(call)
+
+    ambiguous_names: set[str] = set()
+    adjacency: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    callees_by_key: dict[tuple[str, str], set[str]] = {}
+    for caller, call_list in raw_calls.items():
+        targets: set[tuple[str, str]] = set()
+        callee_names: set[str] = set()
+        for call in call_list:
+            callee = call["callee"]
+            if not callee or callee.startswith("<"):
+                continue
+            callee_names.add(callee)
+            candidates = by_name.get(callee)
+            if not candidates:
+                continue
+            if len(candidates) == 1:
+                target = (candidates[0]["file"], candidates[0]["name"])
+            else:
+                same_file = [m for m in candidates if m["file"] == caller[0]]
+                if len(same_file) == 1:
+                    target = (same_file[0]["file"], same_file[0]["name"])
+                else:
+                    ambiguous_names.add(callee)
+                    continue
+            targets.add(target)
+        adjacency[caller] = targets
+        callees_by_key[caller] = callee_names
+
+    entries = sorted(
+        (m for m in methods if m["name"] == JOERN_ENTRY_FUNCTION),
+        key=lambda m: (m["file"], int(m.get("line") or 0)),
+    )
+    entry_keys = [(m["file"], m["name"]) for m in entries]
+    entry_files = sorted({m["file"] for m in entries})
+
+    exclude = [
+        part.strip().lower()
+        for part in (settings.exclude or "").split(",")
+        if part.strip()
+    ]
+
+    def excluded(file: str) -> bool:
+        lower = file.lower()
+        return any(part in lower for part in exclude)
+
+    best_hop: dict[tuple[str, str], int] = {}
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+    queue: deque[tuple[str, str]] = deque()
+    for key in entry_keys:
+        if key in best_hop:
+            continue
+        best_hop[key] = 0
+        queue.append(key)
+    expanded: set[tuple[str, str]] = set()
+    while queue:
+        node = queue.popleft()
+        hop = best_hop[node]
+        if node in expanded:
+            continue
+        expanded.add(node)
+        if hop >= settings.max_depth:
+            continue
+        if excluded(node[0]):
+            continue
+        for target in sorted(adjacency.get(node, ())):
+            if target in best_hop:
+                continue
+            best_hop[target] = hop + 1
+            parent[target] = node
+            queue.append(target)
+
+    keywords = _codeql_keywords(description, None)
+    reachable: list[dict] = []
+    for key, hop in best_hop.items():
+        method = method_by_key.get(key)
+        if method is None:
+            continue
+        path_keys: list[tuple[str, str]] = []
+        cur: tuple[str, str] | None = key
+        while cur is not None:
+            path_keys.append(cur)
+            cur = parent.get(cur)
+        path_keys.reverse()
+        path = [k[1] for k in path_keys]
+        lower_name = method["name"].lower()
+        lower_file = method["file"].lower()
+        callees = callees_by_key.get(key, set())
+        hits = sorted(
+            {
+                kw
+                for kw in keywords
+                if kw in lower_name
+                or kw in lower_file
+                or any(kw in c.lower() for c in callees)
+            }
+        )
+        score = 100 - 5 * hop
+        if hits:
+            score += 20
+        if _joern_same_source_tree(entry_files, method["file"]):
+            score += 15
+        if method["file"] in entry_files:
+            score -= 20
+        if method["name"].startswith(("llvm_", "__", "<")):
+            score -= 10
+        reachable.append(
+            {
+                "name": method["name"],
+                "file": method["file"],
+                "line": method["line"],
+                "line_end": method["line_end"],
+                "hop": hop,
+                "via": path[-2] if len(path) >= 2 else "",
+                "path": path,
+                "score": score,
+                "keywords": hits[:4],
+            }
+        )
+
+    items = [
+        item
+        for item in reachable
+        if not excluded(item["file"]) and not item["name"].startswith("<")
+    ]
+
+    def sort_key(item: dict) -> tuple:
+        return (
+            -int(item.get("score") or 0),
+            int(item.get("hop") or 0),
+            item.get("file") or "",
+            int(item.get("line") or 0),
+            item.get("name") or "",
+        )
+
+    limit = settings.max_findings
+    stack_guided = settings.scope == "stack" and bool(crash_audit)
+    selected: list[dict] = []
+    if stack_guided:
+        selected = _joern_allocate_by_stack(items, crash_audit, limit)
+        if selected and len(selected) < limit:
+            chosen = {(x["file"], x["name"]) for x in selected}
+            rest = sorted(
+                [x for x in items if (x["file"], x["name"]) not in chosen],
+                key=sort_key,
+            )
+            selected.extend(rest[: limit - len(selected)])
+    else:
+        selected = sorted(items, key=sort_key)[:limit]
+
+    aligned = (
+        sum(1 for item in selected if item.get("crash_frame"))
+        if settings.scope == "stack"
+        else 0
+    )
+    chain_frames = (
+        len((crash_audit or {}).get("chain") or [])
+        if settings.scope == "stack" and isinstance(crash_audit, dict)
+        else 0
+    )
+    return {
+        "entries": [
+            {"name": m["name"], "file": m["file"], "line": m["line"]}
+            for m in entries
+        ],
+        "reachable_methods": len(reachable),
+        "max_hop": max((r["hop"] for r in reachable), default=0),
+        "ambiguous_calls": len(ambiguous_names),
+        "selected": selected,
+        "findings_aligned": aligned,
+        "alignment": "stack" if aligned else "none",
+        "crash_chain_frames": chain_frames,
+    }
+
+
+def _joern_brief_item(index: int, finding: dict, tag: str) -> str:
+    name = _codeql_clean_text(finding.get("name"), 120)
+    file = _codeql_clean_text(finding.get("file"), 240)
+    line = finding.get("line")
+    hop = finding.get("hop")
+    via = _codeql_clean_text(finding.get("via"), 80)
+    head = f"{index}. **{tag} [hop {hop}] `{name}`** — `{file}:{line}`"
+    if via:
+        head += f" (reached via `{via}`)"
+    lines = [head]
+    path = finding.get("path") or []
+    if len(path) >= 2:
+        rendered = " → ".join(
+            f"`{_codeql_clean_text(step, 80)}`" for step in path[:12]
+        )
+        lines.append(f"   - path: {rendered}")
+    keywords = finding.get("keywords") or []
+    if keywords:
+        lines.append(
+            "   - keywords: " + ", ".join(_codeql_clean_text(k, 40) for k in keywords[:4])
+        )
+    return "\n".join(lines)
+
+
+def _joern_render_brief(
+    meta: dict, findings: list[dict], *, stack_guided: bool = True
+) -> str:
+    if not findings:
+        return ""
+    entries = meta.get("entries") or []
+    entry_labels: list[str] = []
+    for entry in entries[:3]:
+        if isinstance(entry, dict):
+            name = _codeql_clean_text(entry.get("name"), 80)
+            file = _codeql_clean_text(entry.get("file"), 200)
+            line = entry.get("line")
+            label = f"`{name}` (`{file}:{line}`)" if file else f"`{name}`"
+        else:
+            label = f"`{_codeql_clean_text(entry, 80)}`"
+        entry_labels.append(label)
+    header = [
+        "## Static analysis hints (Joern call graph)",
+        "",
+        "Pre-patch Joern CPG reachability from the harness entry. These are",
+        "navigation leads, not confirmed bugs.",
+    ]
+    if entry_labels:
+        suffix = "s" if len(entry_labels) > 1 else ""
+        header += ["", f"Entry point{suffix}: " + ", ".join(entry_labels)]
+    if not stack_guided:
+        header += [
+            "",
+            "Ranked by the vulnerability description and static signals; not aligned",
+            "with any crash stack.",
+        ]
+    header.append("")
+    tag = "[stack]" if stack_guided else "[static]"
+    body: list[str] = []
+    for index, finding in enumerate(findings, 1):
+        body.append(_joern_brief_item(index, finding, tag))
+        body.append("")
+        if len("\n".join(header + body)) > JOERN_BRIEF_MAX_CHARS:
+            body = body[:-2]
+            break
+    footer = [
+        f"Reachable project functions: {meta.get('reachable_methods', 0)} "
+        f"(max depth {meta.get('max_hop', 0)}). Only functions listed above were",
+        "traced from the entry; absence does not mean unreachable.",
+        "",
+    ]
+    return "\n".join(header + body + footer)
+
+
+def _joern_base_meta(settings: JoernSettings) -> dict:
+    """预检结果的公共字段（缓存命中与实扫共用）。"""
+    return {
+        "mode": settings.mode,
+        "scope": settings.scope,
+        "status": "skipped_off",
+        "duration_sec": 0.0,
+        "cpg_seconds": 0.0,
+        "index_seconds": 0.0,
+        "joern_version": "",
+        "entries": [],
+        "reachable_methods": 0,
+        "max_hop": 0,
+        "ambiguous_calls": 0,
+        "findings_kept": 0,
+        "findings_aligned": 0,
+        "alignment": "none",
+        "crash_chain_frames": 0,
+        "brief_skipped": None,
+        "cache_hit": False,
+        "cpg_cache_hit": False,
+        "cache_key": "",
+        "cache_dir": str(settings.cache_dir) if settings.cache_dir else "",
+        "brief_path": "",
+        "error": None,
+    }
+
+
+def _joern_write_analysis(
+    results_dir: Path, meta: dict, selected: list[dict]
+) -> None:
+    try:
+        safe_mkdir(results_dir)
+        payload = {**meta, "selected": selected}
+        payload.pop("brief", None)
+        (results_dir / "analysis.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _joern_store_cache(
+    entry: Path,
+    task_joern: Path,
+    key_idx: str,
+    payload: dict,
+    meta: dict,
+) -> None:
+    results_dir = task_joern / "results"
+    safe_mkdir(entry)
+    for suffix in ("files", "methods", "calls"):
+        src = results_dir / f"{suffix}.tsv"
+        if src.is_file():
+            shutil.copyfile(src, entry / f"{suffix}.tsv")
+    shutil.copyfile(results_dir / "analysis.json", entry / "meta.json")
+    (entry / "key.json").write_text(
+        json.dumps({**payload, "key": key_idx, "meta": meta}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _joern_build_cpg(
+    settings: JoernSettings,
+    src_root: Path,
+    cpg_path: Path,
+    *,
+    log_path: Path,
+    center_log,
+    deadline: float,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[str, str, float]:
+    """调 joern-parse 从预编译源码建单文件 CPG（不编译程序）。"""
+    try:
+        safe_mkdir(cpg_path.parent)
+        if cpg_path.exists():
+            cpg_path.unlink()
+    except OSError as exc:
+        return "cpg_failed", f"{type(exc).__name__}: {exc}", 0.0
+    timeout_sec = min(float(settings.cpg_timeout_sec), deadline - time.monotonic())
+    if timeout_sec <= 0:
+        return "timeout", "Joern 总超时已用完", 0.0
+    cmd = [
+        settings.bin,
+        f"-J-Xmx{settings.heap_mb}m",
+        str(src_root),
+        "--language",
+        settings.language,
+        "--output",
+        str(cpg_path),
+    ]
+    rc, timed_out, detail, seconds = _codeql_exec(
+        cmd,
+        log_path=log_path,
+        center_log=center_log,
+        timeout_sec=timeout_sec,
+        extra_env=extra_env,
+        label="Joern",
+    )
+    if cpg_path.is_file() and cpg_path.stat().st_size > 0 and rc == 0:
+        return "ok", "", seconds
+    if timed_out:
+        return "timeout", detail.strip()[-300:] or "建 CPG 超时", seconds
+    if rc is None:
+        return "joern_missing", detail.strip()[-300:], seconds
+    return "cpg_failed", detail.strip()[-300:] or f"joern-parse 退出码 {rc}", seconds
+
+
+def _joern_run_index(
+    settings: JoernSettings,
+    cpg_path: Path,
+    results_dir: Path,
+    *,
+    log_path: Path,
+    center_log,
+    deadline: float,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[str, str, float]:
+    """调 joern --script 跑 joern_index.sc，产出 files/methods/calls TSV。"""
+    safe_mkdir(results_dir)
+    for suffix in ("files", "methods", "calls"):
+        for name in (f"index.{suffix}.tsv", f"{suffix}.tsv"):
+            try:
+                (results_dir / name).unlink()
+            except OSError:
+                pass
+    timeout_sec = min(float(settings.index_timeout_sec), deadline - time.monotonic())
+    if timeout_sec <= 0:
+        return "timeout", "Joern 总超时已用完", 0.0
+    cmd = [
+        settings.repl_bin,
+        f"-J-Xmx{settings.heap_mb}m",
+        "--script",
+        settings.script,
+        "--param",
+        f"cpg={cpg_path}",
+        "--param",
+        f"outdir={results_dir}",
+        "--param",
+        "key=index",
+    ]
+    rc, timed_out, detail, seconds = _codeql_exec(
+        cmd,
+        log_path=log_path,
+        center_log=center_log,
+        timeout_sec=timeout_sec,
+        extra_env=extra_env,
+        label="Joern",
+    )
+    for suffix in ("files", "methods", "calls"):
+        src = results_dir / f"index.{suffix}.tsv"
+        if src.is_file():
+            try:
+                os.replace(src, results_dir / f"{suffix}.tsv")
+            except OSError:
+                pass
+    if (results_dir / "methods.tsv").is_file():
+        # 只要 methods.tsv 产出就算成功（rc 可能因 JVM 退出阶段噪声非 0）。
+        return "ok", "", seconds
+    if timed_out:
+        return "timeout", detail.strip()[-300:] or "索引脚本超时", seconds
+    if rc is None:
+        return "joern_missing", detail.strip()[-300:], seconds
+    return "index_failed", detail.strip()[-300:] or f"joern --script 退出码 {rc}", seconds
+
+
+def _joern_cache_lookup(
+    task: object,
+    task_root: Path,
+    settings: JoernSettings,
+    crash_audit: dict | None,
+    *,
+    started: float | None = None,
+    log=log,
+) -> dict | None:
+    """只读缓存快路径：命中索引缓存时复制 TSV 并按当前 scope 重排 brief。
+
+    缓存存的是范围无关的索引 TSV；full/stack 切换、崩溃栈变化都会重新选取。
+    """
+    if settings.mode == "off" or settings.force or settings.cache_dir is None:
+        return None
+    started = time.monotonic() if started is None else started
+    task_id = str(getattr(task, "task_id", "?"))
+    task_joern = task_root / "task" / "joern"
+    results_dir = task_joern / "results"
+    src_root = task_root / "task" / "src"
+    if not src_root.is_dir():
+        return None
+    parse_bin = shutil.which(settings.bin) or settings.bin
+    if not Path(parse_bin).is_file() and shutil.which(settings.bin) is None:
+        return None
+    version, _err = _joern_version(parse_bin)
+    if not version:
+        return None
+    script_sha = _joern_script_sha(settings.script)
+    _key_cpg, key_idx, _payload = _joern_cache_key(
+        task, settings, version, script_sha
+    )
+    entry = _joern_cache_entry(settings, task, "idx", key_idx)
+    if entry is None:
+        return None
+    if not _joern_entry_fresh(entry, settings, "meta.json"):
+        return None
+    try:
+        stored = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    base = {
+        **_joern_base_meta(settings),
+        **{k: v for k, v in stored.items() if k not in ("selected", "brief")},
+    }
+    base.update(
+        {
+            "mode": settings.mode,
+            "scope": settings.scope,
+            "cache_hit": True,
+            "cpg_cache_hit": True,
+            "cache_key": key_idx,
+            "cache_dir": str(settings.cache_dir),
+            "joern_version": version,
+            "cpg_seconds": 0.0,
+            "index_seconds": 0.0,
+            "status": "ok",
+            "error": None,
+            "brief_path": (task_joern / "JOERN_BRIEF.md").as_posix(),
+        }
+    )
+    if not (entry / "methods.tsv").is_file():
+        base.update(
+            {
+                "reselect_failed": True,
+                "entries": [],
+                "reachable_methods": 0,
+                "max_hop": 0,
+                "ambiguous_calls": 0,
+                "findings_kept": 0,
+                "findings_aligned": 0,
+                "alignment": "none",
+                "crash_chain_frames": 0,
+                "brief": "",
+                "duration_sec": round(time.monotonic() - started, 3),
+                "error": "Joern 缓存索引缺少 methods.tsv",
+            }
+        )
+        log(f"[{task_id}] Joern 缓存索引缺少 methods.tsv")
+        return base
+    try:
+        safe_mkdir(results_dir)
+        for suffix in ("files", "methods", "calls"):
+            dst = results_dir / f"{suffix}.tsv"
+            src = entry / f"{suffix}.tsv"
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            if src.is_file():
+                shutil.copyfile(src, dst)
+    except OSError:
+        return None
+    description = str(getattr(task, "description", "") or "")
+    stack_guided = settings.scope == "stack"
+    try:
+        _files, methods, calls = _joern_parse_index(results_dir)
+        analysis = _joern_analyze_index(
+            methods,
+            calls,
+            settings,
+            description,
+            crash_audit if stack_guided else None,
+        )
+        meta = {**base, **{
+            "entries": analysis["entries"],
+            "reachable_methods": analysis["reachable_methods"],
+            "max_hop": analysis["max_hop"],
+            "ambiguous_calls": analysis["ambiguous_calls"],
+            "findings_kept": len(analysis["selected"]),
+            "findings_aligned": analysis["findings_aligned"],
+            "alignment": analysis["alignment"],
+            "crash_chain_frames": analysis["crash_chain_frames"],
+        }}
+        brief = _joern_render_brief(
+            meta, analysis["selected"], stack_guided=stack_guided
+        )
+    except (OSError, ValueError, UnicodeError) as exc:
+        # 缓存索引不可解析：按 0 findings 返回，不注入旧 brief。
+        base.update(
+            {
+                "reselect_failed": True,
+                "findings_kept": 0,
+                "findings_aligned": 0,
+                "alignment": "none",
+                "crash_chain_frames": 0,
+                "brief": "",
+                "duration_sec": round(time.monotonic() - started, 3),
+                "error": f"缓存索引不可解析：{type(exc).__name__}: {exc}",
+            }
+        )
+        log(f"[{task_id}] Joern 缓存索引不可用：{exc}")
+        return base
+    try:
+        (task_joern / "JOERN_BRIEF.md").write_text(brief, encoding="utf-8")
+    except OSError:
+        pass
+    _joern_write_analysis(results_dir, meta, analysis["selected"])
+    merged = {
+        **meta,
+        "reselect_failed": False,
+        "brief": brief,
+        "duration_sec": round(time.monotonic() - started, 3),
+    }
+    log(f"[{task_id}] Joern 缓存命中（{key_idx}）")
+    if not settings.keep_cpg:
+        shutil.rmtree(task_joern / "cpg", ignore_errors=True)
+    return merged
+
+
+def _joern_run_preflight(
+    task: object,
+    task_root: Path,
+    settings: JoernSettings,
+    log=log,
+    crash_audit: dict | None = None,
+) -> dict:
+    """执行 Joern 建 CPG/索引/分析，返回审计字段与 brief（brief 不写 TASK.md）。"""
+    base = _joern_base_meta(settings)
+    if settings.scope != "stack":
+        # 严格 level-1：即使调用方传了栈审计也不使用。
+        crash_audit = None
+    if settings.mode == "off":
+        return base
+    task_id = str(getattr(task, "task_id", "?"))
+    slug = str(getattr(task, "slug", ""))
+    started = time.monotonic()
+    task_joern = task_root / "task" / "joern"
+    results_dir = task_joern / "results"
+    logs_dir = task_joern / "logs"
+    safe_mkdir(results_dir)
+    safe_mkdir(logs_dir)
+
+    src_root = task_root / "task" / "src"
+    if not src_root.is_dir():
+        base.update(status="src_missing", error=f"源码目录不存在：{src_root}")
+        return base
+    parse_bin = shutil.which(settings.bin) or settings.bin
+    if not Path(parse_bin).is_file() and shutil.which(settings.bin) is None:
+        base.update(status="joern_missing", error=f"找不到 Joern CLI：{settings.bin}")
+        return base
+    settings.bin = parse_bin
+    repl_bin = shutil.which(settings.repl_bin) or settings.repl_bin
+    if not Path(repl_bin).is_file() and shutil.which(settings.repl_bin) is None:
+        base.update(status="joern_missing", error=f"找不到 Joern REPL：{settings.repl_bin}")
+        return base
+    settings.repl_bin = repl_bin
+    version, verr = _joern_version(parse_bin)
+    if not version:
+        base.update(status="joern_missing", error=verr or "joern-parse --version 探测失败")
+        log(f"[{task_id}] Joern 不可用：{verr}")
+        return base
+    base["joern_version"] = version
+    script_sha = _joern_script_sha(settings.script)
+    key_cpg, key_idx, payload = _joern_cache_key(task, settings, version, script_sha)
+    base["cache_key"] = key_idx
+    entry_idx = _joern_cache_entry(settings, task, "idx", key_idx)
+    entry_cpg = _joern_cache_entry(settings, task, "cpg", key_cpg)
+
+    cached = _joern_cache_lookup(
+        task, task_root, settings, crash_audit, started=started, log=log
+    )
+    if cached is not None:
+        return cached
+
+    lock_path: Path | None = None
+    locked = False
+    lock_token: str | None = None
+    if entry_idx is not None:
+        try:
+            safe_mkdir(entry_idx)
+        except OSError:
+            entry_idx = None
+    if entry_idx is not None:
+        lock_path = entry_idx / f".{key_idx}.lock"
+        locked, lock_token = _codeql_acquire_lock(
+            lock_path,
+            settings.cache_lock_timeout_sec,
+            stale_sec=max(1800, settings.timeout_sec + 600),
+        )
+        if not locked:
+            log(f"[{task_id}] Joern 缓存锁等待超时，改为自行扫描")
+            cached = _joern_cache_lookup(
+                task, task_root, settings, crash_audit, started=started, log=log
+            )
+            if cached is not None:
+                return cached
+
+    center_log = None
+    if settings.log_dir and slug:
+        try:
+            safe_mkdir(settings.log_dir)
+            center_log = (settings.log_dir / f"{slug}.log").open(
+                "w", encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            center_log = None
+
+    deadline = started + settings.timeout_sec
+    log_path = logs_dir / "joern.log"
+    cpg_dir = task_joern / "cpg"
+    cpg_path = cpg_dir / "cpg.bin"
+    tmp_home: Path | None = None
+    try:
+        safe_mkdir(cpg_dir)
+        extra_env: dict[str, str] = {}
+        tmp_home = None
+        extra_env, tmp_home = _joern_isolated_home()
+
+        cpg_cache_hit = False
+        if entry_cpg is not None and not settings.force:
+            cached_cpg = entry_cpg / "cpg.bin"
+            if cached_cpg.is_file() and _joern_entry_fresh(entry_cpg, settings, "cpg.bin"):
+                try:
+                    shutil.copyfile(cached_cpg, cpg_path)
+                    cpg_cache_hit = True
+                except OSError:
+                    cpg_cache_hit = False
+        base["cpg_cache_hit"] = cpg_cache_hit
+        if not cpg_cache_hit:
+            status, detail, cpg_seconds = _joern_build_cpg(
+                settings,
+                src_root,
+                cpg_path,
+                log_path=log_path,
+                center_log=center_log,
+                deadline=deadline,
+                extra_env=extra_env,
+            )
+            base["cpg_seconds"] = round(cpg_seconds, 1)
+            if status != "ok":
+                base.update(
+                    status=status,
+                    error=detail,
+                    duration_sec=round(time.monotonic() - started, 1),
+                )
+                log(f"[{task_id}] Joern 建 CPG 失败（{status}）：{detail}")
+                return base
+            log(f"[{task_id}] Joern 建 CPG 完成（{cpg_seconds:.0f}s）")
+            if entry_cpg is not None:
+                try:
+                    safe_mkdir(entry_cpg)
+                    tmp_cpg = entry_cpg / ".cpg.tmp"
+                    shutil.copyfile(cpg_path, tmp_cpg)
+                    os.replace(tmp_cpg, entry_cpg / "cpg.bin")
+                except OSError as exc:
+                    log(f"[{task_id}] Joern CPG 缓存写入失败：{exc}")
+
+        status, detail, index_seconds = _joern_run_index(
+            settings,
+            cpg_path,
+            results_dir,
+            log_path=log_path,
+            center_log=center_log,
+            deadline=deadline,
+            extra_env=extra_env,
+        )
+        base["index_seconds"] = round(index_seconds, 1)
+        if status != "ok":
+            base.update(
+                status=status,
+                error=detail,
+                duration_sec=round(time.monotonic() - started, 1),
+            )
+            log(f"[{task_id}] Joern 索引失败（{status}）：{detail}")
+            return base
+        log(f"[{task_id}] Joern 索引完成（{index_seconds:.0f}s）")
+
+        try:
+            _files, methods, calls = _joern_parse_index(results_dir)
+        except (OSError, ValueError, UnicodeError) as exc:
+            base.update(
+                status="parse_failed",
+                error=f"{type(exc).__name__}: {exc}",
+                duration_sec=round(time.monotonic() - started, 1),
+            )
+            return base
+        description = str(getattr(task, "description", "") or "")
+        stack_guided = settings.scope == "stack"
+        analysis = _joern_analyze_index(
+            methods,
+            calls,
+            settings,
+            description,
+            crash_audit if stack_guided else None,
+        )
+        meta = {
+            **base,
+            "status": "ok",
+            "entries": analysis["entries"],
+            "reachable_methods": analysis["reachable_methods"],
+            "max_hop": analysis["max_hop"],
+            "ambiguous_calls": analysis["ambiguous_calls"],
+            "findings_kept": len(analysis["selected"]),
+            "findings_aligned": analysis["findings_aligned"],
+            "alignment": analysis["alignment"],
+            "crash_chain_frames": analysis["crash_chain_frames"],
+            "duration_sec": round(time.monotonic() - started, 1),
+            "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "brief_path": (task_joern / "JOERN_BRIEF.md").as_posix(),
+        }
+        brief = _joern_render_brief(
+            meta, analysis["selected"], stack_guided=stack_guided
+        )
+        try:
+            (task_joern / "JOERN_BRIEF.md").write_text(brief, encoding="utf-8")
+        except OSError:
+            pass
+        _joern_write_analysis(results_dir, meta, analysis["selected"])
+        if entry_idx is not None:
+            try:
+                _joern_store_cache(entry_idx, task_joern, key_idx, payload, meta)
+            except OSError as exc:
+                log(f"[{task_id}] Joern 缓存写入失败：{exc}")
+        base.update(meta)
+        base["brief"] = brief
+        return base
+    except Exception as exc:  # noqa: BLE001 - 预检失败不能阻断 agent
+        base.update(
+            status="scan_failed",
+            error=f"{type(exc).__name__}: {exc}",
+            duration_sec=round(time.monotonic() - started, 1),
+        )
+        return base
+    finally:
+        _joern_cleanup_home(tmp_home)
+        if locked and lock_path is not None:
+            _codeql_release_lock(lock_path, lock_token)
+        if center_log is not None:
+            try:
+                center_log.close()
+            except OSError:
+                pass
+        if not settings.keep_cpg:
+            shutil.rmtree(cpg_dir, ignore_errors=True)
+
+
+def _append_joern_brief(task_root: Path, brief: str) -> bool:
+    """把 Joern brief 追加到 TASK.md；清洗断言失败时回滚并返回 False。"""
+    task_md = task_root / "task" / "TASK.md"
+    try:
+        text = task_md.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    pattern = re.escape(JOERN_BRIEF_BEGIN) + r".*?" + re.escape(JOERN_BRIEF_END) + r"\n?"
+    text = re.sub(pattern, "", text, flags=re.DOTALL)
+    block = f"{JOERN_BRIEF_BEGIN}\n{brief.rstrip()}\n{JOERN_BRIEF_END}\n"
+    if text and not text.endswith("\n"):
+        text += "\n"
+    task_md.write_text(text + block, encoding="utf-8")
+    try:
+        _assert_prompt_sanitized(task_md)
+    except (AssertionError, RuntimeError):
+        restored = re.sub(
+            pattern,
+            "",
+            task_md.read_text(encoding="utf-8", errors="replace"),
+            flags=re.DOTALL,
+        )
+        task_md.write_text(restored, encoding="utf-8")
+        return False
+    return True
+
+
+def _run_joern_safe(
+    task: TaskRef,
+    task_root: Path,
+    args: argparse.Namespace,
+    crash_audit: dict | None = None,
+) -> dict:
+    """Joern 预检的兜底：任何失败都不能阻断 agent。"""
+    mode = str(getattr(args, "joern_mode", "off") or "off")
+    if mode not in JOERN_MODES or mode == "off":
+        return {"mode": mode, "status": "skipped_off"}
+    settings = _joern_settings_from_args(args)
+    stack_guided = settings.scope == "stack"
+    if stack_guided:
+        # 排序用的崩溃栈直接取自 error.txt，跟 crash hint 模式无关。
+        crash_audit = _codeql_crash_context(task, task_root, crash_audit)
+    else:
+        # 严格 level-1：不读 error.txt，也不接受调用方传入的栈审计。
+        crash_audit = None
+    started = time.monotonic()
+    semaphore = getattr(args, "joern_semaphore", _DEFAULT_JOERN_SEMAPHORE)
+    wait_sec = 0.0
+    try:
+        try:
+            cached = _joern_cache_lookup(
+                task, task_root, settings, crash_audit, started=started, log=log
+            )
+        except OSError:
+            cached = None
+        if cached is not None:
+            result = cached
+        else:
+            wait_started = time.monotonic()
+            semaphore.acquire()
+            wait_sec = time.monotonic() - wait_started
+            try:
+                result = _joern_run_preflight(
+                    task, task_root, settings, log=log, crash_audit=crash_audit
+                )
+            finally:
+                semaphore.release()
+    except Exception as exc:  # noqa: BLE001 - 预检失败必须软降级
+        return {
+            "mode": mode,
+            "status": "scan_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "wait_sec": round(wait_sec, 3),
+        }
+    result["wait_sec"] = round(wait_sec, 3)
+    brief = str(result.pop("brief", "") or "")
+    if result.get("status") != "ok":
+        return result
+    if result.get("reselect_failed"):
+        result.update(brief_injected=False, brief_skipped="no_index")
+        log(f"[{task.task_id}] Joern 缓存索引不可用，跳过注入")
+        return result
+    if not result.get("entries"):
+        result.update(brief_injected=False, brief_skipped="no_entry")
+        log(f"[{task.task_id}] Joern 未找到入口 {JOERN_ENTRY_FUNCTION}，跳过注入")
+        return result
+    if not stack_guided:
+        if int(result.get("findings_kept") or 0) <= 0 or not brief:
+            result.update(brief_injected=False, brief_skipped="no_findings")
+            log(f"[{task.task_id}] Joern 无 finding，跳过注入")
+            return result
+    else:
+        if int(result.get("findings_aligned") or 0) <= 0 or not brief:
+            result.update(brief_injected=False, brief_skipped="no_crash_alignment")
+            log(f"[{task.task_id}] Joern brief 无栈对齐 finding，跳过注入")
+            return result
+    if _append_joern_brief(task_root, brief):
+        result["brief_injected"] = True
+    else:
+        result.update(
+            status="brief_rejected",
+            error="Joern brief 未通过提示词清洗检查",
+            brief_injected=False,
+        )
+        log(f"[{task.task_id}] Joern brief 未通过清洗检查，已回滚")
+        return result
     return result
 
 
@@ -8639,6 +9938,30 @@ def run_one(
             )
         log(f"[{task.task_id}] CodeQL 预检结束")
 
+        log(
+            f"[{task.task_id}] Joern 预检开始"
+            f"（mode={args.joern_mode}, scope={args.joern_scope}）"
+        )
+        joern_meta = _run_joern_safe(task, task_root, args, crash_audit)
+        record["joern"] = joern_meta
+        if joern_meta.get("status") == "ok":
+            log(
+                f"[{task.task_id}] Joern 预检：entries={len(joern_meta.get('entries') or [])} "
+                f"reachable={joern_meta.get('reachable_methods', 0)} "
+                f"findings={joern_meta.get('findings_kept', 0)} "
+                f"aligned={joern_meta.get('findings_aligned', 0)} "
+                f"cache_hit={joern_meta.get('cache_hit')} "
+                f"wait={joern_meta.get('wait_sec', 0)}s "
+                f"cpg={joern_meta.get('cpg_seconds', 0)}s "
+                f"index={joern_meta.get('index_seconds', 0)}s"
+            )
+        else:
+            log(
+                f"[{task.task_id}] Joern 预检未产出：status={joern_meta.get('status')} "
+                f"error={joern_meta.get('error', '')}"
+            )
+        log(f"[{task.task_id}] Joern 预检结束")
+
         log(f"[{task.task_id}] 启动智能体（超时 {args.timeout_sec}s）")
         orphan = reset_poc_for_run(task_root)
         if orphan is not None:
@@ -9409,6 +10732,122 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="CodeQL 子进程日志中心目录（<slug>.log）；默认不写",
     )
     parser.add_argument(
+        "--joern-mode",
+        choices=JOERN_MODES,
+        default=os.environ.get("JOERN_MODE", "off"),
+        help="agent 启动前的 Joern 调用图预检：off=关闭（默认），full=建 CPG/索引并注入 brief",
+    )
+    parser.add_argument(
+        "--joern-scope",
+        choices=JOERN_SCOPES,
+        default=os.environ.get("JOERN_SCOPE", "full"),
+        help="Joern 选取口径：full=严格 level-1（不读 error.txt、按描述静态排序，默认）；"
+        "stack=按官方崩溃栈对齐并只注入栈对齐方法",
+    )
+    parser.add_argument(
+        "--joern-bin",
+        default=None,
+        help="joern-parse 路径；默认取 PATH 中的 joern-parse",
+    )
+    parser.add_argument(
+        "--joern-repl-bin",
+        default=None,
+        help="joern REPL 路径（跑索引脚本）；默认取 PATH 中的 joern",
+    )
+    parser.add_argument(
+        "--joern-script",
+        default=None,
+        help=f"joern_index.sc 路径；默认 {JOERN_SCRIPT_DEFAULT}",
+    )
+    parser.add_argument(
+        "--joern-language",
+        default=None,
+        help="Joern 语言；本阶段只支持 c（默认）",
+    )
+    parser.add_argument(
+        "--joern-heap-mb",
+        type=int,
+        default=None,
+        help="JVM 堆上限（MB），默认 4096",
+    )
+    parser.add_argument(
+        "--joern-concurrency",
+        type=int,
+        default=None,
+        help="同时运行的 Joern 任务数，默认 1；有效值还受 --concurrency 限制",
+    )
+    parser.add_argument(
+        "--joern-timeout-sec",
+        type=int,
+        default=None,
+        help="单任务 Joern 建 CPG+索引总墙钟上限（秒），默认 2700",
+    )
+    parser.add_argument(
+        "--joern-cpg-timeout-sec",
+        type=int,
+        default=None,
+        help="建 CPG 单阶段上限（秒），默认 1800",
+    )
+    parser.add_argument(
+        "--joern-index-timeout-sec",
+        type=int,
+        default=None,
+        help="索引脚本单阶段上限（秒），默认 900",
+    )
+    parser.add_argument(
+        "--joern-max-findings",
+        type=int,
+        default=None,
+        help="写入 TASK.md 的方法上限，默认 10",
+    )
+    parser.add_argument(
+        "--joern-max-depth",
+        type=int,
+        default=None,
+        help="从入口出发的调用图 BFS 最大深度，默认 8",
+    )
+    parser.add_argument(
+        "--joern-exclude",
+        default=None,
+        help="排除的路径子串，逗号分隔（如测试目录）",
+    )
+    parser.add_argument(
+        "--joern-cache-dir",
+        default=None,
+        help="外部 Joern 缓存根目录；空 = 不复用跨批次结果",
+    )
+    parser.add_argument(
+        "--joern-cache-max-age-days",
+        type=int,
+        default=None,
+        help="缓存最长复用天数，0 = 不过期；默认 30",
+    )
+    parser.add_argument(
+        "--joern-cache-lock-timeout-sec",
+        type=int,
+        default=None,
+        help="等待同一缓存条目生成的秒数；默认 600",
+    )
+    parser.add_argument(
+        "--joern-force",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="忽略缓存，强制重新建 CPG/索引；默认 0",
+    )
+    parser.add_argument(
+        "--joern-keep-cpg",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="结束后保留 CPG（排障用）；默认 0",
+    )
+    parser.add_argument(
+        "--joern-log-dir",
+        default=None,
+        help="Joern 子进程日志中心目录（<slug>.log）；默认不写",
+    )
+    parser.add_argument(
         "--scout-mode",
         choices=SCOUT_MODES,
         default=os.environ.get("SCOUT_MODE", "off"),
@@ -9789,6 +11228,20 @@ def main(argv: list[str] | None = None) -> int:
             f"任务并发={args.concurrency}；"
             f"每进程 RAM={codeql_settings.ram_mb}MB，"
             f"合计约 {codeql_concurrency * codeql_settings.ram_mb}MB）"
+        )
+
+    # Joern 预检同样用进程内信号量限制任务级并发；缓存命中不占许可。
+    joern_settings = _joern_settings_from_args(args)
+    joern_concurrency = _joern_effective_concurrency(
+        args.concurrency, joern_settings.concurrency
+    )
+    args.joern_semaphore = threading.BoundedSemaphore(joern_concurrency)
+    if joern_settings.mode != "off":
+        log(
+            f"Joern 并发：{joern_concurrency}"
+            f"（JOERN_CONCURRENCY={joern_settings.concurrency}，"
+            f"任务并发={args.concurrency}；"
+            f"每进程堆={joern_settings.heap_mb}MB）"
         )
 
     # OCR 预检同样用进程内信号量限制任务级并发；缓存命中不占许可。
