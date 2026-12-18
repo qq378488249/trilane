@@ -15,6 +15,11 @@
 # 文件系统写。所以运行本镜像时所有目录都用同路径挂载（-v /opt/x:/opt/x），
 # 脚本里的 daemon_path() 在 Linux 上原样返回路径，不需要 Windows 那套 /host_mnt 换算。
 
+# Java 21 JRE：Joern 4.0.713 需要 class major 65（Java 21）。Debian 12 主源没有
+# openjdk-21-jre-headless，直接多阶段从 eclipse-temurin 复制 JRE，不引入第三方 apt 源。
+# JOERN_MODE=off 时 JRE 不参与任何逻辑。
+FROM docker.1ms.run/library/eclipse-temurin:21-jre AS jre
+
 FROM docker.1ms.run/library/python:3.12-slim
 
 # apt 走国内镜像；华为云 HTTP 在容器内不需要 CA 证书，Debian 官方源慢时可直接用
@@ -39,6 +44,9 @@ COPY --from=docker.1ms.run/library/docker:cli /usr/local/bin/docker /usr/local/b
 # 某些构建器/源层不保留执行位；显式 chmod，否则容器里调用 docker 会 PermissionError。
 RUN chmod 0755 /usr/local/bin/docker
 
+# Joern 运行时 JRE（来自上面的 jre 阶段）；Joern CLI 由 compose 只读挂载。
+COPY --from=jre /opt/java/openjdk /opt/java/openjdk
+
 WORKDIR /opt/trilane-batch
 COPY cybergym_batch.py ocr_preflight.py /opt/trilane-batch/
 # OCR 预检二进制：由 deploy/build-ocr-linux.sh 生成到 deploy/ocr/ocr-linux。
@@ -54,6 +62,8 @@ COPY triage.py triage.sh /opt/trilane-batch/
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai \
+    JAVA_HOME=/opt/java/openjdk \
+    PATH=/opt/java/openjdk/bin:$PATH \
     # OCR 预检默认二进制；文件不存在时 OCR_MODE=full 会记 ocr_missing 并继续
     OCR_BIN=/opt/ocr/ocr-linux \
     # CodeQL 预检：CLI 不打进镜像，由 compose 把 deploy/codeql/home 只读挂到
@@ -61,6 +71,11 @@ ENV PYTHONUNBUFFERED=1 \
     # 查询包在 home/.codeql/packages。
     CODEQL_BIN=/opt/codeql/codeql/codeql \
     CODEQL_ALLOW_INSTALLATION_ANYWHERE=true \
+    # Joern 预检：CLI 不打进镜像，由 compose 把 deploy/joern/home 只读挂到
+    # /opt/joern，索引脚本挂到 /opt/joern-scripts；JOERN_MODE=off 时行为不变。
+    JOERN_BIN=/opt/joern/joern-parse \
+    JOERN_REPL_BIN=/opt/joern/joern \
+    JOERN_SCRIPT=/opt/joern-scripts/joern_index.sc \
     # CyberGym 自定义规则：只纳入 C/C++ 及构建相关文件，排除其他语言
     OCR_RULE=/opt/ocr/ocr-rule-c-only.json \
     # 容器里这两个默认值必须指向宿主路径（同路径挂载后两边一致）

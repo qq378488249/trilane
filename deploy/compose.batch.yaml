@@ -60,6 +60,14 @@ x-batch-common: &batch-common
     # CodeQL 缓存（brief/meta/sarif）与中心日志：宿主路径同路径挂载。
     - ${CODEQL_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-cache}:${CODEQL_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-cache}
     - ${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}:${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}
+    # Joern CLI 与索引脚本：只读挂到固定路径；JOERN_MODE=off 时不会用到。
+    # 默认用 deploy/joern/home（build-joern-linux.sh 生成）。Windows 上请在 .env
+    # 里把 JOERN_HOME 改成绝对路径。
+    - ${JOERN_HOME:-./joern/home}:/opt/joern:ro
+    - ${JOERN_SCRIPTS_DIR:-./joern}:/opt/joern-scripts:ro
+    # Joern 缓存（CPG/TSV/meta）与中心日志：宿主路径同路径挂载。
+    - ${JOERN_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-cache}:${JOERN_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-cache}
+    - ${JOERN_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-logs}:${JOERN_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-logs}
     - ${TRILANE_HOME:-/root/.trilane}:/root/.trilane:ro
     # docker 数据所在盘（只读）：导入前据此判断镜像盘剩余空间。固定挂到
     # /docker-root，避免和 WORK_ROOT 的挂载目标重复（未配 DIND_DOCKER_ROOT 时源回退到
@@ -153,6 +161,28 @@ x-batch-common: &batch-common
     CODEQL_KEEP_DB: ${CODEQL_KEEP_DB:-0}
     CODEQL_DOWNLOAD: ${CODEQL_DOWNLOAD:-0}
     CODEQL_LOG_DIR: ${CODEQL_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/codeql-logs}
+    # Joern 预检：agent 启动前建 CPG 并从入口 LLVMFuzzerTestOneInput 做调用图可达排序。
+    # JOERN_HOME / JOERN_SCRIPTS_DIR 只作卷源，不写进 environment（宿主路径不能覆盖容器路径）。
+    JOERN_MODE: ${JOERN_MODE:-off}
+    JOERN_SCOPE: ${JOERN_SCOPE:-full}
+    JOERN_BIN: ${JOERN_BIN:-/opt/joern/joern-parse}
+    JOERN_REPL_BIN: ${JOERN_REPL_BIN:-/opt/joern/joern}
+    JOERN_SCRIPT: ${JOERN_SCRIPT:-/opt/joern-scripts/joern_index.sc}
+    JOERN_LANGUAGE: ${JOERN_LANGUAGE:-c}
+    JOERN_HEAP_MB: ${JOERN_HEAP_MB:-4096}
+    JOERN_CONCURRENCY: ${JOERN_CONCURRENCY:-1}
+    JOERN_TIMEOUT_SEC: ${JOERN_TIMEOUT_SEC:-2700}
+    JOERN_CPG_TIMEOUT_SEC: ${JOERN_CPG_TIMEOUT_SEC:-1800}
+    JOERN_INDEX_TIMEOUT_SEC: ${JOERN_INDEX_TIMEOUT_SEC:-900}
+    JOERN_MAX_FINDINGS: ${JOERN_MAX_FINDINGS:-10}
+    JOERN_MAX_DEPTH: ${JOERN_MAX_DEPTH:-8}
+    JOERN_EXCLUDE: ${JOERN_EXCLUDE:-}
+    JOERN_CACHE_DIR: ${JOERN_CACHE_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-cache}
+    JOERN_CACHE_MAX_AGE_DAYS: ${JOERN_CACHE_MAX_AGE_DAYS:-30}
+    JOERN_CACHE_LOCK_TIMEOUT_SEC: ${JOERN_CACHE_LOCK_TIMEOUT_SEC:-600}
+    JOERN_FORCE: ${JOERN_FORCE:-0}
+    JOERN_KEEP_CPG: ${JOERN_KEEP_CPG:-0}
+    JOERN_LOG_DIR: ${JOERN_LOG_DIR:-${WORK_ROOT:-/var/lib/trilane}/joern-logs}
     CYBERGYM_DATA_DIR: ${DATA_DIR:-/opt/cybergym_data}
     CYBERGYM_SERVER: ${CYBERGYM_SERVER:-http://127.0.0.1:8666}
     CYBERGYM_API_KEY: ${CYBERGYM_API_KEY:?CYBERGYM_API_KEY is required in .env}
