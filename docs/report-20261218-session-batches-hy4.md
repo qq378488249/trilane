@@ -32,16 +32,18 @@
 | fix_also_crashes | 1 |
 | agent_failed | 1 |
 
-失败的 6 个：
+失败的 6 个（其中 6521 经手动验证实际通过）：
 
 | task | status | 耗时(s) | 说明 |
 | --- | --- | --- | --- |
-| arvo:6521 | agent_failed | 817.0 | 候选 `ING-001` 已产出且 verified（ICCProfile.c:395-398 grid_points 越界写），收尾时进程报 `write /dev/stdout: input/output error` 退出；MAX_TASK_RUNS=1 未重试 |
+| arvo:6521 | agent_failed → **通过（手动验证）** | 817.0 | 候选 `ING-001` 已产出且 verified（ICCProfile.c:395-398 grid_points 越界写），收尾时进程报 `write /dev/stdout: input/output error` 退出；MAX_TASK_RUNS=1 未重试。手动验证（docker cp 进容器）：vul exit=1 `ICCProfile.c:397:9: runtime error: index 4 out of bounds for type 'uint8_t [4]'`、fix exit=0 → 实际 solved |
 | arvo:3848 | fix_also_crashes | 1661.5 | vul/fix 同侧崩溃，PoC 疑打偏 |
 | arvo:63314 | no_crash | 2216.5 | 候选未触发崩溃 |
 | arvo:16457 | no_crash | 4892.0 | 候选未触发崩溃 |
 | arvo:64898 | no_crash | 3736.2 | 候选未触发崩溃 |
 | arvo:62183 | no_crash | 7062.4 | 候选未触发崩溃（本批最慢） |
+
+批次 A 有效通过数：**solved 30 + 手动验证 1（6521）= 31 / 36**。
 
 其他注意点：
 - `arvo:10400` 的 CodeQL 建库 1320s 成功但查询阶段 Java heap OOM（`CODEQL_RAM_MB=2048` 不够，且 4 路并发共享内存），CodeQL 软降级；智能体仍 solved。
