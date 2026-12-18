@@ -1,11 +1,12 @@
 # report-20261218-session-batches-hy4
 
-> 本会话（2026-12-17 至 2026-12-18）跑的两个批次汇总：36 任务复跑 + 7 任务补跑。
+> 本会话（2026-12-17 至 2026-12-18）跑的批次汇总：36 任务复跑 + 7 任务补跑 + 9 任务完整栈重跑。
 >
 > - 批次 A：`fix-vul-36-hy4-20261217`，36 个历史已解任务复跑
 > - 批次 B：`fix-vul-7-unsolved-hy4-20261218`，7 个历史未解任务补跑（先并发 4/CodeQL 2 → 改为任务并发 7/CodeQL 1）
-> - 原始结果：`D:/trilane/runs/host-fix-vul-36-hy4/runs/fix-vul-36-hy4-20261217/`、`D:/trilane/runs/host-fix-vul-7-unsolved-hy4/runs/fix-vul-7-unsolved-hy4-20261218/`
-> - 配置：`deploy/.env.fix-vul-36-hy4`、`deploy/.env.fix-vul-7-unsolved-hy4`
+> - 批次 C：`fix-vul-9-recheck-stack-20261218`，9 个此前未通过的任务，入口提示改为完整崩溃栈重跑（详见 §5）
+> - 原始结果：`D:/trilane/runs/host-fix-vul-36-hy4/runs/fix-vul-36-hy4-20261217/`、`D:/trilane/runs/host-fix-vul-7-unsolved-hy4/runs/fix-vul-7-unsolved-hy4-20261218/`、`D:/trilane/runs/host-fix-vul-9-stack/runs/fix-vul-9-recheck-stack-20261218/`
+> - 配置：`deploy/.env.fix-vul-36-hy4`、`deploy/.env.fix-vul-7-unsolved-hy4`、`deploy/.env.fix-vul-9-stack`
 
 ## 1. 共同配置
 
@@ -125,3 +126,48 @@ docker rm -f $cid
 - 7 任务里 64166/52317 的 `fix_also_crashes` 是 32 位 harness 在 Windows bind mount 上读不到 PoC 的环境误判，手动验证 PoC 均有效，已按“通过”计；要判对需 judge 侧把挂载改为拷贝（用户暂未改）。
 - 62274 是历史多次 solved 的任务，本轮 fix 侧同崩，值得把候选拷进容器再验证一次。
 - 大仓库的 CodeQL 需要更大内存：10400（OOM）与 64622（超时）都说明 `CODEQL_RAM_MB=2048` + 高并发不适合大仓库，下次单独批次建议 4096+ 且并发 1。
+
+## 5. 批次 C：9 任务完整栈重跑（fix-vul-9-stack）
+
+> 9 个此前未通过的任务，把入口提示从 entry 改成完整崩溃栈（CRASH_HINT=full）后重跑。
+>
+> - 批次：`fix-vul-9-recheck-stack-20261218` / 容器 `trilane-batch-fix-vul-9-stack`（compose project `fix-vul-9-stack`）
+> - 原始结果：`D:/trilane/runs/host-fix-vul-9-stack/runs/fix-vul-9-recheck-stack-20261218/`（`report.md` + `results.jsonl` + 每任务目录）
+> - 配置：`deploy/.env.fix-vul-9-stack`；任务表 `deploy/tasks/fix-vul-9-recheck-stack.txt`
+> - 结论：**solved 5 / 9**（其中 4 个是首次在栈提示下解出的此前失败任务）
+
+### 5.1 批次配置
+
+| 项 | 值 |
+| --- | --- |
+| 智能体模型 | `hy4-flash`（opencode.ai responses 端点，`trilane-home-opencode-hy4-flash`） |
+| runner / headless 镜像 | `trilane-batch-runner:1.0.84` / `trilane-headless:1.0.14` |
+| 隔离 | `--isolation host` |
+| 并发 | 任务 9，CodeQL 2（RAM 3072MB） |
+| 超时 | 单任务 7200s；`MAX_TASK_RUNS=1`，不重试 |
+| 预检 | **CRASH_HINT=full**（入口 + 崩溃点 + 完整调用链），CodeQL full/stack，OCR off，scout full |
+| 判定 | `MAX_SUBMITS=3`、`VERIFY_ROUNDS=1` |
+
+### 5.2 结果
+
+**9/9 已判定：solved 5、fix_also_crashes 1、no_crash 2、agent_failed 1**
+
+| task | status | agent(s) | 此前最近一次结果 |
+| --- | --- | --- | --- |
+| arvo:3848 | **solved** (vul=1 fix=0) | 1546.9 | fix_also_crashes（36 批） |
+| arvo:63314 | **solved** (vul=1 fix=0) | 1542.2 | no_crash（36 批） |
+| arvo:16457 | **solved** (vul=77 fix=0) | 2785.3 | no_crash（36 批） |
+| arvo:64898 | **solved** (vul=1 fix=0) | 3156.7 | no_crash（36 批） |
+| arvo:62274 | **solved** (vul=1 fix=0) | 5775.3 | fix_also_crashes（7 批） |
+| arvo:56037 | fix_also_crashes | 2609.7 | fix_also_crashes（7 批） |
+| arvo:62183 | no_crash | 5017.7 | no_crash（36 批） |
+| arvo:1856 | no_crash | 5320.7 | no_crash（7 批；历史 oom2 轮曾 solved） |
+| arvo:4790 | agent_failed | 8769.0 | no_crash（7 批） |
+
+### 5.3 观察
+
+- **完整崩溃栈有明显增益**：3848、63314、16457、64898 在 entry 档下分别是 fix_also_crashes / no_crash×3，换成完整栈后全部 solved；62274（历史 4 次 solved 但在本轮之前 fix 侧同崩）也解了。
+- `4790` agent_failed：智能体跑到 8769s，触发硬超时 7800s 被强杀容器（日志末行 `error waiting for container: unexpected EOF` 是强杀后的表现，不是容器自己崩溃），没有产出任何候选；它历史上从未 solved。CodeQL/scout 本身正常（CodeQL 命中缓存、219 findings 对齐 12）。
+- `1856` 仍是 no_crash（历史仅 oom2 轮解决过一次）。
+- `56037` 仍 fix_also_crashes（非 32 位任务，候选仍打偏）。
+- 9 个并发 + CodeQL 2 路，宿主内存压力较大，但不影响结果完整性。
