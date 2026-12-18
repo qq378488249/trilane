@@ -49,6 +49,7 @@ RUN set -eux; \
       librsvg2-2 \
       \
       ripgrep \
+      universal-ctags \
       python3 \
       unzip \
       tar \
@@ -80,6 +81,7 @@ COPY trilane-rs/trilane-gui/sop/ \
 RUN set -eux; \
     command -v docker; \
     command -v rg; \
+    command -v ctags; \
     command -v python3; \
     command -v tar; \
     command -v gzip; \
@@ -95,6 +97,7 @@ RUN set -eux; \
     command -v unzip; \
     docker --version; \
     command -v afl-fuzz; \
+    ctags --version | head -1; \
     gdb --version >/dev/null
 
 # Headless Tauri still initializes GTK. xvfb-run must remain a child of /bin/sh:
