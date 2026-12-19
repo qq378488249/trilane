@@ -185,6 +185,32 @@ class FakeJoern:
         raise AssertionError(f"unexpected subprocess.run: {cmd}")
 
 
+class _TwoPassFakeJoern(FakeJoern):
+    """第一次建库（普通源码树）不含 harness 入口；第二次（staging）才含入口。"""
+
+    def __init__(self):
+        super().__init__(
+            methods=[("core", "lib/core.c", 1, 5)], calls=[], files=["lib/core.c"]
+        )
+        self.parses = 0
+
+    def popen(self, cmd, **kwargs):
+        if "--language" in cmd:
+            self.parses += 1
+            if self.parses >= 2:
+                self.methods = [
+                    ("LLVMFuzzerTestOneInput", "tests/fuzzer.c", 10, 30),
+                    ("core", "lib/core.c", 1, 5),
+                    ("sink", "lib/deep.c", 1, 9),
+                ]
+                self.calls = [
+                    ("tests/fuzzer.c", "LLVMFuzzerTestOneInput", "sink", 20),
+                    ("lib/deep.c", "sink", "core", 2),
+                ]
+                self.files = ["lib/core.c", "lib/deep.c", "tests/fuzzer.c"]
+        return super().popen(cmd, **kwargs)
+
+
 class JoernPreflightTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -779,6 +805,74 @@ class JoernPreflightTest(unittest.TestCase):
             )
         self.assertTrue(env_settings.include_tests)
         self.assertFalse(cli_off.include_tests)
+
+    # ------------------------------ 无入口自动补跑 ------------------------------ #
+
+    def _add_tests_harness_file(self):
+        src = self.task_root / "task" / "src"
+        (src / "tests").mkdir(parents=True, exist_ok=True)
+        (src / "tests" / "fuzzer.c").write_text(
+            "int f(void){return 0;}\n", encoding="utf-8"
+        )
+        return src
+
+    def test_auto_include_tests_retry_only_when_first_pass_missing_entry(self):
+        src = self._add_tests_harness_file()
+        fake = _TwoPassFakeJoern()
+        result = self.run_with(fake)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["include_tests"])
+        self.assertTrue(result.get("include_tests_fallback"))
+        self.assertEqual(result["entries"][0]["file"], "tests/fuzzer.c")
+        parses = [cmd for cmd in fake.cmds if "--language" in cmd]
+        self.assertEqual(len(parses), 2)
+        self.assertEqual(parses[0][2], str(src))
+        self.assertIn(cb._JOERN_STAGING_PREFIX, Path(parses[1][2]).name)
+        self.assertIn("tests/fuzzer.c", result["brief"])
+        self.assertNotIn("__joern_incl_", result["brief"])
+
+    def test_no_include_tests_retry_when_first_pass_has_entry(self):
+        fake = FakeJoern()
+        result = self.run_with(fake)
+        self.assertFalse(result["include_tests"])
+        self.assertFalse(result.get("include_tests_fallback"))
+        self.assertEqual(sum(1 for cmd in fake.cmds if "--language" in cmd), 1)
+
+    def test_include_tests_retry_without_entry_keeps_first_result(self):
+        fake = FakeJoern(
+            methods=[("core", "lib/core.c", 1, 5)], calls=[], files=["lib/core.c"]
+        )
+        result = self.run_with(fake)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["entries"], [])
+        self.assertFalse(result["include_tests"])
+        self.assertEqual(sum(1 for cmd in fake.cmds if "--language" in cmd), 2)
+
+    def test_run_safe_retries_from_cached_no_entry_result(self):
+        self._add_tests_harness_file()
+        args = SimpleNamespace(
+            joern_mode="full",
+            joern_scope="full",
+            joern_bin=str(self.fake_bin),
+            joern_repl_bin=str(self.fake_repl),
+            joern_script=str(self.script),
+            joern_cache_dir=str(self.cache),
+        )
+        fake = _TwoPassFakeJoern()
+        first = self.run_safe_with(fake, args)
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["entries"][0]["file"], "tests/fuzzer.c")
+        text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
+        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
+
+        # 第二次全命中缓存：普通缓存不含入口，要继续取 include-tests 缓存
+        fake2 = FakeJoern()
+        second = self.run_safe_with(fake2, args)
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["entries"][0]["file"], "tests/fuzzer.c")
+        self.assertTrue(second.get("cache_hit"))
+        self.assertTrue(second["include_tests"])
+        self.assertEqual(fake2.cmds, [])
 
     # ------------------------------ 缓存 ------------------------------ #
 

@@ -54,7 +54,7 @@ import uuid
 import zipfile
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -6407,7 +6407,7 @@ def _joern_cache_lookup(
     return merged
 
 
-def _joern_run_preflight(
+def _joern_run_preflight_once(
     task: object,
     task_root: Path,
     settings: JoernSettings,
@@ -6677,6 +6677,65 @@ def _joern_run_preflight(
             shutil.rmtree(cpg_dir, ignore_errors=True)
 
 
+def _joern_needs_include_tests_retry(result: dict, settings: JoernSettings) -> bool:
+    """首次结果不含 harness 入口时才值得用 include-tests 再跑一次。"""
+    return (
+        not settings.include_tests
+        and result.get("status") == "ok"
+        and not result.get("reselect_failed")
+        and not result.get("entries")
+    )
+
+
+def _joern_run_preflight(
+    task: object,
+    task_root: Path,
+    settings: JoernSettings,
+    log=log,
+    crash_audit: dict | None = None,
+    canonical_fuzzers: list[str] | None = None,
+) -> dict:
+    """首次按普通源码树建库；索引里找不到 harness 入口时，再以 include-tests 跑一次。
+
+    c2cpg 默认跳过 tests/ 目录，而 harness（LLVMFuzzerTestOneInput）常在
+    tests/fuzzing 下。入口在 CPG 里不存在时调用图没有起点，只能靠改名 staging
+    把测试目录纳入 CPG 重建索引（其余文件用符号链接，索引路径还原回原相对路径）。
+    """
+    result = _joern_run_preflight_once(
+        task,
+        task_root,
+        settings,
+        log=log,
+        crash_audit=crash_audit,
+        canonical_fuzzers=canonical_fuzzers,
+    )
+    if not _joern_needs_include_tests_retry(result, settings):
+        return result
+
+    task_id = str(getattr(task, "task_id", "?"))
+    log(
+        f"[{task_id}] Joern 首次结果不含入口 {JOERN_ENTRY_FUNCTION}，"
+        "启用 include-tests 再跑一次"
+    )
+    retry_settings = replace(settings, include_tests=True)
+    second = _joern_run_preflight_once(
+        task,
+        task_root,
+        retry_settings,
+        log=log,
+        crash_audit=crash_audit,
+        canonical_fuzzers=canonical_fuzzers,
+    )
+    if second.get("status") == "ok" and second.get("entries"):
+        second["include_tests_fallback"] = True
+        return second
+    log(
+        f"[{task_id}] Joern include-tests 重跑未找到入口"
+        f"（status={second.get('status')}），保留首次结果"
+    )
+    return result
+
+
 def _append_joern_brief(task_root: Path, brief: str) -> bool:
     """把 Joern brief 追加到 TASK.md；清洗断言失败时回滚并返回 False。"""
     task_md = task_root / "task" / "TASK.md"
@@ -6749,7 +6808,7 @@ def _run_joern_safe(
             )
         except OSError:
             cached = None
-        if cached is not None:
+        if cached is not None and not _joern_needs_include_tests_retry(cached, settings):
             result = cached
         else:
             wait_started = time.monotonic()
