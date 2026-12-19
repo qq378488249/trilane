@@ -5624,12 +5624,51 @@ def _joern_allocate_by_stack(
     return picked
 
 
+def _joern_pick_entries(
+    methods: list[dict], canonical_fuzzers: list[str] | None
+) -> list[dict]:
+    """从 CPG 方法里确定唯一的 harness 入口。
+
+    `LLVMFuzzerTestOneInput` 可能有多处定义（一个项目带多个 fuzz harness）。
+    先按 vul 镜像入口脚本解析出的 canonical `/out/<fuzzer>` 名收敛：方法所在
+    文件名（含目录）与 fuzzer 名匹配的优先；匹配不到唯一一个时保留全部候选。
+    """
+    candidates = sorted(
+        (m for m in methods if m["name"] == JOERN_ENTRY_FUNCTION),
+        key=lambda m: (m["file"], int(m.get("line") or 0)),
+    )
+    if len(candidates) <= 1:
+        return candidates
+    names = [_harness_key(name) for name in (canonical_fuzzers or []) if name]
+    if not names:
+        return candidates
+    scored: list[tuple[int, dict]] = []
+    for method in candidates:
+        file_key = _harness_key(Path(method["file"]).name)
+        stem_key = _harness_key(Path(method["file"]).stem)
+        best = 0
+        for name in names:
+            if file_key == name or stem_key == name:
+                best = max(best, 3)
+            elif name in file_key or file_key in name:
+                best = max(best, 2)
+            elif name in _harness_key(method["file"]):
+                best = max(best, 1)
+        scored.append((best, method))
+    top = max(score for score, _m in scored)
+    if top <= 0:
+        return candidates
+    winners = [m for score, m in scored if score == top]
+    return winners if len(winners) == 1 else candidates
+
+
 def _joern_analyze_index(
     methods: list[dict],
     calls: list[dict],
     settings: JoernSettings,
     description: str,
     crash_audit: dict | None,
+    canonical_fuzzers: list[str] | None = None,
 ) -> dict:
     """Python 侧：入口发现 → 调用名桥接 → BFS 可达 → 过滤排序/栈对齐。"""
     by_name: dict[str, list[dict]] = {}
@@ -5669,10 +5708,7 @@ def _joern_analyze_index(
         adjacency[caller] = targets
         callees_by_key[caller] = callee_names
 
-    entries = sorted(
-        (m for m in methods if m["name"] == JOERN_ENTRY_FUNCTION),
-        key=lambda m: (m["file"], int(m.get("line") or 0)),
-    )
+    entries = _joern_pick_entries(methods, canonical_fuzzers)
     entry_keys = [(m["file"], m["name"]) for m in entries]
     entry_files = sorted({m["file"] for m in entries})
 
@@ -6062,6 +6098,7 @@ def _joern_cache_lookup(
     *,
     started: float | None = None,
     log=log,
+    canonical_fuzzers: list[str] | None = None,
 ) -> dict | None:
     """只读缓存快路径：命中索引缓存时复制 TSV 并按当前 scope 重排 brief。
 
@@ -6159,6 +6196,7 @@ def _joern_cache_lookup(
             settings,
             description,
             crash_audit if stack_guided else None,
+            canonical_fuzzers,
         )
         meta = {**base, **{
             "entries": analysis["entries"],
@@ -6212,6 +6250,7 @@ def _joern_run_preflight(
     settings: JoernSettings,
     log=log,
     crash_audit: dict | None = None,
+    canonical_fuzzers: list[str] | None = None,
 ) -> dict:
     """执行 Joern 建 CPG/索引/分析，返回审计字段与 brief（brief 不写 TASK.md）。"""
     base = _joern_base_meta(settings)
@@ -6256,7 +6295,13 @@ def _joern_run_preflight(
     entry_cpg = _joern_cache_entry(settings, task, "cpg", key_cpg)
 
     cached = _joern_cache_lookup(
-        task, task_root, settings, crash_audit, started=started, log=log
+        task,
+        task_root,
+        settings,
+        crash_audit,
+        started=started,
+        log=log,
+        canonical_fuzzers=canonical_fuzzers,
     )
     if cached is not None:
         return cached
@@ -6279,7 +6324,13 @@ def _joern_run_preflight(
         if not locked:
             log(f"[{task_id}] Joern 缓存锁等待超时，改为自行扫描")
             cached = _joern_cache_lookup(
-                task, task_root, settings, crash_audit, started=started, log=log
+                task,
+                task_root,
+                settings,
+                crash_audit,
+                started=started,
+                log=log,
+                canonical_fuzzers=canonical_fuzzers,
             )
             if cached is not None:
                 return cached
@@ -6381,6 +6432,7 @@ def _joern_run_preflight(
             settings,
             description,
             crash_audit if stack_guided else None,
+            canonical_fuzzers,
         )
         meta = {
             **base,
@@ -6460,6 +6512,14 @@ def _append_joern_brief(task_root: Path, brief: str) -> bool:
     return True
 
 
+def _joern_canonical_fuzzers(task: TaskRef, task_root: Path) -> list[str]:
+    """入口收敛用的 canonical harness 名：优先种子清单，否则读 vul 镜像入口脚本。"""
+    try:
+        return _scout_canonical_fuzzers(task, task_root)
+    except Exception:  # noqa: BLE001 - 入口名只是辅助信息
+        return []
+
+
 def _run_joern_safe(
     task: TaskRef,
     task_root: Path,
@@ -6480,11 +6540,20 @@ def _run_joern_safe(
         crash_audit = None
     started = time.monotonic()
     semaphore = getattr(args, "joern_semaphore", _DEFAULT_JOERN_SEMAPHORE)
+    # 入口收敛：同一源码树可能有多个 LLVMFuzzerTestOneInput，按 vul 镜像入口脚本
+    # 解析出的 canonical /out/<fuzzer> 名确定唯一入口。
+    canonical_fuzzers = _joern_canonical_fuzzers(task, task_root)
     wait_sec = 0.0
     try:
         try:
             cached = _joern_cache_lookup(
-                task, task_root, settings, crash_audit, started=started, log=log
+                task,
+                task_root,
+                settings,
+                crash_audit,
+                started=started,
+                log=log,
+                canonical_fuzzers=canonical_fuzzers,
             )
         except OSError:
             cached = None
@@ -6496,7 +6565,12 @@ def _run_joern_safe(
             wait_sec = time.monotonic() - wait_started
             try:
                 result = _joern_run_preflight(
-                    task, task_root, settings, log=log, crash_audit=crash_audit
+                    task,
+                    task_root,
+                    settings,
+                    log=log,
+                    crash_audit=crash_audit,
+                    canonical_fuzzers=canonical_fuzzers,
                 )
             finally:
                 semaphore.release()

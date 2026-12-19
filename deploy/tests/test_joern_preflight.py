@@ -237,6 +237,87 @@ class JoernPreflightTest(unittest.TestCase):
                 self.task, self.task_root, args, crash_audit=crash_audit
             )
 
+    # ------------------------------ 入口收敛 ------------------------------ #
+
+    def _multi_entry_methods(self):
+        return [
+            ("LLVMFuzzerTestOneInput", "proj/tools/ftfuzzer/ftfuzzer.cc", 171, 313),
+            ("LLVMFuzzerTestOneInput", "proj/tools/ftfuzzer/rasterfuzzer.cc", 46, 126),
+            ("handle_face", "proj/src/base/ftobjs.c", 100, 140),
+            ("handle_raster", "proj/src/raster/raster.c", 10, 20),
+        ]
+
+    def _multi_entry_calls(self):
+        return [
+            ("proj/tools/ftfuzzer/ftfuzzer.cc", "LLVMFuzzerTestOneInput", "handle_face", 200),
+            ("proj/tools/ftfuzzer/rasterfuzzer.cc", "LLVMFuzzerTestOneInput", "handle_raster", 60),
+        ]
+
+    @staticmethod
+    def _as_methods(rows):
+        return [
+            {"name": name, "file": file, "line": line, "line_end": end}
+            for name, file, line, end in rows
+        ]
+
+    @staticmethod
+    def _as_calls(rows):
+        return [
+            {"caller_file": file, "caller": caller, "callee": callee, "line": line}
+            for file, caller, callee, line in rows
+        ]
+
+    def test_entry_converges_with_canonical_fuzzer(self):
+        methods = self._as_methods(self._multi_entry_methods())
+        calls = self._as_calls(self._multi_entry_calls())
+        settings = self.settings()
+        # 无 canonical 名：两个入口都作为起点
+        loose = cb._joern_analyze_index(methods, calls, settings, "", None)
+        self.assertEqual(len(loose["entries"]), 2)
+        self.assertIn("handle_raster", {x["name"] for x in loose["selected"]})
+        # canonical=ftfuzzer：只保留 ftfuzzer.cc 的入口
+        pinned = cb._joern_analyze_index(
+            methods, calls, settings, "", None, ["ftfuzzer"]
+        )
+        self.assertEqual(
+            [e["file"] for e in pinned["entries"]], ["proj/tools/ftfuzzer/ftfuzzer.cc"]
+        )
+        names = {x["name"] for x in pinned["selected"]}
+        self.assertIn("handle_face", names)
+        self.assertNotIn("handle_raster", names)
+
+    def test_entry_converges_from_seed_manifest(self):
+        seeds = self.task_root / "task" / "seeds"
+        seeds.mkdir(parents=True, exist_ok=True)
+        (seeds / "manifest.json").write_text(
+            json.dumps({"canonical_fuzzers": ["rasterfuzzer"]}), encoding="utf-8"
+        )
+        fake = FakeJoern(
+            methods=self._multi_entry_methods(),
+            calls=self._multi_entry_calls(),
+            files=["proj/tools/ftfuzzer/ftfuzzer.cc", "proj/tools/ftfuzzer/rasterfuzzer.cc",
+                   "proj/src/base/ftobjs.c", "proj/src/raster/raster.c"],
+        )
+        args = SimpleNamespace(
+            joern_mode="full",
+            joern_scope="full",
+            joern_bin=str(self.fake_bin),
+            joern_repl_bin=str(self.fake_repl),
+            joern_script=str(self.script),
+            joern_cache_dir=str(self.cache),
+        )
+        result = self.run_safe_with(fake, args)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(
+            [e["file"] for e in result["entries"]],
+            ["proj/tools/ftfuzzer/rasterfuzzer.cc"],
+        )
+        brief = (self.task_root / "task" / "joern" / "JOERN_BRIEF.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("handle_raster", brief)
+        self.assertNotIn("handle_face", brief)
+
     # ------------------------------ 基础行为 ------------------------------ #
 
     def test_off_is_noop(self):
