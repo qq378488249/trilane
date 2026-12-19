@@ -5276,6 +5276,7 @@ class JoernSettings:
     max_findings: int = 10
     max_depth: int = 8
     exclude: str = ""
+    include_tests: bool = False
     cache_dir: Path | None = None
     cache_max_age_days: int = 30
     cache_lock_timeout_sec: int = 600
@@ -5329,6 +5330,7 @@ def _joern_settings_from_args(args: object) -> JoernSettings:
         ),
         max_depth=max(1, _int(pick("joern_max_depth", "JOERN_MAX_DEPTH", 8), 8)),
         exclude=str(pick("joern_exclude", "JOERN_EXCLUDE", "") or ""),
+        include_tests=_bool(pick("joern_include_tests", "JOERN_INCLUDE_TESTS", "0")),
         cache_dir=Path(str(cache_raw)).expanduser() if cache_raw else None,
         cache_max_age_days=max(
             0,
@@ -5424,6 +5426,8 @@ def _joern_cache_key(
         "joern_version": version,
         "language": settings.language,
     }
+    if settings.include_tests:
+        cpg_payload["include_tests"] = "v1"
     cpg_key = hashlib.sha256(
         json.dumps(cpg_payload, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:16]
@@ -5464,6 +5468,164 @@ def _joern_norm_rel(path: object) -> str:
     while value.startswith("./"):
         value = value[2:]
     return value
+
+
+_JOERN_IGNORED_DIR_RE = re.compile(r"^(?:tests?|CMakeFiles)$", re.IGNORECASE)
+_JOERN_STAGING_PREFIX = "trilane-joern-src-"
+
+
+def _joern_staged_join(prefix: str, name: str) -> str:
+    return f"{prefix}/{name}" if prefix else name
+
+
+def _joern_alias_name(orig_rel: str, sibling_names: set[str]) -> str:
+    digest = hashlib.sha1(orig_rel.encode("utf-8")).hexdigest()[:12]
+    alias = f"__joern_incl_{digest}__"
+    salt = 0
+    while alias in sibling_names:
+        salt += 1
+        alias = f"__joern_incl_{digest}_{salt}__"
+    return alias
+
+
+def _joern_plan_include_tests(src_root: Path) -> list[tuple[str, str]]:
+    """列出 c2cpg 默认会跳过的目录（test/tests/CMakeFiles），返回 (staged_rel, orig_rel)。
+
+    别名只由原相对路径派生，同一源码树每次生成稳定映射（缓存 CPG 重放索引时也成立）。
+    """
+    mapping: list[tuple[str, str]] = []
+
+    def walk(src_dir: Path, orig_prefix: str, staged_prefix: str) -> None:
+        try:
+            entries = sorted(src_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        sibling_names = {entry.name for entry in entries}
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            child_orig = _joern_staged_join(orig_prefix, name)
+            if entry.is_symlink():
+                if entry.is_dir() and _JOERN_IGNORED_DIR_RE.match(name):
+                    alias = _joern_alias_name(child_orig, sibling_names)
+                    mapping.append((_joern_staged_join(staged_prefix, alias), child_orig))
+                continue
+            if not entry.is_dir():
+                continue
+            if _JOERN_IGNORED_DIR_RE.match(name):
+                alias = _joern_alias_name(child_orig, sibling_names)
+                child_staged = _joern_staged_join(staged_prefix, alias)
+                mapping.append((child_staged, child_orig))
+                walk(entry, child_orig, child_staged)
+            else:
+                walk(entry, child_orig, _joern_staged_join(staged_prefix, name))
+
+    walk(src_root, "", "")
+    return mapping
+
+
+def _joern_materialize_staging(
+    src_root: Path, dst_root: Path, mapping: list[tuple[str, str]]
+) -> None:
+    """按映射镜像 staging 树：改名/受影响的目录建真实目录，其余目录与文件用 symlink。"""
+    orig_to_staged = {orig: staged for staged, orig in mapping}
+    materialize: set[str] = set()
+    for staged, _orig in mapping:
+        parts = staged.split("/")
+        for index in range(1, len(parts) + 1):
+            materialize.add("/".join(parts[:index]))
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    def mirror(src_dir: Path, dst_dir: Path, orig_prefix: str, staged_prefix: str) -> None:
+        try:
+            entries = sorted(src_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            child_orig = _joern_staged_join(orig_prefix, name)
+            child_staged = orig_to_staged.get(child_orig) or _joern_staged_join(
+                staged_prefix, name
+            )
+            dst = dst_dir / child_staged.rsplit("/", 1)[-1]
+            if entry.is_symlink() or not entry.is_dir():
+                try:
+                    target = entry.resolve()
+                except OSError:
+                    continue
+                if not target.exists():
+                    continue
+                os.symlink(str(target), dst, target_is_directory=target.is_dir())
+                continue
+            if child_staged in materialize:
+                dst.mkdir()
+                mirror(entry, dst, child_orig, child_staged)
+            else:
+                os.symlink(str(entry.resolve()), dst, target_is_directory=True)
+
+    mirror(src_root, dst_root, "", "")
+
+
+def _joern_remap_staged_path(
+    value: object,
+    mapping: list[tuple[str, str]],
+    staged_root: Path | None = None,
+) -> str:
+    rel = _joern_norm_rel(value)
+    if staged_root is not None:
+        prefix = staged_root.as_posix().rstrip("/") + "/"
+        if rel.startswith(prefix):
+            rel = rel[len(prefix):]
+    if rel.startswith("/") or re.match(r"^[A-Za-z]:/", rel):
+        marker = f"/{_JOERN_STAGING_PREFIX}"
+        pos = rel.find(marker)
+        if pos >= 0:
+            rest = rel[pos + len(marker):]
+            slash = rest.find("/")
+            rel = rest[slash + 1:] if slash >= 0 else ""
+    for staged, orig in sorted(mapping, key=lambda item: len(item[0]), reverse=True):
+        if rel == staged:
+            return orig
+        if rel.startswith(staged + "/"):
+            return orig + rel[len(staged):]
+    return rel
+
+
+def _joern_remap_index_tsv(
+    results_dir: Path,
+    mapping: list[tuple[str, str]],
+    staged_root: Path | None = None,
+) -> None:
+    """把索引 TSV 里的 staging 别名路径还原为原源码相对路径。"""
+    if not mapping:
+        return
+    for filename, column in (("files.tsv", 0), ("methods.tsv", 1), ("calls.tsv", 0)):
+        path = results_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        out: list[str] = []
+        changed = False
+        for line in lines:
+            parts = line.split("\t")
+            if column < len(parts) and parts[column].strip():
+                current = parts[column].strip()
+                remapped = _joern_remap_staged_path(current, mapping, staged_root)
+                if remapped != _joern_norm_rel(current):
+                    parts[column] = remapped
+                    changed = True
+            out.append("\t".join(parts))
+        if changed:
+            try:
+                path.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+            except OSError:
+                pass
 
 
 def _joern_parse_index(
@@ -5929,6 +6091,7 @@ def _joern_base_meta(settings: JoernSettings) -> dict:
     return {
         "mode": settings.mode,
         "scope": settings.scope,
+        "include_tests": settings.include_tests,
         "status": "skipped_off",
         "duration_sec": 0.0,
         "cpg_seconds": 0.0,
@@ -6252,7 +6415,7 @@ def _joern_run_preflight(
     crash_audit: dict | None = None,
     canonical_fuzzers: list[str] | None = None,
 ) -> dict:
-    """执行 Joern 建 CPG/索引/分析，返回审计字段与 brief（brief 不写 TASK.md）。"""
+    """执行一次 Joern 建 CPG/索引/分析，返回审计字段与 brief（brief 不写 TASK.md）。"""
     base = _joern_base_meta(settings)
     if settings.scope != "stack":
         # 严格 level-1：即使调用方传了栈审计也不使用。
@@ -6350,11 +6513,16 @@ def _joern_run_preflight(
     cpg_dir = task_joern / "cpg"
     cpg_path = cpg_dir / "cpg.bin"
     tmp_home: Path | None = None
+    staging_root: Path | None = None
     try:
         safe_mkdir(cpg_dir)
         extra_env: dict[str, str] = {}
         tmp_home = None
         extra_env, tmp_home = _joern_isolated_home()
+
+        include_mapping: list[tuple[str, str]] = []
+        if settings.include_tests:
+            include_mapping = _joern_plan_include_tests(src_root)
 
         cpg_cache_hit = False
         if entry_cpg is not None and not settings.force:
@@ -6367,9 +6535,28 @@ def _joern_run_preflight(
                     cpg_cache_hit = False
         base["cpg_cache_hit"] = cpg_cache_hit
         if not cpg_cache_hit:
+            staged_src = src_root
+            if include_mapping:
+                candidate = Path(tempfile.gettempdir()) / f"{_JOERN_STAGING_PREFIX}{slug or 'task'}"
+                try:
+                    if candidate.exists():
+                        shutil.rmtree(candidate, ignore_errors=True)
+                    _joern_materialize_staging(src_root, candidate, include_mapping)
+                    staging_root = candidate
+                    staged_src = staging_root
+                    log(
+                        f"[{task_id}] Joern include-tests：{len(include_mapping)} 个默认忽略目录"
+                        "改名纳入 CPG"
+                    )
+                except OSError as exc:
+                    log(f"[{task_id}] Joern include-tests staging 失败，回退原源码树：{exc}")
+                    shutil.rmtree(candidate, ignore_errors=True)
+                    staging_root = None
+                    staged_src = src_root
+                    include_mapping = []
             status, detail, cpg_seconds = _joern_build_cpg(
                 settings,
-                src_root,
+                staged_src,
                 cpg_path,
                 log_path=log_path,
                 center_log=center_log,
@@ -6414,6 +6601,9 @@ def _joern_run_preflight(
             log(f"[{task_id}] Joern 索引失败（{status}）：{detail}")
             return base
         log(f"[{task_id}] Joern 索引完成（{index_seconds:.0f}s）")
+
+        if include_mapping:
+            _joern_remap_index_tsv(results_dir, include_mapping, staging_root)
 
         try:
             _files, methods, calls = _joern_parse_index(results_dir)
@@ -6474,6 +6664,8 @@ def _joern_run_preflight(
         return base
     finally:
         _joern_cleanup_home(tmp_home)
+        if staging_root is not None:
+            shutil.rmtree(staging_root, ignore_errors=True)
         if locked and lock_path is not None:
             _codeql_release_lock(lock_path, lock_token)
         if center_log is not None:
@@ -10889,6 +11081,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--joern-exclude",
         default=None,
         help="排除的路径子串，逗号分隔（如测试目录）",
+    )
+    parser.add_argument(
+        "--joern-include-tests",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="1=把 c2cpg 默认跳过的 test/tests/CMakeFiles 目录改名后纳入 CPG；默认 0",
     )
     parser.add_argument(
         "--joern-cache-dir",

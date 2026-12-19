@@ -612,6 +612,174 @@ class JoernPreflightTest(unittest.TestCase):
         )
         self.assertEqual(result["status"], "skipped_off")
 
+    # ------------------------------ include tests ------------------------------ #
+
+    def _make_include_tests_tree(self) -> Path:
+        src = self.task_root / "task" / "src"
+        files = {
+            "lib/core.c": "int core(void){return 1;}\n",
+            "test/t.c": "int t(void){return 2;}\n",
+            "tests/deep/d.c": "int d(void){return 3;}\n",
+            "lib/test/inner.c": "int inner(void){return 5;}\n",
+            "CMakeFiles/cm.c": "int cm(void){return 6;}\n",
+            "test_src/keep.c": "int keep(void){return 7;}\n",
+            ".hidden/h.c": "int h(void){return 8;}\n",
+        }
+        for rel, text in files.items():
+            path = src / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return src
+
+    def test_include_tests_plan_and_alias_stability(self):
+        src = self._make_include_tests_tree()
+        mapping = cb._joern_plan_include_tests(src)
+        originals = sorted(orig for _staged, orig in mapping)
+        self.assertEqual(originals, ["CMakeFiles", "lib/test", "test", "tests"])
+        for staged, orig in mapping:
+            self.assertFalse(staged.endswith(orig.rsplit("/", 1)[-1]))
+            self.assertTrue(staged.rsplit("/", 1)[-1].startswith("__joern_incl_"))
+        self.assertEqual(cb._joern_plan_include_tests(src), mapping)
+
+    def test_materialize_staging_mirrors_renamed_dirs(self):
+        src = self._make_include_tests_tree()
+        mapping = cb._joern_plan_include_tests(src)
+        staged = {orig: st for st, orig in mapping}
+        stage = self.root / "stage"
+        try:
+            cb._joern_materialize_staging(src, stage, mapping)
+        except OSError as exc:
+            self.skipTest(f"symlink 不可用：{exc}")
+        self.assertTrue((stage / staged["test"] / "t.c").is_file())
+        self.assertTrue((stage / staged["tests"] / "deep" / "d.c").is_file())
+        self.assertTrue((stage / staged["lib/test"] / "inner.c").is_file())
+        self.assertTrue((stage / staged["CMakeFiles"] / "cm.c").is_file())
+        self.assertTrue((stage / "test_src" / "keep.c").is_file())
+        self.assertTrue((stage / "lib" / "core.c").is_file())
+        self.assertFalse((stage / "test").exists())
+        self.assertFalse((stage / "tests").exists())
+        self.assertFalse((stage / ".hidden").exists())
+
+    def test_remap_index_tsv_restores_original_paths(self):
+        src = self._make_include_tests_tree()
+        mapping = cb._joern_plan_include_tests(src)
+        staged = {orig: st for st, orig in mapping}
+        staging = self.root / "trilane-joern-src-arvo_1"
+        results = self.root / "results"
+        results.mkdir()
+        staged_test_file = staged["test"] + "/t.c"
+        staged_nested_file = staged["lib/test"] + "/inner.c"
+        (results / "files.tsv").write_text(
+            "\n".join(
+                [
+                    "magic_fuzzer.cc",
+                    staged_test_file,
+                    str(staging / staged_nested_file),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (results / "methods.tsv").write_text(
+            "\n".join(
+                [
+                    "LLVMFuzzerTestOneInput\tmagic_fuzzer.cc\t1\t3",
+                    f"t\t{staged_test_file}\t10\t20",
+                    f"inner\t{staged_nested_file}\t30\t40",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (results / "calls.tsv").write_text(
+            "\n".join(
+                [
+                    "magic_fuzzer.cc\tLLVMFuzzerTestOneInput\tt\t2",
+                    f"{staged_test_file}\tt\tcore\t12",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cb._joern_remap_index_tsv(results, mapping, staging)
+        files, methods, calls = cb._joern_parse_index(results)
+        self.assertEqual(files, ["magic_fuzzer.cc", "test/t.c", "lib/test/inner.c"])
+        by_name = {m["name"]: m for m in methods}
+        self.assertEqual(by_name["t"]["file"], "test/t.c")
+        self.assertEqual(by_name["t"]["line"], 10)
+        self.assertEqual(by_name["inner"]["file"], "lib/test/inner.c")
+        self.assertEqual(calls[1]["caller_file"], "test/t.c")
+        self.assertEqual(calls[1]["line"], 12)
+
+    def test_include_tests_preflight_builds_from_stage_and_remaps(self):
+        src = self._make_include_tests_tree()
+        mapping = cb._joern_plan_include_tests(src)
+        staged = {orig: st for st, orig in mapping}
+        alias_file = staged["tests"] + "/deep/d.c"
+        methods = [
+            ("LLVMFuzzerTestOneInput", "magic_fuzzer.cc", 1, 3),
+            ("d", alias_file, 1, 3),
+        ]
+        calls = [("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "d", 2)]
+        fake = FakeJoern(
+            methods=methods, calls=calls, files=["magic_fuzzer.cc", alias_file]
+        )
+        result = self.run_with(fake, settings=self.settings(include_tests=True))
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["include_tests"])
+        staged_input = fake.cmds[0][2]
+        self.assertNotEqual(staged_input, str(src))
+        self.assertIn(cb._JOERN_STAGING_PREFIX, Path(staged_input).name)
+        self.assertFalse(Path(staged_input).exists())
+        self.assertIn("tests/deep/d.c", result["brief"])
+        self.assertNotIn("__joern_incl_", result["brief"])
+        self.assertEqual(result["entries"][0]["file"], "magic_fuzzer.cc")
+        methods_tsv = (
+            self.task_root / "task" / "joern" / "results" / "methods.tsv"
+        ).read_text(encoding="utf-8")
+        self.assertIn("tests/deep/d.c", methods_tsv)
+        self.assertNotIn("__joern_incl_", methods_tsv)
+
+    def test_include_tests_disabled_uses_source_root(self):
+        src = self._make_include_tests_tree()
+        fake = FakeJoern()
+        result = self.run_with(fake)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["include_tests"])
+        self.assertEqual(fake.cmds[0][2], str(src))
+
+    def test_include_tests_staging_failure_falls_back(self):
+        src = self._make_include_tests_tree()
+        fake = FakeJoern()
+        with mock.patch.object(
+            cb,
+            "_joern_materialize_staging",
+            side_effect=OSError("no symlink privilege"),
+        ):
+            result = self.run_with(fake, settings=self.settings(include_tests=True))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(fake.cmds[0][2], str(src))
+        self.assertEqual(result["reachable_methods"], 5)
+
+    def test_include_tests_cache_key_differs(self):
+        base = cb._joern_cache_key(
+            self.task, self.settings(include_tests=False), "4.0.713", "sha"
+        )
+        tests = cb._joern_cache_key(
+            self.task, self.settings(include_tests=True), "4.0.713", "sha"
+        )
+        self.assertNotEqual(base[0], tests[0])
+        self.assertNotEqual(base[1], tests[1])
+
+    def test_include_tests_setting_from_env_and_cli(self):
+        with mock.patch.dict(os.environ, {"JOERN_INCLUDE_TESTS": "1"}, clear=False):
+            env_settings = cb._joern_settings_from_args(SimpleNamespace())
+            cli_off = cb._joern_settings_from_args(
+                SimpleNamespace(joern_include_tests=False)
+            )
+        self.assertTrue(env_settings.include_tests)
+        self.assertFalse(cli_off.include_tests)
+
     # ------------------------------ 缓存 ------------------------------ #
 
     def test_cache_hit_and_full_stack_reselect(self):
