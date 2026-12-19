@@ -5726,10 +5726,104 @@ def _joern_method_frame_distance(method: dict, frame: dict) -> int:
     return min(abs(frame_line - start), abs(frame_line - end))
 
 
+_JOERN_OPERATOR_TAIL_RE = re.compile(r"operator\s*$")
+_JOERN_LAMBDA_COMPONENT_RE = re.compile(r"^\$_")
+_JOERN_ANON_NS_RE = re.compile(r"\(anonymous namespace\)")
+
+
+def _joern_name_key(name: object) -> str:
+    """把方法名或崩溃帧函数签名归一成裸函数名（保留大小写）。
+
+    去返回类型、命名空间/类限定、模板实参与参数表；lambda 帧归到外层函数名。
+    """
+    raw = _JOERN_ANON_NS_RE.sub("__anon_ns__", str(name or "").strip())
+    if not raw or re.fullmatch(r"0x[0-9a-fA-F]+", raw):
+        return ""
+    # 参数表起点：顶层第一个 '('，跳过 operator() 自带的 '()'
+    depth = 0
+    cut = len(raw)
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "<" and not _JOERN_OPERATOR_TAIL_RE.search(raw[:i]):
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif ch == "(" and depth == 0:
+            if raw[i:i + 2] == "()" and _JOERN_OPERATOR_TAIL_RE.search(raw[:i]):
+                i += 2
+                continue
+            cut = i
+            break
+        i += 1
+    head = raw[:cut].strip()
+    # 去返回类型：取顶层空白分隔的最后一个记号
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for pos, ch in enumerate(head):
+        if ch == "<" and not _JOERN_OPERATOR_TAIL_RE.search(head[:pos]):
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        if ch.isspace() and depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    if not tokens:
+        return ""
+    # 顶层 '::' 切分取最后一段；lambda 段归到外层函数
+    token = tokens[-1]
+    comps: list[str] = []
+    depth = 0
+    start = 0
+    pos = 0
+    while pos < len(token):
+        ch = token[pos]
+        if ch == "<" and not _JOERN_OPERATOR_TAIL_RE.search(token[:pos]):
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif ch == ":" and depth == 0 and token[pos:pos + 2] == "::":
+            comps.append(token[start:pos])
+            start = pos + 2
+            pos += 2
+            continue
+        pos += 1
+    comps.append(token[start:])
+    lambda_pos = next(
+        (idx for idx, comp in enumerate(comps) if _JOERN_LAMBDA_COMPONENT_RE.match(comp)),
+        None,
+    )
+    if lambda_pos:
+        comps = comps[:lambda_pos]
+    name = comps[-1]
+    if "<" in name and not name.startswith("operator"):
+        name = name.split("<", 1)[0]
+    if name.startswith("operator"):
+        symbol = re.sub(r"\s+", "", name[len("operator"):])
+        return "operator" + re.sub(r"[^A-Za-z0-9_~+\-*/%^&|!<>=()\[\],.]", "", symbol)
+    return re.sub(r"[^A-Za-z0-9_~]", "", name)
+
+
+def _joern_method_frame_name_match(method: dict, frame: dict) -> bool:
+    """方法名与官方帧函数名匹配：抽裸函数名后精确相等。"""
+    frame_key = _joern_name_key(frame.get("function"))
+    if not frame_key:
+        # 官方帧没有可解析的函数名时，只能退回到文件+行号匹配。
+        return True
+    method_key = _joern_name_key(method.get("name"))
+    return bool(method_key) and method_key == frame_key
+
+
 def _joern_allocate_by_stack(
     items: list[dict], crash_audit: dict | None, limit: int
 ) -> list[dict]:
-    """按官方崩溃栈帧顺序轮转分配方法（#0 起，每帧先取行号落在方法区间内/最近的）。"""
+    """按官方崩溃栈帧顺序轮转分配方法（#0 起，每帧先取文件/方法名匹配、行号最近的）。"""
     frames = _codeql_stack_order(crash_audit)
     if not frames or not items:
         return []
@@ -5741,6 +5835,7 @@ def _joern_allocate_by_stack(
             if _codeql_frame_file_match(
                 str(item.get("file") or ""), str(frame.get("file") or "")
             )
+            and _joern_method_frame_name_match(item, frame)
         ]
         matched.sort(
             key=lambda item: (

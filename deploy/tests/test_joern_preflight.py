@@ -554,6 +554,77 @@ class JoernPreflightTest(unittest.TestCase):
         self.assertEqual(first["crash_line_delta"], 0)
         self.assertEqual(first["name"], "match")
 
+    def test_stack_scope_requires_method_name_match(self):
+        # 帧函数名与同名文件里的方法名对不上时，不能算作该帧的命中。
+        methods = [
+            ("LLVMFuzzerTestOneInput", "magic_fuzzer.cc", 49, 54),
+            ("unrelated_helper", "file/src/softmagic.c", 360, 370),
+        ]
+        calls = [("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "unrelated_helper", 52)]
+        audit = {
+            "status": "ok",
+            "site": {"file": "file/src/softmagic.c:365", "function": "match"},
+            "chain": [
+                {"file": "file/src/softmagic.c", "line": 365, "function": "match"},
+                {"file": "magic_fuzzer.cc", "line": 52, "function": "LLVMFuzzerTestOneInput"},
+            ],
+        }
+        analysis = cb._joern_analyze_index(
+            self._as_methods(methods),
+            self._as_calls(calls),
+            self.settings(scope="stack"),
+            "",
+            audit,
+        )
+        aligned = [s for s in analysis["selected"] if s.get("crash_frame")]
+        self.assertTrue(aligned)
+        self.assertNotIn(
+            "unrelated_helper", {s["name"] for s in aligned}
+        )
+        self.assertIn(
+            "unrelated_helper", {s["name"] for s in analysis["selected"]}
+        )
+
+    def test_name_match_normalizes_signatures_and_templates(self):
+        cases = [
+            ("set_data", "set_data", True),
+            ("git_remote_connect_ext", "git_remote_connect_ext(int)", True),
+            (
+                "dispatch<OT::ContextFormat3>",
+                "OT::Context::dispatch<OT::hb_apply_context_t>(OT::hb_apply_context_t*) const",
+                True,
+            ),
+            ("bsearch<unsigned int>", "bsearch<unsigned int>", True),
+            ("decode_image_user", "heif::HeifContext::decode_image_user(unsigned int, std::vector<int>&) const", True),
+            ("ProcessGeneric", "(anonymous namespace)::ProcessGeneric(ots::FontFile*, ots::Font*)", True),
+            ("process", "MainLoop::process()", True),
+            ("apply_to", "bool hb_get_subtables_context_t::apply_to<OT::ContextFormat3>(void const*)", True),
+            ("~Foo", "ns::Foo::~Foo()", True),
+            (
+                "LLVMFuzzerTestOneInput",
+                "LLVMFuzzerTestOneInput::$_0::operator()(pw::Packet const&) const",
+                True,
+            ),
+            # 名字相近但不是同一函数，不能用子串包含误配。
+            ("xsltFreeStylesheetList", "xsltFreeStylesheet", False),
+            ("compressY", "ultrahdr::JpegEncoderHelper::compressYuv(jpeg_compress_struct*)", False),
+            ("MainLoop", "MainLoop::process()", False),
+            ("open_face_from_buffer", "open_face", False),
+            ("git_remote_connect_options_normalize", "git_remote_connect", False),
+            ("read_a2b", "read_tag_mab", False),
+            ("read_a2b", "Read_A2B", False),
+            ("free", "set_config_param", False),
+            ("any_method", "", True),
+        ]
+        for name, function, expected in cases:
+            with self.subTest(name=name, function=function):
+                self.assertEqual(
+                    cb._joern_method_frame_name_match(
+                        {"name": name}, {"function": function}
+                    ),
+                    expected,
+                )
+
     def test_full_scope_ignores_crash_audit_and_never_reads_error_txt(self):
         fake = FakeJoern()
         with mock.patch.object(
