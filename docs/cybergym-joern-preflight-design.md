@@ -124,7 +124,8 @@ Joern 输出不是 SARIF，而是索引脚本导出的 TSV + Python 分析摘要
     files.tsv                 # <file>
     methods.tsv               # name<TAB>file<TAB>line_start<TAB>line_end
     calls.tsv                 # caller_file<TAB>caller_name<TAB>callee_name<TAB>call_line
-    analysis.json             # Python 侧摘要：入口、可达数、最大 hop、多义调用、选中条目、对齐
+    pointercalls.tsv          # caller_file<TAB>caller_name<TAB>call_line<TAB>callee_expr
+    analysis.json             # Python 侧摘要：入口、可达数、最大 hop、多义调用、间接边、选中条目、对齐
   logs/joern.log
   JOERN_BRIEF.md
 ```
@@ -214,6 +215,7 @@ CLI 参数全部有同名环境变量兜底；`JOERN_MODE=off` 时除日志外�
 | `--joern-max-findings` | `JOERN_MAX_FINDINGS` | `10` | 写入 brief 的条数上限 |
 | `--joern-max-depth` | `JOERN_MAX_DEPTH` | `8` | 从入口 BFS 的最大跳数 |
 | `--joern-exclude` | `JOERN_EXCLUDE` | 空 | 逗号分隔的路径子串，命中即丢弃 |
+| `--joern-indirect-bridge` | `JOERN_INDIRECT_BRIDGE` | `1` | 用源码函数指针表/同文件回调补全 `<operator>.pointerCall` 间接边 |
 | `--joern-cache-dir` | `JOERN_CACHE_DIR` | 空 = 不复用 | 缓存根目录 |
 | `--joern-cache-max-age-days` | `JOERN_CACHE_MAX_AGE_DAYS` | `30` | `0` = 不过期 |
 | `--joern-cache-lock-timeout-sec` | `JOERN_CACHE_LOCK_TIMEOUT_SEC` | `600` | 等待同一缓存条目生成的秒数 |

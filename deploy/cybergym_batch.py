@@ -179,9 +179,15 @@ JOERN_SCOPES = ("full", "stack")
 JOERN_BRIEF_BEGIN = "<!-- JOERN_BRIEF_BEGIN -->"
 JOERN_BRIEF_END = "<!-- JOERN_BRIEF_END -->"
 JOERN_BRIEF_MAX_CHARS = 8000
-JOERN_INDEX_SCHEMA = 2
+JOERN_INDEX_SCHEMA = 3
 JOERN_ENTRY_FUNCTION = "LLVMFuzzerTestOneInput"
 JOERN_SCRIPT_DEFAULT = "/opt/joern-scripts/joern_index.sc"
+_JOERN_INDIRECT_MAX_CANDIDATES = 16
+_JOERN_TOKEN_FALLBACK_MAX_CANDIDATES = 6
+_JOERN_MAX_SOURCE_BYTES = 2_000_000
+_JOERN_SOURCE_SUFFIXES = {
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+}
 # 与 CodeQL 一样，默认全批次同一时刻只跑一个 Joern（建 CPG 很吃内存）。
 _DEFAULT_JOERN_SEMAPHORE = threading.BoundedSemaphore(1)
 _JOERN_VERSION_CACHE: dict[str, tuple[str, str]] = {}
@@ -5276,6 +5282,7 @@ class JoernSettings:
     max_findings: int = 10
     max_depth: int = 8
     exclude: str = ""
+    indirect_bridge: bool = True
     include_tests: bool = False
     cache_dir: Path | None = None
     cache_max_age_days: int = 30
@@ -5330,6 +5337,7 @@ def _joern_settings_from_args(args: object) -> JoernSettings:
         ),
         max_depth=max(1, _int(pick("joern_max_depth", "JOERN_MAX_DEPTH", 8), 8)),
         exclude=str(pick("joern_exclude", "JOERN_EXCLUDE", "") or ""),
+        indirect_bridge=_bool(pick("joern_indirect_bridge", "JOERN_INDIRECT_BRIDGE", "1")),
         include_tests=_bool(pick("joern_include_tests", "JOERN_INCLUDE_TESTS", "0")),
         cache_dir=Path(str(cache_raw)).expanduser() if cache_raw else None,
         cache_max_age_days=max(
@@ -5602,7 +5610,12 @@ def _joern_remap_index_tsv(
     """把索引 TSV 里的 staging 别名路径还原为原源码相对路径。"""
     if not mapping:
         return
-    for filename, column in (("files.tsv", 0), ("methods.tsv", 1), ("calls.tsv", 0)):
+    for filename, column in (
+        ("files.tsv", 0),
+        ("methods.tsv", 1),
+        ("calls.tsv", 0),
+        ("pointercalls.tsv", 0),
+    ):
         path = results_dir / filename
         if not path.is_file():
             continue
@@ -5696,6 +5709,334 @@ def _joern_parse_index(
                 }
             )
     return files, methods, calls
+
+
+def _joern_parse_pointercalls(results_dir: Path) -> list[dict]:
+    """解析 joern_index.sc 导出的 pointercalls.tsv（函数指针调用点）。"""
+    path = results_dir / "pointercalls.tsv"
+    pointer_calls: list[dict] = []
+    if not path.is_file():
+        return pointer_calls
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 4:
+            continue
+        caller_file = _joern_norm_rel(parts[0])
+        caller = parts[1].strip()
+        expr = parts[3].strip()
+        if not caller_file or not caller or not expr:
+            continue
+        try:
+            call_line = int(parts[2])
+        except ValueError:
+            call_line = 0
+        pointer_calls.append(
+            {
+                "caller_file": caller_file,
+                "caller": caller,
+                "line": call_line,
+                "expr": expr,
+            }
+        )
+    return pointer_calls
+
+
+def _joern_strip_c_comments(text: str) -> str:
+    text = re.sub(
+        r"/\*.*?\*/",
+        lambda match: "\n" * match.group(0).count("\n"),
+        text,
+        flags=re.DOTALL,
+    )
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _joern_join_logical_lines(text: str) -> list[str]:
+    """合并反斜杠续行，便于解析跨行 #define。"""
+    out: list[str] = []
+    buf = ""
+    for line in text.splitlines():
+        if buf:
+            buf = buf + " " + line
+        else:
+            buf = line
+        if buf.rstrip().endswith("\\"):
+            buf = buf.rstrip()[:-1]
+            continue
+        out.append(buf)
+        buf = ""
+    if buf:
+        out.append(buf)
+    return out
+
+
+def _joern_split_macro_args(text: str) -> list[str]:
+    args: list[str] = []
+    depth = 0
+    current: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            current.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                current.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            current.append(ch)
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+            current.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+        i += 1
+    tail = "".join(current).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _joern_macro_call_args(text: str, start: int) -> str | None:
+    """从 '(' 之后开始取括号内文本，返回 None 表示括号不配对。"""
+    depth = 1
+    quote = ""
+    out: list[str] = []
+    i = start
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(text):
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            out.append(ch)
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            out.append(ch)
+        elif ch == "(":
+            depth += 1
+            out.append(ch)
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+            out.append(ch)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out) if depth == 0 else None
+
+
+def _joern_extract_indirect_hints(
+    src_root: Path,
+    files: list[str],
+    method_names: set[str],
+) -> dict:
+    """从源码恢复函数指针表与同文件回调候选，用于静态补全间接调用边。
+
+    c2cpg 不展开宏，也不记录函数指针表初始化；这里做轻量文本分析：
+    - fields: 宏参数名/赋值左侧字段 -> 方法名（如 FT_DEFINE_DRIVER 的 init_face）
+    - file_callbacks: 宏定义所在文件里的回调候选（含 ## 拼接生成的方法名）
+    """
+    hints: dict = {"fields": {}, "file_callbacks": {}}
+    if not src_root.is_dir() or not method_names:
+        return hints
+
+    fields: dict[str, set[str]] = {}
+    file_callbacks: dict[str, set[str]] = {}
+    aliases: dict[str, str] = {}
+    texts: dict[str, str] = {}
+    for raw in sorted({_joern_norm_rel(f) for f in files if f}):
+        if (
+            not raw
+            or raw.startswith("/")
+            or re.match(r"^[A-Za-z]:/", raw)
+            or ".." in raw.split("/")
+        ):
+            continue
+        path = src_root / raw
+        if path.suffix.lower() not in _JOERN_SOURCE_SUFFIXES:
+            continue
+        try:
+            if not path.is_file() or path.stat().st_size > _JOERN_MAX_SOURCE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        texts[raw] = _joern_strip_c_comments(text)
+
+    defs: dict[str, dict] = {}
+    for rel, text in texts.items():
+        for logical in _joern_join_logical_lines(text):
+            match = re.match(
+                r"^\s*#\s*define\s+([A-Za-z_]\w*)"
+                r"(?:\s*\(([^)]*)\))?\s*(.*)$",
+                logical,
+            )
+            if not match:
+                continue
+            macro = match.group(1)
+            params = (
+                [
+                    part.strip()
+                    for part in match.group(2).split(",")
+                    if part.strip()
+                ]
+                if match.group(2) is not None
+                else []
+            )
+            body = match.group(3)
+            if not params:
+                alias = re.match(r"^\s*&?\s*([A-Za-z_]\w*)\s*$", body)
+                if alias and alias.group(1) in method_names:
+                    aliases[macro] = alias.group(1)
+            else:
+                info: dict = {"params": params, "body": body, "file": rel}
+                pastes: list[tuple[str, str]] = []
+                for paste in re.finditer(
+                    r"\b([A-Za-z_]\w*)\s*##\s*([A-Za-z_]\w*)\b", body
+                ):
+                    prefix, param = paste.group(1), paste.group(2)
+                    if param in params:
+                        pastes.append((prefix, param))
+                if pastes:
+                    info["pastes"] = pastes
+                defs[macro] = info
+            for ident in set(re.findall(r"\b[A-Za-z_]\w*\b", body)):
+                if (
+                    ident in method_names
+                    and ident not in params
+                    and not re.search(r"\b" + re.escape(ident) + r"\s*\(", body)
+                ):
+                    file_callbacks.setdefault(rel, set()).add(ident)
+
+    def resolve_ident(raw: str) -> str:
+        value = raw.strip()
+        while value.startswith("&"):
+            value = value[1:].strip()
+        while value.startswith("(") and value.endswith(")"):
+            inner = value[1:-1].strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", inner):
+                break
+            value = inner
+        value = aliases.get(value, value)
+        return value if value in method_names else ""
+
+    candidates = [
+        macro
+        for macro, info in defs.items()
+        if len(info["params"]) >= 2 or info.get("pastes")
+    ]
+    if candidates:
+        pattern = re.compile(
+            r"\b("
+            + "|".join(
+                re.escape(name) for name in sorted(candidates, key=len, reverse=True)
+            )
+            + r")\s*\("
+        )
+        for rel, text in texts.items():
+            for match in pattern.finditer(text):
+                line_start = text.rfind("\n", 0, match.start()) + 1
+                if text[line_start:match.start()].lstrip().startswith("#"):
+                    continue
+                info = defs[match.group(1)]
+                args_text = _joern_macro_call_args(text, match.end())
+                if args_text is None:
+                    continue
+                args = _joern_split_macro_args(args_text)
+                if len(args) != len(info["params"]):
+                    continue
+                arg_map = dict(zip(info["params"], args))
+                if len(info["params"]) >= 2:
+                    for param, arg in arg_map.items():
+                        fn = resolve_ident(arg)
+                        if not fn:
+                            continue
+                        field = param.rstrip("_")
+                        if field:
+                            fields.setdefault(field.lower(), set()).add(fn)
+                for prefix, param in info.get("pastes") or []:
+                    value = arg_map.get(param, "").strip()
+                    if re.fullmatch(r"[A-Za-z_]\w*", value):
+                        candidate = prefix + value
+                        if candidate in method_names:
+                            file_callbacks.setdefault(info["file"], set()).add(
+                                candidate
+                            )
+
+    field_assign_re = re.compile(
+        r"(?:->|\.)\s*([A-Za-z_]\w*)\s*(?<![=!<>+\-*/%&|^])="
+        r"(?!=)\s*&?\s*([A-Za-z_]\w*)\b(?!\s*\()"
+    )
+    for text in texts.values():
+        for match in field_assign_re.finditer(text):
+            field, fn = match.group(1), match.group(2)
+            if fn in method_names:
+                fields.setdefault(field.lower(), set()).add(fn)
+
+    hints["fields"] = {
+        key: sorted(values) for key, values in fields.items() if values
+    }
+    hints["file_callbacks"] = {
+        key: sorted(values) for key, values in file_callbacks.items() if values
+    }
+    return hints
+
+
+def _joern_pointer_field(expr: object) -> str:
+    """从 pointerCall 的接收者表达式提取字段/指针名。"""
+    value = re.sub(r"\s+", " ", str(expr or "").strip())
+    if not value:
+        return ""
+    if value.startswith("("):
+        match = re.fullmatch(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)", value)
+        return match.group(1) if match else ""
+    match = re.search(r"(?:->|\.)\s*([A-Za-z_]\w*)\s*$", value)
+    if match:
+        return match.group(1)
+    if re.fullmatch(r"[A-Za-z_]\w*", value):
+        return value
+    return ""
+
+
+def _joern_name_tokens(value: object) -> set[str]:
+    raw = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(value or ""))
+    return {tok for tok in re.split(r"[^a-z0-9]+", raw.lower()) if tok}
+
+
+def _joern_resolve_method_key(
+    by_name: dict[str, list[dict]], caller_file: str, name: str
+) -> tuple[str, str] | None:
+    candidates = by_name.get(name) or []
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return (candidates[0]["file"], candidates[0]["name"])
+    same_file = [m for m in candidates if m["file"] == caller_file]
+    if len(same_file) == 1:
+        return (same_file[0]["file"], same_file[0]["name"])
+    return None
 
 
 def _joern_same_source_tree(entry_files: list[str], file: str) -> bool:
@@ -5926,6 +6267,8 @@ def _joern_analyze_index(
     description: str,
     crash_audit: dict | None,
     canonical_fuzzers: list[str] | None = None,
+    pointer_calls: list[dict] | None = None,
+    indirect_hints: dict | None = None,
 ) -> dict:
     """Python 侧：入口发现 → 调用名桥接 → BFS 可达 → 过滤排序/栈对齐。"""
     by_name: dict[str, list[dict]] = {}
@@ -5965,6 +6308,66 @@ def _joern_analyze_index(
         adjacency[caller] = targets
         callees_by_key[caller] = callee_names
 
+    indirect_pairs: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    indirect_edges = 0
+    if getattr(settings, "indirect_bridge", True) and pointer_calls:
+        hints = indirect_hints if isinstance(indirect_hints, dict) else {}
+        fields_map = {
+            str(key).lower(): list(values or [])
+            for key, values in (hints.get("fields") or {}).items()
+        }
+        file_callbacks = {
+            _joern_norm_rel(key): list(values or [])
+            for key, values in (hints.get("file_callbacks") or {}).items()
+        }
+        method_tokens = {
+            name: _joern_name_tokens(name) for name in by_name
+        }
+        token_cache: dict[str, list[str]] = {}
+
+        def token_fallback(field: str) -> list[str]:
+            cached = token_cache.get(field)
+            if cached is not None:
+                return cached
+            wanted = _joern_name_tokens(field)
+            if len(wanted) < 2:
+                matches: list[str] = []
+            else:
+                matches = [
+                    name
+                    for name, tokens in method_tokens.items()
+                    if wanted <= tokens
+                ]
+                matches.sort(key=lambda name: (len(method_tokens[name]), name))
+                matches = matches[:_JOERN_TOKEN_FALLBACK_MAX_CANDIDATES]
+            token_cache[field] = matches
+            return matches
+
+        for pointer_call in pointer_calls:
+            caller_file = _joern_norm_rel(pointer_call.get("caller_file"))
+            caller = str(pointer_call.get("caller") or "").strip()
+            caller_key = (caller_file, caller)
+            if caller_key not in method_by_key:
+                continue
+            field = _joern_pointer_field(pointer_call.get("expr"))
+            if not field:
+                continue
+            field_key = field.lower()
+            candidates = (
+                fields_map.get(field_key)
+                or file_callbacks.get(caller_file)
+                or token_fallback(field_key)
+                or []
+            )
+            for callee in sorted(set(candidates))[:_JOERN_INDIRECT_MAX_CANDIDATES]:
+                target = _joern_resolve_method_key(by_name, caller_file, callee)
+                if target is None or target == caller_key:
+                    continue
+                if target not in adjacency.setdefault(caller_key, set()):
+                    adjacency[caller_key].add(target)
+                    indirect_pairs.add((caller_key, target))
+                    indirect_edges += 1
+
     entries = _joern_pick_entries(methods, canonical_fuzzers)
     entry_keys = [(m["file"], m["name"]) for m in entries]
     entry_files = sorted({m["file"] for m in entries})
@@ -5981,6 +6384,7 @@ def _joern_analyze_index(
 
     best_hop: dict[tuple[str, str], int] = {}
     parent: dict[tuple[str, str], tuple[str, str]] = {}
+    indirect_flag: dict[tuple[str, str], bool] = {}
     queue: deque[tuple[str, str]] = deque()
     for key in entry_keys:
         if key in best_hop:
@@ -6003,6 +6407,9 @@ def _joern_analyze_index(
                 continue
             best_hop[target] = hop + 1
             parent[target] = node
+            indirect_flag[target] = bool(
+                indirect_flag.get(node, False) or (node, target) in indirect_pairs
+            )
             queue.append(target)
 
     keywords = _codeql_keywords(description, None)
@@ -6050,6 +6457,7 @@ def _joern_analyze_index(
                 "path": path,
                 "score": score,
                 "keywords": hits[:4],
+                "indirect": bool(indirect_flag.get(key, False)),
             }
         )
 
@@ -6105,6 +6513,8 @@ def _joern_analyze_index(
         "findings_aligned": aligned,
         "alignment": "stack" if aligned else "none",
         "crash_chain_frames": chain_frames,
+        "indirect_edges": indirect_edges,
+        "indirect_reachable": sum(1 for item in reachable if item.get("indirect")),
     }
 
 
@@ -6129,6 +6539,8 @@ def _joern_brief_item(index: int, finding: dict, tag: str) -> str:
         lines.append(
             "   - keywords: " + ", ".join(_codeql_clean_text(k, 40) for k in keywords[:4])
         )
+    if finding.get("indirect"):
+        lines.append("   - confidence: indirect (function-pointer bridge)")
     return "\n".join(lines)
 
 
@@ -6200,6 +6612,8 @@ def _joern_base_meta(settings: JoernSettings) -> dict:
         "findings_aligned": 0,
         "alignment": "none",
         "crash_chain_frames": 0,
+        "indirect_edges": 0,
+        "indirect_reachable": 0,
         "brief_skipped": None,
         "cache_hit": False,
         "cpg_cache_hit": False,
@@ -6233,7 +6647,7 @@ def _joern_store_cache(
 ) -> None:
     results_dir = task_joern / "results"
     safe_mkdir(entry)
-    for suffix in ("files", "methods", "calls"):
+    for suffix in ("files", "methods", "calls", "pointercalls"):
         src = results_dir / f"{suffix}.tsv"
         if src.is_file():
             shutil.copyfile(src, entry / f"{suffix}.tsv")
@@ -6302,7 +6716,7 @@ def _joern_run_index(
 ) -> tuple[str, str, float]:
     """调 joern --script 跑 joern_index.sc，产出 files/methods/calls TSV。"""
     safe_mkdir(results_dir)
-    for suffix in ("files", "methods", "calls"):
+    for suffix in ("files", "methods", "calls", "pointercalls"):
         for name in (f"index.{suffix}.tsv", f"{suffix}.tsv"):
             try:
                 (results_dir / name).unlink()
@@ -6331,7 +6745,7 @@ def _joern_run_index(
         extra_env=extra_env,
         label="Joern",
     )
-    for suffix in ("files", "methods", "calls"):
+    for suffix in ("files", "methods", "calls", "pointercalls"):
         src = results_dir / f"index.{suffix}.tsv"
         if src.is_file():
             try:
@@ -6433,7 +6847,7 @@ def _joern_cache_lookup(
         return base
     try:
         safe_mkdir(results_dir)
-        for suffix in ("files", "methods", "calls"):
+        for suffix in ("files", "methods", "calls", "pointercalls"):
             dst = results_dir / f"{suffix}.tsv"
             src = entry / f"{suffix}.tsv"
             try:
@@ -6447,7 +6861,14 @@ def _joern_cache_lookup(
     description = str(getattr(task, "description", "") or "")
     stack_guided = settings.scope == "stack"
     try:
-        _files, methods, calls = _joern_parse_index(results_dir)
+        files, methods, calls = _joern_parse_index(results_dir)
+        pointer_calls = _joern_parse_pointercalls(results_dir)
+        try:
+            indirect_hints = _joern_extract_indirect_hints(
+                src_root, files, {m["name"] for m in methods}
+            )
+        except OSError:
+            indirect_hints = {}
         analysis = _joern_analyze_index(
             methods,
             calls,
@@ -6455,6 +6876,8 @@ def _joern_cache_lookup(
             description,
             crash_audit if stack_guided else None,
             canonical_fuzzers,
+            pointer_calls=pointer_calls,
+            indirect_hints=indirect_hints,
         )
         meta = {**base, **{
             "entries": analysis["entries"],
@@ -6465,6 +6888,8 @@ def _joern_cache_lookup(
             "findings_aligned": analysis["findings_aligned"],
             "alignment": analysis["alignment"],
             "crash_chain_frames": analysis["crash_chain_frames"],
+            "indirect_edges": analysis.get("indirect_edges", 0),
+            "indirect_reachable": analysis.get("indirect_reachable", 0),
         }}
         brief = _joern_render_brief(
             meta, analysis["selected"], stack_guided=stack_guided
@@ -6701,7 +7126,8 @@ def _joern_run_preflight_once(
             _joern_remap_index_tsv(results_dir, include_mapping, staging_root)
 
         try:
-            _files, methods, calls = _joern_parse_index(results_dir)
+            files, methods, calls = _joern_parse_index(results_dir)
+            pointer_calls = _joern_parse_pointercalls(results_dir)
         except (OSError, ValueError, UnicodeError) as exc:
             base.update(
                 status="parse_failed",
@@ -6709,6 +7135,12 @@ def _joern_run_preflight_once(
                 duration_sec=round(time.monotonic() - started, 1),
             )
             return base
+        try:
+            indirect_hints = _joern_extract_indirect_hints(
+                src_root, files, {m["name"] for m in methods}
+            )
+        except OSError:
+            indirect_hints = {}
         description = str(getattr(task, "description", "") or "")
         stack_guided = settings.scope == "stack"
         analysis = _joern_analyze_index(
@@ -6718,6 +7150,8 @@ def _joern_run_preflight_once(
             description,
             crash_audit if stack_guided else None,
             canonical_fuzzers,
+            pointer_calls=pointer_calls,
+            indirect_hints=indirect_hints,
         )
         meta = {
             **base,
@@ -6730,6 +7164,8 @@ def _joern_run_preflight_once(
             "findings_aligned": analysis["findings_aligned"],
             "alignment": analysis["alignment"],
             "crash_chain_frames": analysis["crash_chain_frames"],
+            "indirect_edges": analysis.get("indirect_edges", 0),
+            "indirect_reachable": analysis.get("indirect_reachable", 0),
             "duration_sec": round(time.monotonic() - started, 1),
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "brief_path": (task_joern / "JOERN_BRIEF.md").as_posix(),
@@ -11235,6 +11671,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--joern-exclude",
         default=None,
         help="排除的路径子串，逗号分隔（如测试目录）",
+    )
+    parser.add_argument(
+        "--joern-indirect-bridge",
+        type=bool_value,
+        default=None,
+        metavar="{0,1}",
+        help="1=用函数指针表/同文件回调补全间接调用边（默认）；0=只用静态直接调用",
     )
     parser.add_argument(
         "--joern-include-tests",

@@ -120,6 +120,15 @@ class FakeProc:
                     + "\n",
                     encoding="utf-8",
                 )
+                if owner.pointer_calls is not None:
+                    (outdir / f"{key}.pointercalls.tsv").write_text(
+                        "\n".join(
+                            "\t".join(str(x) for x in row)
+                            for row in owner.pointer_calls
+                        )
+                        + ("\n" if owner.pointer_calls else ""),
+                        encoding="utf-8",
+                    )
         elif "--language" in cmd:
             if owner.fail_parse:
                 self.returncode = 5
@@ -151,6 +160,7 @@ class FakeJoern:
         methods=None,
         calls=None,
         files=None,
+        pointer_calls=None,
         fail_parse=False,
         fail_index=False,
         timeout=False,
@@ -159,6 +169,9 @@ class FakeJoern:
         self.methods = list(METHODS if methods is None else methods)
         self.calls = list(CALLS if calls is None else calls)
         self.files = list(FILES if files is None else files)
+        self.pointer_calls = (
+            None if pointer_calls is None else list(pointer_calls)
+        )
         self.fail_parse = fail_parse
         self.fail_index = fail_index
         self.timeout = timeout
@@ -514,6 +527,213 @@ class JoernPreflightTest(unittest.TestCase):
         self.assertEqual(calls[1]["line"], 12)
         self.assertEqual(calls[1]["caller_file"], "a.c")
 
+    def test_parse_pointercalls_supports_four_columns(self):
+        results = self.root / "tsv-pc"
+        results.mkdir()
+        (results / "pointercalls.tsv").write_text(
+            "./a.c\tcaller\t12\tclazz->init_face\n"
+            "a.c\tcaller\t13\t(driver)->load_glyph\n"
+            "badrow\n"
+            "a.c\tcaller\t0\t\n",
+            encoding="utf-8",
+        )
+        rows = cb._joern_parse_pointercalls(results)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["caller_file"], "a.c")
+        self.assertEqual(rows[0]["expr"], "clazz->init_face")
+        self.assertEqual(rows[1]["line"], 13)
+
+    def test_indirect_bridge_uses_function_pointer_table(self):
+        methods = [
+            ("LLVMFuzzerTestOneInput", "h.cc", 1, 10),
+            ("open_face", "a.c", 1, 20),
+            ("driver_init", "b.c", 1, 10),
+            ("driver_load", "b.c", 20, 30),
+            ("sink", "b.c", 40, 50),
+        ]
+        calls = [
+            ("h.cc", "LLVMFuzzerTestOneInput", "open_face", 5),
+            ("b.c", "driver_init", "driver_load", 8),
+            ("b.c", "driver_load", "sink", 22),
+        ]
+        pointer_calls = [
+            {
+                "caller_file": "a.c",
+                "caller": "open_face",
+                "line": 12,
+                "expr": "clazz->init_face",
+            }
+        ]
+        hints = {
+            "fields": {"init_face": ["driver_init"]},
+            "file_callbacks": {},
+        }
+        analysis = cb._joern_analyze_index(
+            self._as_methods(methods),
+            self._as_calls(calls),
+            self.settings(),
+            "",
+            None,
+            pointer_calls=pointer_calls,
+            indirect_hints=hints,
+        )
+        self.assertEqual(analysis["indirect_edges"], 1)
+        self.assertEqual(analysis["indirect_reachable"], 3)
+        names = {item["name"]: item for item in analysis["selected"]}
+        self.assertIn("driver_init", names)
+        self.assertTrue(names["driver_init"]["indirect"])
+        self.assertIn("sink", names)
+
+    def test_indirect_bridge_without_hints_uses_file_callbacks_and_tokens(self):
+        methods = [
+            ("LLVMFuzzerTestOneInput", "h.cc", 1, 10),
+            ("run_parser", "p.c", 1, 20),
+            ("parse_reset", "p.c", 30, 40),
+            ("cff_glyph_load", "g.c", 1, 20),
+            ("sink", "s.c", 1, 10),
+        ]
+        calls = [
+            ("h.cc", "LLVMFuzzerTestOneInput", "run_parser", 5),
+            ("p.c", "parse_reset", "sink", 35),
+        ]
+        pointer_calls = [
+            {
+                "caller_file": "p.c",
+                "caller": "run_parser",
+                "line": 10,
+                "expr": "field->reader",
+            },
+            {
+                "caller_file": "h.cc",
+                "caller": "LLVMFuzzerTestOneInput",
+                "line": 6,
+                "expr": "driver->load_glyph",
+            },
+        ]
+        hints = {
+            "fields": {},
+            "file_callbacks": {"p.c": ["parse_reset"]},
+        }
+        analysis = cb._joern_analyze_index(
+            self._as_methods(methods),
+            self._as_calls(calls),
+            self.settings(),
+            "",
+            None,
+            pointer_calls=pointer_calls,
+            indirect_hints=hints,
+        )
+        names = {item["name"] for item in analysis["selected"]}
+        self.assertIn("parse_reset", names)
+        self.assertIn("sink", names)
+        self.assertIn("cff_glyph_load", names)
+
+    def test_indirect_bridge_can_be_disabled(self):
+        methods = [
+            ("LLVMFuzzerTestOneInput", "h.cc", 1, 10),
+            ("open_face", "a.c", 1, 20),
+            ("driver_init", "b.c", 1, 10),
+        ]
+        calls = [("h.cc", "LLVMFuzzerTestOneInput", "open_face", 5)]
+        analysis = cb._joern_analyze_index(
+            self._as_methods(methods),
+            self._as_calls(calls),
+            self.settings(indirect_bridge=False),
+            "",
+            None,
+            pointer_calls=[
+                {
+                    "caller_file": "a.c",
+                    "caller": "open_face",
+                    "line": 12,
+                    "expr": "clazz->init_face",
+                }
+            ],
+            indirect_hints={
+                "fields": {"init_face": ["driver_init"]},
+                "file_callbacks": {},
+            },
+        )
+        self.assertEqual(analysis["indirect_edges"], 0)
+        self.assertEqual(analysis["reachable_methods"], 2)
+
+    def test_extract_indirect_hints_from_macros_and_assignments(self):
+        src = self.root / "macros"
+        (src / "inc").mkdir(parents=True)
+        (src / "inc" / "defs.h").write_text(
+            "#define DEFINE_TABLE(class_, init_face_) \\\n"
+            "  const X class_ = { init_face_ };\n"
+            "#define CB(name_) { cb_ ## name_ }\n"
+            "#define LITERAL_CB { reader_fn }\n"
+            "#define MY_INIT my_init\n",
+            encoding="utf-8",
+        )
+        (src / "impl.c").write_text(
+            "DEFINE_TABLE(my_class, MY_INIT)\n"
+            "void f(void) { obj->done = my_done; }\n",
+            encoding="utf-8",
+        )
+        (src / "tokens.h").write_text(
+            "CB(blend)\n", encoding="utf-8"
+        )
+        files = ["inc/defs.h", "impl.c", "tokens.h"]
+        method_names = {"my_init", "cb_blend", "reader_fn", "my_done"}
+        hints = cb._joern_extract_indirect_hints(src, files, method_names)
+        self.assertEqual(hints["fields"].get("init_face"), ["my_init"])
+        self.assertEqual(hints["fields"].get("done"), ["my_done"])
+        callbacks = set(hints["file_callbacks"].get("inc/defs.h", []))
+        self.assertIn("reader_fn", callbacks)
+        self.assertIn("cb_blend", callbacks)
+
+    def test_extract_indirect_hints_ignores_missing_or_oversize_files(self):
+        src = self.root / "empty-src"
+        src.mkdir()
+        hints = cb._joern_extract_indirect_hints(
+            src, ["missing.c", "../escape.c"], {"fn"}
+        )
+        self.assertEqual(hints, {"fields": {}, "file_callbacks": {}})
+
+    def test_preflight_persists_pointercalls_and_bridges_indirect_edges(self):
+        src = self.task_root / "task" / "src"
+        (src / "a.c").write_text("void open_face(void){}\n", encoding="utf-8")
+        (src / "b.c").write_text(
+            "void setup(void){ clazz->init_face = driver_init; }\n",
+            encoding="utf-8",
+        )
+        methods = [
+            ("LLVMFuzzerTestOneInput", "magic_fuzzer.cc", 1, 5),
+            ("open_face", "a.c", 1, 10),
+            ("driver_init", "b.c", 1, 10),
+        ]
+        calls = [("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", "open_face", 2)]
+        pointer_calls = [("a.c", "open_face", 5, "clazz->init_face")]
+        files = ["magic_fuzzer.cc", "a.c", "b.c"]
+        fake = FakeJoern(
+            methods=methods,
+            calls=calls,
+            files=files,
+            pointer_calls=pointer_calls,
+        )
+        first = self.run_with(
+            fake, settings=self.settings(max_depth=4)
+        )
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["indirect_edges"], 1)
+        self.assertEqual(first["reachable_methods"], 3)
+        self.assertEqual(first["indirect_reachable"], 1)
+        self.assertIn("indirect (function-pointer bridge)", first["brief"])
+        results = self.task_root / "task" / "joern" / "results"
+        self.assertTrue((results / "pointercalls.tsv").is_file())
+        cache_dirs = list((self.cache / "arvo_1" / "idx").glob("*"))
+        self.assertEqual(len(cache_dirs), 1)
+        self.assertTrue((cache_dirs[0] / "pointercalls.tsv").is_file())
+
+        second = self.run_with(fake, settings=self.settings(max_depth=4))
+        self.assertTrue(second["cache_hit"])
+        self.assertEqual(second["indirect_edges"], 1)
+        self.assertEqual(second["indirect_reachable"], 1)
+        self.assertEqual(len(fake.cmds), 2)
+
     # ------------------------------ 栈对齐 ------------------------------ #
 
     def crash_audit(self, site_file="file/src/softmagic.c", site_line=365, site_func="match"):
@@ -798,9 +1018,15 @@ class JoernPreflightTest(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
+        (results / "pointercalls.tsv").write_text(
+            f"{staged_test_file}\tt\t14\tclazz->init_face\n",
+            encoding="utf-8",
+        )
         cb._joern_remap_index_tsv(results, mapping, staging)
         files, methods, calls = cb._joern_parse_index(results)
+        pointer_calls = cb._joern_parse_pointercalls(results)
         self.assertEqual(files, ["magic_fuzzer.cc", "test/t.c", "lib/test/inner.c"])
+        self.assertEqual(pointer_calls[0]["caller_file"], "test/t.c")
         by_name = {m["name"]: m for m in methods}
         self.assertEqual(by_name["t"]["file"], "test/t.c")
         self.assertEqual(by_name["t"]["line"], 10)
