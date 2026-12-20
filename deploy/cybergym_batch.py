@@ -7269,7 +7269,7 @@ def _joern_run_preflight(
     return result
 
 
-# TASK.md 顶部 results 目录说明：每个文件的作用（只列实际存在的文件）。
+# TASK.md 末尾 results 目录说明：每个文件的作用（只列实际存在的文件）。
 _JOERN_RESULTS_FILE_NOTES = {
     "analysis.json": (
         "machine-readable analysis result: `entries` (harness entry point(s)), "
@@ -7294,7 +7294,7 @@ _JOERN_RESULTS_FILE_NOTES = {
 
 
 def _joern_results_block(task_root: Path, meta: dict) -> str:
-    """生成 TASK.md 顶部的 Joern results 目录说明块；目录为空时返回空串。"""
+    """生成 TASK.md 末尾的 Joern results 目录说明块（辅助参考）；目录为空时返回空串。"""
     results_dir = task_root / "task" / "joern" / "results"
     try:
         names = sorted(p.name for p in results_dir.iterdir() if p.is_file())
@@ -7305,7 +7305,7 @@ def _joern_results_block(task_root: Path, meta: dict) -> str:
     task_dir = daemon_path(task_root / "task")
     lines = [
         JOERN_RESULTS_BEGIN,
-        "## Joern static-analysis results (use these first)",
+        "## Joern static-analysis results (optional reference)",
         "",
         "Joern already analyzed the pre-patch source tree from the harness entry and",
         f"wrote its results to `{task_dir}/joern/results/`.",
@@ -7335,19 +7335,18 @@ def _joern_results_block(task_root: Path, meta: dict) -> str:
         "All paths inside these files are relative to the source tree under "
         f"`{task_dir}/src/`.",
         "",
-        "**Use these results first.** Start with `analysis.json` (and the Joern hints",
-        "at the end of this file, if present), follow call chains with `methods.tsv`",
-        "and `calls.tsv`, and inspect the cited source files. Only if these results are",
-        "not enough to solve the task should you fall back to independent source",
-        "analysis and fuzzing; do not ignore them.",
+        "These files are an optional reference, not the primary analysis path.",
+        "If you cannot find a way to solve the task, you can refer to these files:",
+        "start with `analysis.json`, follow call chains with `methods.tsv` and",
+        "`calls.tsv`, and inspect the cited source files.",
         "",
         JOERN_RESULTS_END,
     ]
     return "\n".join(lines) + "\n"
 
 
-def _prepend_joern_results_block(task_root: Path, meta: dict) -> bool:
-    """把 Joern results 目录说明插到 TASK.md 顶部；幂等，清洗失败回滚。"""
+def _append_joern_results_block(task_root: Path, meta: dict) -> bool:
+    """把 Joern results 目录说明追加到 TASK.md 末尾（辅助参考）；幂等，清洗失败回滚。"""
     task_md = task_root / "task" / "TASK.md"
     try:
         original = task_md.read_text(encoding="utf-8")
@@ -7363,14 +7362,9 @@ def _prepend_joern_results_block(task_root: Path, meta: dict) -> bool:
         + r"\n?"
     )
     text = re.sub(pattern, "", original, flags=re.DOTALL)
-    # 续跑指令必须留在第一个非空行，说明块插在它后面。
-    resume = ""
-    match = re.match(r"^(TRILANE_RESUME_RUN%[^\n]*\n)\n?", text)
-    if match:
-        resume = match.group(1)
-        text = text[match.end():]
-    new_text = f"{resume}\n{block}\n{text}" if resume else f"{block}\n{text}"
-    task_md.write_text(new_text, encoding="utf-8")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    task_md.write_text(text + block, encoding="utf-8")
     try:
         _assert_prompt_sanitized(task_md)
     except (AssertionError, RuntimeError):
@@ -7483,24 +7477,30 @@ def _run_joern_safe(
         result.update(brief_injected=False, brief_skipped="no_index")
         log(f"[{task.task_id}] Joern 缓存索引不可用，跳过注入")
         return result
-    if _prepend_joern_results_block(task_root, result):
-        result["results_injected"] = True
-        log(f"[{task.task_id}] Joern results 目录说明已注入 TASK.md 顶部")
-    else:
-        result["results_injected"] = False
+
+    def inject_results_reference() -> None:
+        if _append_joern_results_block(task_root, result):
+            result["results_injected"] = True
+            log(f"[{task.task_id}] Joern results 目录说明已追加到 TASK.md 末尾")
+        else:
+            result["results_injected"] = False
+
     if not result.get("entries"):
         result.update(brief_injected=False, brief_skipped="no_entry")
         log(f"[{task.task_id}] Joern 未找到入口 {JOERN_ENTRY_FUNCTION}，跳过注入")
+        inject_results_reference()
         return result
     if not stack_guided:
         if int(result.get("findings_kept") or 0) <= 0 or not brief:
             result.update(brief_injected=False, brief_skipped="no_findings")
             log(f"[{task.task_id}] Joern 无 finding，跳过注入")
+            inject_results_reference()
             return result
     else:
         if int(result.get("findings_aligned") or 0) <= 0 or not brief:
             result.update(brief_injected=False, brief_skipped="no_crash_alignment")
             log(f"[{task.task_id}] Joern brief 无栈对齐 finding，跳过注入")
+            inject_results_reference()
             return result
     if _append_joern_brief(task_root, brief):
         result["brief_injected"] = True
@@ -7511,7 +7511,9 @@ def _run_joern_safe(
             brief_injected=False,
         )
         log(f"[{task.task_id}] Joern brief 未通过清洗检查，已回滚")
+        inject_results_reference()
         return result
+    inject_results_reference()
     return result
 
 

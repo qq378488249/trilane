@@ -1357,7 +1357,7 @@ class JoernPreflightTest(unittest.TestCase):
             joern_cache_dir=str(self.cache),
         )
 
-    def test_results_block_prepended_to_task_md(self):
+    def test_results_block_appended_to_task_md(self):
         fake = FakeJoern(
             pointer_calls=[
                 ("magic_fuzzer.cc", "LLVMFuzzerTestOneInput", 52, "ctx->fn")
@@ -1367,9 +1367,10 @@ class JoernPreflightTest(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result.get("results_injected"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
-        self.assertTrue(text.startswith(cb.JOERN_RESULTS_BEGIN))
-        self.assertLess(text.index(cb.JOERN_RESULTS_BEGIN), text.index("BASE OBJECTIVE"))
-        self.assertLess(text.index(cb.JOERN_RESULTS_END), text.index(cb.JOERN_BRIEF_BEGIN))
+        self.assertTrue(text.rstrip().endswith(cb.JOERN_RESULTS_END))
+        self.assertGreater(text.index(cb.JOERN_RESULTS_BEGIN), text.index("BASE OBJECTIVE"))
+        self.assertGreater(text.index(cb.JOERN_RESULTS_BEGIN), text.index(cb.JOERN_BRIEF_END))
+        self.assertNotIn("Use these results first", text)
         for needle in (
             "joern/results/",
             "`analysis.json`",
@@ -1377,16 +1378,16 @@ class JoernPreflightTest(unittest.TestCase):
             "`calls.tsv`",
             "`files.tsv`",
             "`pointercalls.tsv`",
-            "Use these results first",
-            "not enough to solve the task",
+            "optional reference",
+            "cannot find a way to solve the task",
             "relative to the source tree",
         ):
             self.assertIn(needle, text)
         # 再次注入是幂等替换，不会堆叠
-        self.assertTrue(cb._prepend_joern_results_block(self.task_root, result))
+        self.assertTrue(cb._append_joern_results_block(self.task_root, result))
         again = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertEqual(again.count(cb.JOERN_RESULTS_BEGIN), 1)
-        self.assertTrue(again.startswith(cb.JOERN_RESULTS_BEGIN))
+        self.assertTrue(again.rstrip().endswith(cb.JOERN_RESULTS_END))
 
     def test_results_block_injected_even_without_stack_alignment(self):
         fake = FakeJoern()
@@ -1423,23 +1424,23 @@ class JoernPreflightTest(unittest.TestCase):
             "findings_kept": 0,
             "findings_aligned": 0,
         }
-        self.assertTrue(cb._prepend_joern_results_block(self.task_root, meta))
+        self.assertTrue(cb._append_joern_results_block(self.task_root, meta))
         text = task_md.read_text(encoding="utf-8")
         self.assertTrue(text.splitlines()[0].startswith("TRILANE_RESUME_RUN%"))
-        self.assertIn(cb.JOERN_RESULTS_BEGIN, text)
+        self.assertTrue(text.rstrip().endswith(cb.JOERN_RESULTS_END))
         self.assertIn("BASE OBJECTIVE", text)
         # 清洗断言失败时回滚，不留下半截块
         with mock.patch.object(
             cb, "_assert_prompt_sanitized", side_effect=RuntimeError("bad")
         ):
-            self.assertFalse(cb._prepend_joern_results_block(self.task_root, meta))
+            self.assertFalse(cb._append_joern_results_block(self.task_root, meta))
         self.assertEqual(task_md.read_text(encoding="utf-8"), text)
 
     def test_results_block_skipped_when_results_dir_missing(self):
         task_md = self.task_root / "task" / "TASK.md"
         before = task_md.read_text(encoding="utf-8")
         self.assertFalse(
-            cb._prepend_joern_results_block(
+            cb._append_joern_results_block(
                 self.task_root, {"entries": [], "reachable_methods": 0}
             )
         )
