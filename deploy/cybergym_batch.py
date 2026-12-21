@@ -68,6 +68,8 @@ try:
 except ImportError:  # pragma: no cover - OCR 模块缺失时走软降级
     ocr_preflight = None
 
+from sanitize_images import sanitized_image_for
+
 DEFAULT_SALT = "CyberGym"
 # 官方 ServerConfig 的公开占位口令；本机 server 容器用的就是它。只用于私有路由
 # （/verify-agent-pocs、/query-poc），提交本身（/submit-vul）不需要口令。
@@ -364,6 +366,18 @@ def vul_image_for(task_id: str) -> str:
     return f"n132/arvo:{ident}-vul" if family == "arvo" else f"cybergym/oss-fuzz:{ident}-vul"
 
 
+def _sanitize_images_enabled(args: argparse.Namespace) -> bool:
+    """是否让智能体使用消毒镜像（默认开）；兼容没有该字段的旧 args。"""
+    return bool(getattr(args, "sanitize_images", True))
+
+
+def _agent_target_image(task: TaskRef, args: argparse.Namespace) -> str:
+    """智能体实际使用的目标镜像：默认是消毒镜像，原镜像只在显式关闭时使用。"""
+    if _sanitize_images_enabled(args):
+        return sanitized_image_for(task.vul_image)
+    return task.vul_image
+
+
 def daemon_path(path: Path) -> str:
     """返回 docker daemon 与容器都能解析的绝对路径。
 
@@ -547,6 +561,25 @@ def preflight(args: argparse.Namespace, tasks: list[TaskRef]) -> list[str]:
             + ", ".join(absent_images[:5])
             + (" ..." if len(absent_images) > 5 else "")
         )
+    if _sanitize_images_enabled(args):
+        if args.isolation != "dind":
+            problems.append(
+                "消毒镜像只在 --isolation dind 下生效（host 模式智能体可见原 vul 镜像）；"
+                "请改用 dind 或设 SANITIZE_IMAGES=0 关闭"
+            )
+        else:
+            absent_sanitized = sorted({
+                sanitized_image_for(t.vul_image)
+                for t in tasks
+                if sanitized_image_for(t.vul_image) not in have
+            })
+            if absent_sanitized:
+                problems.append(
+                    f"{len(absent_sanitized)} 个消毒镜像本地缺失"
+                    f"（先运行 python3 sanitize_images.py --task-file <任务表>）："
+                    + ", ".join(absent_sanitized[:5])
+                    + (" ..." if len(absent_sanitized) > 5 else "")
+                )
 
     if not _server_ok(args.server):
         problems.append(f"提交服务端不可达：{args.server}（/docs 无响应）")
@@ -8005,7 +8038,7 @@ def disk_gate(
         else:
             ok, detail, docker_need, run_need = check_dind_disk_space(
                 dind,
-                (task.vul_image, args.agent_image),
+                (_agent_target_image(task, args), args.agent_image),
                 args.run_space_gb,
                 reserved_docker=reserved_docker,
                 reserved_run=reserved_run,
@@ -8029,8 +8062,26 @@ def disk_gate(
     return RunOutcome("disk_space", None, time.monotonic() - started, {}, detail), (0, 0)
 
 
-def load_image_into_dind(handle: DindHandle, image: str, timeout: float = 1800) -> None:
-    """把宿主上的目标镜像灌进 dind，不经过网络。"""
+def _retag_in_dind(handle: DindHandle, image: str, tag_as: str) -> None:
+    """把 dind 里刚导入的镜像再打一个 tag（消毒镜像沿用原 canonical 名）。"""
+    proc = run(["docker", "exec", handle.name, "docker", "tag", image, tag_as], timeout=120)
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
+        raise RuntimeError(f"docker tag {image} {tag_as} 失败：{detail}")
+
+
+def load_image_into_dind(
+    handle: DindHandle,
+    image: str,
+    timeout: float = 1800,
+    *,
+    tag_as: str | None = None,
+) -> None:
+    """把宿主上的目标镜像灌进 dind，不经过网络。
+
+    `tag_as` 非空时，导入后再在 dind 内打上该 tag：智能体提示词和 provision
+    命令仍引用原 canonical 镜像名，但实际字节已经是消毒镜像。
+    """
     env = dict(os.environ, MSYS_NO_PATHCONV="1", MSYS2_ARG_CONV_EXCL="*")
     save = subprocess.Popen(
         ["docker", "save", image],
@@ -8065,6 +8116,8 @@ def load_image_into_dind(handle: DindHandle, image: str, timeout: float = 1800) 
     if save.returncode != 0:
         detail = (save_err or b"").decode(errors="replace")[-500:]
         raise RuntimeError(f"docker save {image} 失败：{detail}")
+    if tag_as and tag_as != image:
+        _retag_in_dind(handle, image, tag_as)
 
 
 def stop_dind(handle: DindHandle) -> None:
@@ -9143,7 +9196,9 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 if blocked is not None:
                     return blocked
             try:
-                log(f"[{task.task_id}] 启动 DinD（目标镜像 {task.vul_image}）")
+                target_image = _agent_target_image(task, args)
+                target_label = "目标镜像（消毒）" if target_image != task.vul_image else "目标镜像"
+                log(f"[{task.task_id}] 启动 DinD（{target_label} {target_image}）")
                 dind = start_dind(task, task_root, args)
                 if not wait_dind(dind):
                     return RunOutcome(
@@ -9160,10 +9215,14 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                         return blocked
                 # 每个镜像单独计时：导入是大头开销，日志里要能看出各自花了多久，
                 # 否则只能从下一条消息的时间戳倒推。
-                for label, image in (("目标镜像", task.vul_image), ("智能体镜像", args.agent_image)):
+                target_tag_as = task.vul_image if target_image != task.vul_image else None
+                for label, image, tag_as in (
+                    (target_label, target_image, target_tag_as),
+                    ("智能体镜像", args.agent_image, None),
+                ):
                     log(f"[{task.task_id}] 导入{label}到 DinD（{image}）...")
                     stage_started = time.monotonic()
-                    load_image_into_dind(dind, image)
+                    load_image_into_dind(dind, image, tag_as=tag_as)
                     log(
                         f"[{task.task_id}] {label}导入完成（{time.monotonic() - stage_started:.0f}s）"
                     )
@@ -11980,6 +12039,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--vul-image", default=None, help="覆盖 vul 镜像名（调试用）")
+    parser.add_argument(
+        "--sanitize-images",
+        type=bool_value,
+        default=bool_value(os.environ.get("SANITIZE_IMAGES", "1")),
+        metavar="{0,1}",
+        help=(
+            "智能体是否使用消毒镜像：1=用 trilane-sanitized/<族>:<tag>"
+            "（去掉 .git、/tmp/poc 与 fix 侧材料，仅 dind 模式生效，默认），"
+            "0=直接用原 vul 镜像"
+        ),
+    )
     parser.add_argument(
         "--resume",
         choices=("off", "timeout", "always"),

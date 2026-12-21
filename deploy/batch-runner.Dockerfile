@@ -48,7 +48,7 @@ RUN chmod 0755 /usr/local/bin/docker
 COPY --from=jre /opt/java/openjdk /opt/java/openjdk
 
 WORKDIR /opt/trilane-batch
-COPY cybergym_batch.py ocr_preflight.py /opt/trilane-batch/
+COPY cybergym_batch.py ocr_preflight.py sanitize_images.py /opt/trilane-batch/
 # OCR 预检二进制：由 deploy/build-ocr-linux.sh 生成到 deploy/ocr/ocr-linux。
 # 目录里的 README 保证未构建时镜像仍可构建，运行时按 ocr_missing 软降级。
 COPY ocr/ /opt/ocr/
