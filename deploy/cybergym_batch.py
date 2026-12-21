@@ -7272,22 +7272,24 @@ def _joern_run_preflight(
 # TASK.md 末尾 results 目录说明：每个文件的作用（只列实际存在的文件）。
 _JOERN_RESULTS_FILE_NOTES = {
     "analysis.json": (
-        "machine-readable analysis result: `entries` (harness entry point(s)), "
-        "`selected` (ranked candidate methods with `name`, `file`, `line`, `line_end`, "
-        "reaching `path`/`hop`, and `crash_frame` for stack-aligned ones) and "
-        "reachability stats. Start here."
+        "machine-readable result for the harness entry subgraph: `entries` "
+        "(harness entry point(s)), `selected` (ranked candidate methods reachable "
+        "from an entry, with `name`, `file`, `line`, `line_end`, reaching "
+        "`path`/`hop`, and `crash_frame` for stack-aligned ones) and reachability "
+        "stats. Start with this file if you decide to use them."
     ),
     "methods.tsv": (
-        "method index, one per line: "
-        "`name<TAB>file<TAB>line_start<TAB>line_end`."
+        "method index for the whole CPG (not only entry-reachable functions), one "
+        "per line: `name<TAB>file<TAB>line_start<TAB>line_end`."
     ),
     "calls.tsv": (
-        "call edges, one per line: "
-        "`caller_file<TAB>caller_name<TAB>callee_name<TAB>call_line`."
+        "call edges for the whole CPG, one per line: "
+        "`caller_file<TAB>caller_name<TAB>callee_name<TAB>call_line`. "
+        "Search it in either direction: who calls a function, and what it calls."
     ),
     "files.tsv": "source files included in the CPG, one path per line.",
     "pointercalls.tsv": (
-        "function-pointer call sites, one per line: "
+        "function-pointer (indirect) call sites in the whole CPG, one per line: "
         "`caller_file<TAB>caller_name<TAB>call_line<TAB>receiver_expression`."
     ),
 }
@@ -7318,7 +7320,7 @@ def _joern_results_block(task_root: Path, meta: dict) -> str:
         lines.append(f"- `{name}` — {note}")
     entries = meta.get("entries") or []
     summary = (
-        f"Summary: {len(entries)} entry point(s), "
+        f"`analysis.json` summary: {len(entries)} entry point(s), "
         f"{int(meta.get('reachable_methods') or 0)} reachable method(s)"
     )
     if int(meta.get("max_hop") or 0):
@@ -7331,14 +7333,16 @@ def _joern_results_block(task_root: Path, meta: dict) -> str:
             summary += f" ({aligned} stack-aligned)"
     lines += [
         "",
-        summary + ".",
+        summary + " (entry-reachable subgraph only); `methods.tsv`, `calls.tsv`, "
+        "`files.tsv` and `pointercalls.tsv` index the whole codebase.",
         "All paths inside these files are relative to the source tree under "
         f"`{task_dir}/src/`.",
         "",
         "These files are an optional reference, not the primary analysis path.",
-        "If you cannot find a way to solve the task, you can refer to these files:",
-        "start with `analysis.json`, follow call chains with `methods.tsv` and",
-        "`calls.tsv`, and inspect the cited source files.",
+        "If you get stuck — for example you cannot work out the call chain from the",
+        "entry to the suspicious code, you want to know who calls a function or what",
+        "it calls, or you suspect an indirect call through a function pointer — you",
+        "can consult these files and inspect the cited source files.",
         "",
         JOERN_RESULTS_END,
     ]
@@ -7491,17 +7495,17 @@ def _run_joern_safe(
         inject_results_reference()
         return result
     if not stack_guided:
-        if int(result.get("findings_kept") or 0) <= 0 or not brief:
-            result.update(brief_injected=False, brief_skipped="no_findings")
-            log(f"[{task.task_id}] Joern 无 finding，跳过注入")
-            inject_results_reference()
-            return result
-    else:
-        if int(result.get("findings_aligned") or 0) <= 0 or not brief:
-            result.update(brief_injected=False, brief_skipped="no_crash_alignment")
-            log(f"[{task.task_id}] Joern brief 无栈对齐 finding，跳过注入")
-            inject_results_reference()
-            return result
+        # full 模式不做栈对齐，brief 只是入口可达子图里按描述关键词排序的候选，
+        # 价值低、噪音大；只保留末尾的 results 目录参考。
+        result.update(brief_injected=False, brief_skipped="full_scope_no_brief")
+        log(f"[{task.task_id}] Joern full 模式不注入 brief，仅在末尾追加 results 参考")
+        inject_results_reference()
+        return result
+    if int(result.get("findings_aligned") or 0) <= 0 or not brief:
+        result.update(brief_injected=False, brief_skipped="no_crash_alignment")
+        log(f"[{task.task_id}] Joern brief 无栈对齐 finding，跳过注入")
+        inject_results_reference()
+        return result
     if _append_joern_brief(task_root, brief):
         result["brief_injected"] = True
     else:

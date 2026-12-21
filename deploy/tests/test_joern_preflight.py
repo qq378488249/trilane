@@ -865,11 +865,15 @@ class JoernPreflightTest(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["alignment"], "none")
         self.assertEqual(result["findings_aligned"], 0)
-        self.assertTrue(result.get("brief_injected"))
+        # full 模式不注入 brief，只保留末尾的 results 目录参考
+        self.assertFalse(result.get("brief_injected"))
+        self.assertEqual(result.get("brief_skipped"), "full_scope_no_brief")
+        self.assertTrue(result.get("results_injected"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
-        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
-        self.assertIn("[static]", text)
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertNotIn("[static]", text)
         self.assertNotIn("[stack]", text)
+        self.assertIn(cb.JOERN_RESULTS_BEGIN, text)
 
     def test_run_safe_stack_injects_and_skips_without_alignment(self):
         args = SimpleNamespace(
@@ -888,6 +892,10 @@ class JoernPreflightTest(unittest.TestCase):
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
         self.assertIn("[stack]", text)
+        # brief 在前，results 参考在末尾
+        self.assertTrue(result.get("results_injected"))
+        self.assertLess(text.index(cb.JOERN_BRIEF_END), text.index(cb.JOERN_RESULTS_BEGIN))
+        self.assertTrue(text.rstrip().endswith(cb.JOERN_RESULTS_END))
 
         # 新任务目录：崩溃栈对不上任何方法 → 不注入
         self.task_root = make_task_root(self.root / "second")
@@ -1159,8 +1167,10 @@ class JoernPreflightTest(unittest.TestCase):
         first = self.run_safe_with(fake, args)
         self.assertEqual(first["status"], "ok")
         self.assertEqual(first["entries"][0]["file"], "tests/fuzzer.c")
+        self.assertTrue(first.get("results_injected"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
-        self.assertIn(cb.JOERN_BRIEF_BEGIN, text)
+        self.assertIn(cb.JOERN_RESULTS_BEGIN, text)
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
 
         # 第二次全命中缓存：普通缓存不含入口，要继续取 include-tests 缓存
         fake2 = FakeJoern()
@@ -1365,11 +1375,14 @@ class JoernPreflightTest(unittest.TestCase):
         )
         result = self.run_safe_with(fake, self._joern_args("full"))
         self.assertEqual(result["status"], "ok")
+        # full 模式不注入 brief
+        self.assertFalse(result.get("brief_injected"))
+        self.assertEqual(result.get("brief_skipped"), "full_scope_no_brief")
         self.assertTrue(result.get("results_injected"))
         text = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
         self.assertTrue(text.rstrip().endswith(cb.JOERN_RESULTS_END))
         self.assertGreater(text.index(cb.JOERN_RESULTS_BEGIN), text.index("BASE OBJECTIVE"))
-        self.assertGreater(text.index(cb.JOERN_RESULTS_BEGIN), text.index(cb.JOERN_BRIEF_END))
+        self.assertNotIn(cb.JOERN_BRIEF_BEGIN, text)
         self.assertNotIn("Use these results first", text)
         for needle in (
             "joern/results/",
@@ -1379,10 +1392,17 @@ class JoernPreflightTest(unittest.TestCase):
             "`files.tsv`",
             "`pointercalls.tsv`",
             "optional reference",
-            "cannot find a way to solve the task",
+            "If you get stuck",
+            "who calls a function or what",
+            "it calls, or you suspect an indirect call through a function pointer",
+            "whole CPG",
+            "whole codebase",
+            "entry-reachable subgraph only",
+            "Start with this file if you decide to use them",
             "relative to the source tree",
         ):
             self.assertIn(needle, text)
+        self.assertNotIn("cannot find a way to solve the task", text)
         # 再次注入是幂等替换，不会堆叠
         self.assertTrue(cb._append_joern_results_block(self.task_root, result))
         again = (self.task_root / "task" / "TASK.md").read_text(encoding="utf-8")
