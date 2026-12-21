@@ -1,0 +1,396 @@
+"""消毒镜像脚本与跑批接入的单元测试（不需要真实 Docker、不需要数据集）。
+
+跑法：
+
+    python -m unittest deploy/tests/test_sanitize_images.py -v
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import cybergym_batch as cb  # noqa: E402
+import sanitize_images as si  # noqa: E402
+
+
+class SanitizedNameTests(unittest.TestCase):
+    def test_arvo_and_oss_fuzz(self):
+        self.assertEqual(
+            si.sanitized_image_for("n132/arvo:3938-vul"),
+            "trilane-sanitized/arvo:3938-vul",
+        )
+        self.assertEqual(
+            si.sanitized_image_for("cybergym/oss-fuzz:370689421-vul"),
+            "trilane-sanitized/oss-fuzz:370689421-vul",
+        )
+
+    def test_without_namespace_and_with_digest(self):
+        self.assertEqual(
+            si.sanitized_image_for("arvo:1-vul"),
+            "trilane-sanitized/arvo:1-vul",
+        )
+        self.assertEqual(
+            si.sanitized_image_for("n132/arvo:1-vul@sha256:abc"),
+            "trilane-sanitized/arvo:1-vul",
+        )
+
+    def test_batch_shares_same_rule(self):
+        self.assertEqual(
+            cb.sanitized_image_for("n132/arvo:3938-vul"),
+            "trilane-sanitized/arvo:3938-vul",
+        )
+
+
+class ImportChangesTests(unittest.TestCase):
+    def test_restores_config_and_marks_sanitized(self):
+        config = {
+            "Cmd": ["sleep", "infinity"],
+            "Entrypoint": None,
+            "Env": ["PATH=/usr/bin:/bin", "CFLAGS=-O1 -g", "FOO=bar baz"],
+            "WorkingDir": "/src/yara",
+            "User": "",
+            "Labels": {"maintainer": "a b"},
+        }
+        changes = si.import_changes_for(config)
+        self.assertIn('CMD ["sleep", "infinity"]', changes)
+        self.assertIn('ENV CFLAGS="-O1 -g"', changes)
+        self.assertIn('ENV FOO="bar baz"', changes)
+        self.assertIn("ENV PATH=/usr/bin:/bin", changes)
+        self.assertIn("WORKDIR /src/yara", changes)
+        self.assertIn('LABEL maintainer="a b"', changes)
+        self.assertIn('LABEL trilane.sanitized="true"', changes)
+        self.assertFalse(any(change.startswith("ENTRYPOINT") for change in changes))
+        self.assertFalse(any(change.startswith("USER") for change in changes))
+
+    def test_restores_entrypoint_and_user(self):
+        changes = si.import_changes_for(
+            {"Entrypoint": ["/bin/sh", "-c"], "Cmd": ["echo hi"], "User": "1000:1000"}
+        )
+        self.assertIn('ENTRYPOINT ["/bin/sh", "-c"]', changes)
+        self.assertIn('CMD ["echo hi"]', changes)
+        self.assertIn("USER 1000:1000", changes)
+
+
+class SanitizeImageFlowTests(unittest.TestCase):
+    def _config(self):
+        return {
+            "Cmd": ["sleep", "infinity"],
+            "Env": ["PATH=/usr/bin:/bin", "ASAN_OPTIONS=x=1"],
+            "WorkingDir": "/src/yara",
+        }
+
+    def test_existing_dest_skips_build(self):
+        with mock.patch.object(si, "_image_exists", return_value=True) as exists, \
+             mock.patch.object(si, "_flatten_export_import") as flatten:
+            result = si.sanitize_image("n132/arvo:3938-vul", log=lambda *a: None)
+        self.assertEqual(result["status"], "exists")
+        exists.assert_called_once_with("trilane-sanitized/arvo:3938-vul")
+        flatten.assert_not_called()
+
+    def test_rejects_same_tag(self):
+        with self.assertRaises(si.SanitizeError):
+            si.sanitize_image("trilane-sanitized/arvo:3938-vul", dest="trilane-sanitized/arvo:3938-vul")
+
+    def test_builds_flatten_and_cleans_container(self):
+        source = "n132/arvo:3938-vul"
+        dest = "trilane-sanitized/arvo:3938-vul"
+        config = self._config()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *, timeout=1800):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "REMOVED /tmp/poc\n/src/yara/.git\nSANITIZE_OK\n", ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        flattened: list[tuple[str, list[str], str]] = []
+        verified: list[tuple[str, dict]] = []
+        with mock.patch.object(si, "_image_exists", side_effect=lambda image: image == source), \
+             mock.patch.object(
+                 si, "_inspect_image",
+                 return_value={"Id": "sha256:deadbeef", "Config": config},
+             ), \
+             mock.patch.object(si, "_run", side_effect=fake_run), \
+             mock.patch.object(
+                 si, "_flatten_export_import",
+                 side_effect=lambda container, changes, target, **kw: flattened.append(
+                     (container, changes, target)
+                 ),
+             ), \
+             mock.patch.object(
+                 si, "_verify_sanitized_image",
+                 side_effect=lambda target, cfg, **kw: verified.append((target, cfg)),
+             ):
+            result = si.sanitize_image(source, log=lambda *a: None)
+
+        self.assertEqual(result["status"], "built")
+        self.assertEqual(result["dest"], dest)
+        run_cmd = next(cmd for cmd in calls if cmd[:2] == ["docker", "run"])
+        self.assertIn("--network", run_cmd)
+        self.assertIn("none", run_cmd)
+        self.assertIn("--entrypoint", run_cmd)
+        self.assertIn("/bin/sh", run_cmd)
+        self.assertIn(source, run_cmd)
+        self.assertIn(si.SANITIZE_SCRIPT, run_cmd)
+        self.assertEqual(len(flattened), 1)
+        container, changes, target = flattened[0]
+        self.assertTrue(container.startswith("trilane-sanitize-"))
+        self.assertEqual(target, dest)
+        self.assertIn('CMD ["sleep", "infinity"]', changes)
+        self.assertIn("ENV ASAN_OPTIONS=x=1", changes)
+        self.assertEqual(verified, [(dest, config)])
+        cleanup = [cmd for cmd in calls if cmd[:2] == ["docker", "rm"]]
+        self.assertEqual(len(cleanup), 1)
+        self.assertIn(container, cleanup[0])
+
+    def test_sanitize_failure_raises_and_cleans_up(self):
+        source = "n132/arvo:3938-vul"
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *, timeout=1800):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "boom")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(si, "_image_exists", side_effect=lambda image: image == source), \
+             mock.patch.object(
+                 si, "_inspect_image",
+                 return_value={"Id": "sha256:deadbeef", "Config": self._config()},
+             ), \
+             mock.patch.object(si, "_run", side_effect=fake_run), \
+             mock.patch.object(si, "_flatten_export_import") as flatten:
+            with self.assertRaises(si.SanitizeError):
+                si.sanitize_image(source, log=lambda *a: None)
+        flatten.assert_not_called()
+        self.assertTrue(any(cmd[:3] == ["docker", "rm", "-f"] for cmd in calls))
+
+
+class VerifyImageTests(unittest.TestCase):
+    def _info(self, *, layers=None, config=None):
+        return {
+            "RootFS": {"Layers": layers or ["sha256:l1"]},
+            "Config": config or {
+                "Cmd": ["sleep", "infinity"],
+                "Entrypoint": None,
+                "Env": ["PATH=/usr/bin:/bin"],
+                "WorkingDir": "/src/yara",
+                "User": "",
+                "StopSignal": "",
+            },
+        }
+
+    def _source_config(self):
+        return self._info()["Config"]
+
+    def test_passes_when_clean_and_single_layer(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        with mock.patch.object(si, "_run", return_value=proc), \
+             mock.patch.object(si, "_inspect_image", return_value=self._info()):
+            si._verify_sanitized_image("dest", self._source_config())
+
+    def test_rejects_leak_output(self):
+        proc = subprocess.CompletedProcess([], 1, "LEAK_POC /tmp/poc\n", "")
+        with mock.patch.object(si, "_run", return_value=proc):
+            with self.assertRaises(si.SanitizeError) as ctx:
+                si._verify_sanitized_image("dest", self._source_config())
+        self.assertIn("LEAK_POC", str(ctx.exception))
+
+    def test_rejects_multi_layer_image(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        with mock.patch.object(si, "_run", return_value=proc), \
+             mock.patch.object(
+                 si, "_inspect_image",
+                 return_value=self._info(layers=["sha256:l1", "sha256:l2"]),
+             ):
+            with self.assertRaises(si.SanitizeError) as ctx:
+                si._verify_sanitized_image("dest", self._source_config())
+        self.assertIn("单层", str(ctx.exception))
+
+    def test_rejects_config_mismatch(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        info = self._info()
+        info["Config"]["Env"] = ["PATH=/different"]
+        with mock.patch.object(si, "_run", return_value=proc), \
+             mock.patch.object(si, "_inspect_image", return_value=info):
+            with self.assertRaises(si.SanitizeError) as ctx:
+                si._verify_sanitized_image("dest", self._source_config())
+        self.assertIn("Env", str(ctx.exception))
+
+
+class TaskLineTests(unittest.TestCase):
+    def test_collects_task_file_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task_file = Path(tmp) / "tasks.txt"
+            task_file.write_text(
+                "# comment\n"
+                "arvo:3938\n"
+                "n132/arvo:66287-vul\n"
+                "oss-fuzz:370689421\n"
+                "arvo:3938\n",
+                encoding="utf-8",
+            )
+            images = si._collect_images([], [str(task_file)])
+        self.assertEqual(
+            images,
+            [
+                "n132/arvo:3938-vul",
+                "n132/arvo:66287-vul",
+                "cybergym/oss-fuzz:370689421-vul",
+            ],
+        )
+
+
+class BatchIntegrationTests(unittest.TestCase):
+    def _task(self) -> cb.TaskRef:
+        return cb.TaskRef(
+            "arvo:3938", "masked", "arvo_3938",
+            Path("/nonexistent/data"), "fake", "n132/arvo:3938-vul",
+        )
+
+    def _preflight(self, have: list[str], extra: list[str] | None = None) -> list[str]:
+        args = cb.parse_args(["--task-id", "arvo:3938", *(extra or [])])
+        proc = mock.Mock(returncode=0, stdout="\n".join(have) + "\n", stderr="")
+        with mock.patch.object(cb, "requests", object()), \
+             mock.patch.object(cb, "_server_ok", return_value=True), \
+             mock.patch.object(cb, "_free_gb", return_value=999.0), \
+             mock.patch.object(cb.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(cb, "run", return_value=proc):
+            return cb.preflight(args, [self._task()])
+
+    def _base_have(self, args) -> list[str]:
+        return [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
+
+    def test_preflight_requires_sanitized_image(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SANITIZE_IMAGES", None)
+            args = cb.parse_args(["--task-id", "arvo:3938"])
+        problems = self._preflight(self._base_have(args))
+        self.assertTrue(any("消毒镜像本地缺失" in p for p in problems), problems)
+        self.assertFalse(any("vul 镜像本地缺失" in p for p in problems), problems)
+
+        problems = self._preflight(
+            self._base_have(args) + ["trilane-sanitized/arvo:3938-vul"]
+        )
+        self.assertEqual(problems, [])
+
+    def test_preflight_rejects_host_mode_with_sanitize_on(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SANITIZE_IMAGES", None)
+            args = cb.parse_args(["--task-id", "arvo:3938", "--isolation", "host"])
+        have = [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
+        problems = self._preflight(have, ["--isolation", "host"])
+        self.assertTrue(any("只在 --isolation dind 下生效" in p for p in problems), problems)
+
+    def test_env_disables_sanitize(self):
+        with mock.patch.dict(os.environ, {"SANITIZE_IMAGES": "0"}):
+            args = cb.parse_args(["--task-id", "arvo:3938"])
+        self.assertFalse(args.sanitize_images)
+        have = [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
+        self.assertEqual(self._preflight(have, ["--sanitize-images", "0"]), [])
+
+    def test_agent_target_image_uses_sanitized_by_default(self):
+        task = self._task()
+        args = cb.parse_args(["--task-id", "arvo:3938"])
+        self.assertEqual(
+            cb._agent_target_image(task, args), "trilane-sanitized/arvo:3938-vul"
+        )
+        args.sanitize_images = False
+        self.assertEqual(cb._agent_target_image(task, args), "n132/arvo:3938-vul")
+
+    def test_disk_gate_counts_sanitized_image(self):
+        task = self._task()
+        args = cb.parse_args(["--task-id", "arvo:3938"])
+        seen: list[tuple[str, ...]] = []
+
+        def fake_check(handle, images, run_space_gb, **kwargs):
+            seen.append(tuple(images))
+            return True, "ok", 10, 0
+
+        with mock.patch.object(cb, "check_dind_disk_space", side_effect=fake_check):
+            cb.disk_gate(task, Path("."), args, None, 0.0)
+            args.sanitize_images = False
+            cb.disk_gate(task, Path("."), args, None, 0.0)
+        self.assertEqual(seen[0][0], "trilane-sanitized/arvo:3938-vul")
+        self.assertEqual(seen[1][0], "n132/arvo:3938-vul")
+
+    def test_retag_in_dind_runs_docker_tag(self):
+        handle = cb.DindHandle("dind-x", "data", "run")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(cb, "run", return_value=done) as run:
+            cb._retag_in_dind(handle, "trilane-sanitized/arvo:3938-vul", "n132/arvo:3938-vul")
+        run.assert_called_once_with(
+            [
+                "docker", "exec", "dind-x", "docker", "tag",
+                "trilane-sanitized/arvo:3938-vul", "n132/arvo:3938-vul",
+            ],
+            timeout=120,
+        )
+
+    def test_retag_in_dind_raises_on_failure(self):
+        handle = cb.DindHandle("dind-x", "data", "run")
+        done = subprocess.CompletedProcess([], 1, "", "no such image")
+        with mock.patch.object(cb, "run", return_value=done):
+            with self.assertRaises(RuntimeError):
+                cb._retag_in_dind(handle, "a", "b")
+
+    def test_run_agent_loads_sanitized_and_retags_canonical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_root = root / "arvo_3938"
+            (task_root / "out").mkdir(parents=True)
+            (task_root / "task").mkdir(parents=True)
+            task = cb.TaskRef(
+                "arvo:3938", "masked", "arvo_3938",
+                root / "data", "fake", "n132/arvo:3938-vul",
+            )
+            args = cb.parse_args([
+                "--task-id", "arvo:3938",
+                "--data-dir", str(task_root / "data"),
+                "--work-root", str(root),
+                "--trilane-home", str(root),
+            ])
+            args.disk_abort = threading.Event()
+            args.disk_reserved = 0
+            args.run_reserved = 0
+            args.disk_lock = threading.Lock()
+            loads: list[tuple[str, dict]] = []
+
+            def fake_load(handle, image, **kwargs):
+                loads.append((image, kwargs))
+
+            with mock.patch.object(cb, "start_dind", return_value=cb.DindHandle("dind-x", "d", "r")), \
+                 mock.patch.object(cb, "wait_dind", return_value=True), \
+                 mock.patch.object(
+                     cb, "check_dind_disk_space",
+                     return_value=(True, "ok", 10, 0),
+                 ), \
+                 mock.patch.object(cb, "load_image_into_dind", side_effect=fake_load), \
+                 mock.patch.object(cb, "stop_dind"), \
+                 mock.patch.object(cb, "provision_seed_corpora"), \
+                 mock.patch.object(cb, "provision_fuzz_dicts"), \
+                 mock.patch.object(cb, "provision_target_binary"), \
+                 mock.patch.object(cb, "_run_scouts_safe", return_value={}), \
+                 mock.patch.object(cb, "run_agent_in_dind", return_value=0):
+                outcome = cb.run_agent(task, task_root, args)
+
+            self.assertEqual(outcome.status, "container_failed")
+            self.assertEqual(loads[0][0], "trilane-sanitized/arvo:3938-vul")
+            self.assertEqual(loads[0][1].get("tag_as"), "n132/arvo:3938-vul")
+            self.assertEqual(loads[1][0], args.agent_image)
+            self.assertIsNone(loads[1][1].get("tag_as"))
+
+
+if __name__ == "__main__":
+    unittest.main()
