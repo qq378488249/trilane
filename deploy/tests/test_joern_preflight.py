@@ -1074,7 +1074,7 @@ class JoernPreflightTest(unittest.TestCase):
     def test_include_tests_disabled_uses_source_root(self):
         src = self._make_include_tests_tree()
         fake = FakeJoern()
-        result = self.run_with(fake)
+        result = self.run_with(fake, settings=self.settings(include_tests=False))
         self.assertEqual(result["status"], "ok")
         self.assertFalse(result["include_tests"])
         self.assertEqual(fake.cmds[0][2], str(src))
@@ -1124,7 +1124,7 @@ class JoernPreflightTest(unittest.TestCase):
     def test_auto_include_tests_retry_only_when_first_pass_missing_entry(self):
         src = self._add_tests_harness_file()
         fake = _TwoPassFakeJoern()
-        result = self.run_with(fake)
+        result = self.run_with(fake, settings=self.settings(include_tests=False))
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["include_tests"])
         self.assertTrue(result.get("include_tests_fallback"))
@@ -1138,7 +1138,7 @@ class JoernPreflightTest(unittest.TestCase):
 
     def test_no_include_tests_retry_when_first_pass_has_entry(self):
         fake = FakeJoern()
-        result = self.run_with(fake)
+        result = self.run_with(fake, settings=self.settings(include_tests=False))
         self.assertFalse(result["include_tests"])
         self.assertFalse(result.get("include_tests_fallback"))
         self.assertEqual(sum(1 for cmd in fake.cmds if "--language" in cmd), 1)
@@ -1147,7 +1147,7 @@ class JoernPreflightTest(unittest.TestCase):
         fake = FakeJoern(
             methods=[("core", "lib/core.c", 1, 5)], calls=[], files=["lib/core.c"]
         )
-        result = self.run_with(fake)
+        result = self.run_with(fake, settings=self.settings(include_tests=False))
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["entries"], [])
         self.assertFalse(result["include_tests"])
@@ -1162,6 +1162,7 @@ class JoernPreflightTest(unittest.TestCase):
             joern_repl_bin=str(self.fake_repl),
             joern_script=str(self.script),
             joern_cache_dir=str(self.cache),
+            joern_include_tests=False,
         )
         fake = _TwoPassFakeJoern()
         first = self.run_safe_with(fake, args)

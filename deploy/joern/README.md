@@ -32,7 +32,7 @@ bash deploy/joern/build-joern-linux.sh
 brief 中标注 `confidence: indirect`；设 0 可退回只用静态直接调用。
 
 c2cpg 4.0.713 默认会跳过名为 `test`/`tests`/`CMakeFiles` 的目录（以及隐藏目录），
-且没有可关闭的 CLI 参数。设 `JOERN_INCLUDE_TESTS=1` 后，预检会在临时目录建
+且没有可关闭的 CLI 参数。`JOERN_INCLUDE_TESTS=1`（默认）时，预检会在临时目录建
 symlink staging 视图，把这几类目录改成别名后建 CPG，再在索引 TSV 中映射回原
 源码路径；改名的只影响预检内部视图，不动 `task/src`。
 
