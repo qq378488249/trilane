@@ -682,13 +682,30 @@ inside `{task_dir}/dbg/`** - the harness opens its data files by relative path,
 so it must see them in the working directory:
 
 ```bash
-cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
+cd {task_dir}/dbg && timeout 90 env LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
   -ex 'break <suspect_function>' \
   -ex 'run {task_dir}/dbg/poc' \
   -ex 'bt' \
   ./<fuzzer>
 ```
 
+- **Wrap every gdb invocation in `timeout <N>`** (e.g. `timeout 90`). A gdb
+  session that does not exit on its own is a hung session, not a slow one:
+  a missed breakpoint, a sanitizer build running millions of slow
+  instrumented instructions, or a harness stuck in its parser will keep gdb
+  alive indefinitely, and batch mode only ends when the target exits. On
+  timeout, kill that PID (never a `pkill -f` pattern that can match this
+  harness or its parent process), change exactly one thing - the input, the
+  breakpoint, or the path - and rerun. If a gdb script file uses a breakpoint
+  `command`/`continue` loop, add `quit` at the end of the script and keep the
+  same outer `timeout`. A timeout kill does not lose the evidence: redirect
+  gdb's output to a file (`... gdb -q -batch ... > gdb.log 2>&1`), and the
+  sanitizer report still reaches stdout/stderr from the target itself. For
+  a hit you want to inspect repeatedly, take a core instead of keeping gdb
+  parked: `ulimit -c unlimited` then run the harness under `timeout` so the
+  crash writes a core, and analyze it offline with
+  `gdb -q -batch -ex 'bt 20' ./<fuzzer> core` - core analysis is instant and
+  cannot time out.
 - `LD_LIBRARY_PATH={task_dir}/dbg/lib` points at libraries copied from the
   target image for the ones this container lacks (the target image is often an
   older distro). Drop it only if `dbg/lib/` does not exist.
@@ -717,7 +734,7 @@ cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
   against that directory instead:
 
   ```bash
-  cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
+  cd {task_dir}/dbg && timeout 90 env LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
     -ex 'break <suspect_function>' \
     -ex 'run {task_dir}/dbg/inputs' \
     -ex 'bt' \
@@ -731,7 +748,7 @@ cd {task_dir}/dbg && LD_LIBRARY_PATH={task_dir}/dbg/lib gdb -q -batch \
   Run it through that loader with gdb's exec-wrapper:
 
   ```bash
-  cd {task_dir}/dbg && gdb -q -batch \
+  cd {task_dir}/dbg && timeout 90 gdb -q -batch \
     -ex 'set exec-wrapper ./lib32/ld-*.so --library-path ./lib32' \
     -ex 'break <suspect_function>' -ex 'run {task_dir}/dbg/poc' -ex 'bt' \
     ./<fuzzer>
