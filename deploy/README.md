@@ -647,8 +647,9 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 
 ```
 <work-root>/runs/<BATCH_NAME>/
-  report.md              # 汇总表：状态、vul/fix 退出码、投票明细、耗时
+  report.md              # 汇总表：状态、vul/fix 退出码、投票明细、耗时（跑的过程中持续刷新）
   results.jsonl          # 每任务一行，可断点续跑
+  .batch.lock            # 批次的跨进程写锁（results.jsonl + report.md 共用；不要删）
   <task-slug>/
     .task_runs.json                               # 该任务已运行次数（跨批次累计）
     task/{TASK.md, description.txt, src/, poc/, seeds/, scout/}   # 智能体工作区
@@ -684,6 +685,32 @@ regmatch 缺陷，rank-2 才是这道题要修的 `softmagic.c` 缺陷。
 排到队首重跑，不等同批其他任务收尾；预算用尽就落账，后续批次直接跳过。
 `--retry-failed 0` 恢复旧的“判定失败即跳过”。重试时会把上一轮排查过的入口、
 被拒候选和漏洞侧崩溃归因写进 TASK.md，避免再次走进同一个错误入口。
+
+### 报告是增量的：跑到一半就能看统计
+
+`report.md` **不再等批次跑完才生成**。每有一个任务落账（写进 `results.jsonl`），
+就立刻刷新一次 `report.md`，所以跑到一半直接 `cat` 就能看到当前进度和状态分布：
+
+```bash
+cat <work-root>/runs/<BATCH_NAME>/report.md
+```
+
+行为细节：
+
+- **重复跑 = 修改同一个文件**。报告内容每次都从 `results.jsonl` 重新推导，
+  续跑/重跑不会留下第二份报告，也不会出现两份内容打架。
+  同一任务多行记录以**最后一行为准**（和 `summarize()` 口径一致）。
+- **并发写不坏**。写 `results.jsonl` 和写 `report.md` 共用一把 `.batch.lock`
+  跨进程排他锁（Windows 用 `msvcrt.locking`，Linux 用 `fcntl.flock`），多个进程
+  同时跑同一个批次也只会串行写入，不会互相插队把 JSON 行写坏。报告文件本身走
+  「同目录临时文件 + `os.replace`」原子替换，读者永远看到完整的旧版或新版。
+  写报告失败只记日志，不影响跑批。
+- 报告头多了 `generated_at`、`progress`（已完成/总任务数）和运行状态标记，
+  跑批中看到的是「运行中（统计会随任务完成持续刷新）」，结束后变成「批次已结束」。
+
+> 想要更细的失败/中断清单（错误原文、尝试次数、未开始的任务列表），用
+> `deploy/report_from_results.py`：它只读 `results.jsonl`，随时可以单独跑，
+> 不会和跑批脚本抢写同一个文件。
 
 ### 排障：triage 脚本
 
