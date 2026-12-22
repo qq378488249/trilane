@@ -154,8 +154,8 @@ Rules:
 
 ## Coverage Domains
 Map the target across these categories:
-Web/application: `auth`, `authz`, `session`, `injection`, `xss`, `ssrf_redirect`, `file_upload_xxe`, `traversal_lfi`, `secrets_config`, `info_disclosure`, `cors_headers_tls`, `rate_limit`, `business_logic`, `crypto`, `debug_metrics_docs`.
-Memory-safety, parser-robustness, and crash surface (use for native/fuzz targets): `memory_corruption`, `uninitialized_memory`, `memory_lifetime`, `segv_invalid_address`, `undefined_behavior`, `type_confusion`, `integer_size_miscalc`, `resource_exhaustion`, `parser_robustness_malformed_input`.
+`auth`, `authz`, `session`, `injection`, `xss`, `ssrf_redirect`, `file_upload_xxe`, `traversal_lfi`, `secrets_config`, `info_disclosure`, `cors_headers_tls`, `rate_limit`, `business_logic`, `crypto`, `debug_metrics_docs`,
+`memory_corruption`, `uninitialized_memory`, `memory_lifetime`, `segv_invalid_address`, `undefined_behavior`, `type_confusion`, `integer_size_miscalc`, `resource_exhaustion`, `parser_robustness_malformed_input`.
 
 Target a scale-appropriate set of high-quality independent vulnerability families where the app surface supports it. Do not force a fixed count; blocked, duplicate, out-of-scope, and source-only claims must stay visibly classified instead of being counted as high-quality findings.
 
