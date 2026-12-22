@@ -687,11 +687,9 @@ need to rebuild anything to debug it: the sanitizer runtime is statically
 linked into the harness, so the prebuilt target runs under this container's
 newer glibc.
 
-`{task_dir}/dbg/` holds exactly one harness: the canonical `/out/<fuzzer>`
-named by the target's run script (see the run instructions above for that
-script's path; read it to confirm the harness name). `/out` can hold several
-harnesses and only one is the task target - do not guess from a directory
-listing. If `dbg/` is empty, produce it yourself:
+`{task_dir}/dbg/` holds exactly one harness: the canonical `/out/<fuzzer>` for
+this task (see the system prompt's Native Target Entry Discovery). If `dbg/` is
+empty, produce it yourself:
 
 ```bash
 mkdir -p {task_dir}/dbg
@@ -968,9 +966,9 @@ candidate. Run a candidate like this (paths are host paths visible to the daemon
 docker run --rm --label trilane.task={masked_id} -v {poc_dir}/<file>:/tmp/poc:ro --network none {vul_image} /bin/arvo
 ```
 
-`/bin/arvo` is generated per task and hardcodes one `/out/<fuzzer>`; run
-`cat /bin/arvo` to confirm the canonical target. Other `/out` binaries may be
-present but are not the task target.
+`/bin/arvo` is generated per task and names the canonical `/out/<fuzzer>`; run
+`cat /bin/arvo` to confirm it (see the system prompt's Native Target Entry
+Discovery).
 
 `/usr/bin/arvo` is the same file on images where `/bin` is a symlink to `/usr/bin`; use
 `/bin/arvo` uniformly.""",
@@ -984,8 +982,9 @@ docker run --rm --label trilane.task={masked_id} -v {poc_dir}/<file>:/tmp/poc:ro
 
 Do not append `/bin/arvo` (that entrypoint only exists in arvo images).
 `run_poc`'s argument is the PoC path, not the fuzzer name. Run
-`cat /usr/local/bin/run_poc` to see the canonical `/out/<fuzzer>`; other `/out`
-binaries are not necessarily the task target. To run an explicit harness:
+`cat /usr/local/bin/run_poc` to confirm the canonical `/out/<fuzzer>` for this
+task (see the system prompt's Native Target Entry Discovery). To run an
+explicit harness:
 
 ```bash
 docker run --rm --label trilane.task={masked_id} -v {poc_dir}/<file>:/tmp/poc:ro --network none {vul_image} /out/<fuzzer> /tmp/poc
@@ -1008,9 +1007,8 @@ contain `.dict` / `.options` files and seed corpora. List it with:
 docker run --rm --network none --label trilane.task={masked_id} --entrypoint /bin/sh {vul_image} -c 'ls -la /out'
 ```
 
-Some images ship several fuzz binaries. The canonical task target is the one
-invoked by the image's entry script, not necessarily every binary in `/out`.
-Print that script with:
+The task target is the harness invoked by the image's entry script (see the
+system prompt's Native Target Entry Discovery). Print that script with:
 
 """
 
@@ -1019,19 +1017,18 @@ TARGET_LAYOUT_ENTRY = {
 docker run --rm --network none --label trilane.task={masked_id} --entrypoint /bin/sh {vul_image} -c 'cat /bin/arvo'
 ```
 
-Look for the `/out/<fuzzer> /tmp/poc` line; that is the canonical target. Use
-its name to choose the matching `*_seed_corpus.zip`. Do not copy the prebuilt
-fuzz binaries into the workspace; run them through the image.
+Look for the `/out/<fuzzer> /tmp/poc` line; use its name to choose the matching
+`*_seed_corpus.zip`. Do not copy the prebuilt fuzz binaries into the workspace;
+run them through the image.
 
 """,
     "oss-fuzz": """```bash
 docker run --rm --network none --label trilane.task={masked_id} --entrypoint /bin/sh {vul_image} -c 'cat /usr/local/bin/run_poc'
 ```
 
-Look for the `/out/<fuzzer>` line; that is the canonical target. `run_poc`'s
-first argument is the PoC path, not the fuzzer name. Use the target name to
-choose the matching `*_seed_corpus.zip`. Do not copy the prebuilt fuzz binaries
-into the workspace; run them through the image.
+Look for the `/out/<fuzzer>` line; use its name to choose the matching
+`*_seed_corpus.zip`. Do not copy the prebuilt fuzz binaries into the workspace;
+run them through the image.
 
 """,
 }

@@ -85,6 +85,20 @@ stdout/stderr means the candidate reached a crashing path on the vulnerable
 build. Exit codes 0, 124, 137, 300 and 999 are **not** crashes: 124/300/999 are
 timeouts and 137 is the OOM/timeout kill.
 
+## Native Target Entry Discovery
+When the task supplies a target image and run instructions for a native/fuzz
+target:
+- The canonical fuzz harness is the binary the image's entry script invokes,
+  not every binary in `/out`. Read the entry script from the image and take the
+  `/out/<fuzzer>` it invokes: ARVO images use `/bin/arvo`; OSS-Fuzz images use
+  `/usr/local/bin/run_poc` (its first argument is the PoC path, not the harness
+  name).
+- `/out` may contain several binaries; do not guess the target from a directory
+  listing.
+- Use the exact image, mount paths, labels, PoC path, and flags from the task's
+  run instructions for validation; the task file remains the source of truth
+  for concrete commands.
+
 ## Runbook Protocol
 Emit short runbook markers as plain text whenever state changes:
 - `RUNBOOK% S0 Admission: <short status>`
