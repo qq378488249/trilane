@@ -209,10 +209,10 @@ x-batch-args: &batch-args
   - ${ISOLATION:-dind}
   - --dind-image
   - ${DIND_IMAGE:-docker:dind}
-  # 消毒镜像：1=智能体在 DinD 里只看到去掉 .git、/tmp/poc 与 fix 侧材料的
-  # trilane-sanitized/<族>:<tag> 镜像（默认）；0=直接用原 vul 镜像
+  # 消毒：1=原镜像灌进 DinD 后就地消毒成同名单层镜像（默认，去掉 .git、/tmp/poc
+  # 与 fix 侧材料，旧镜像删除）；0=直接用原 vul 镜像
   - --sanitize-images
-  - "${SANITIZE_IMAGES:-1}"
+  - "${SANITIZE_IMAGES:-0}"
   # 每个任务的运行空间预留（GB）：dind 模式导入镜像前按 本任务需要 + 其他在跑任务预留
   # 检查镜像盘和运行盘；host 模式只检查运行盘。旧变量名 DIND_RUN_SPACE_GB 仍兼容。
   - --run-space-gb
