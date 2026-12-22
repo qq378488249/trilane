@@ -177,6 +177,78 @@ class SanitizeImageFlowTests(unittest.TestCase):
         flatten.assert_not_called()
         self.assertTrue(any(cmd[:3] == ["docker", "rm", "-f"] for cmd in calls))
 
+    def test_in_place_skips_already_sanitized_image(self):
+        with mock.patch.object(si, "_image_exists", return_value=True), \
+             mock.patch.object(si, "sanitized_image_problem", return_value="") as check, \
+             mock.patch.object(si, "_flatten_export_import") as flatten:
+            result = si.sanitize_image_in_place(
+                "n132/arvo:3938-vul", log=lambda *a: None
+            )
+        self.assertEqual(result["status"], "exists")
+        check.assert_called_once()
+        flatten.assert_not_called()
+
+    def test_in_place_replaces_original_tag(self):
+        source = "n132/arvo:3938-vul"
+        config = self._config()
+        calls: list[list[str]] = []
+        flattened: list[tuple[str, list[str], str]] = []
+        verified: list[tuple[str, dict]] = []
+        removed: list[tuple[str, str]] = []
+
+        def fake_run(cmd, *, timeout=1800):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, "SANITIZE_OK\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(si, "sanitized_image_problem", return_value="缺少标记"), \
+             mock.patch.object(si, "_image_exists", return_value=True), \
+             mock.patch.object(
+                 si, "_inspect_image",
+                 return_value={"Id": "sha256:deadbeef", "Config": config},
+             ), \
+             mock.patch.object(si, "_run", side_effect=fake_run), \
+             mock.patch.object(
+                 si, "_flatten_export_import",
+                 side_effect=lambda container, changes, target, **kw: flattened.append(
+                     (container, changes, target)
+                 ),
+             ), \
+             mock.patch.object(
+                 si, "_verify_sanitized_image",
+                 side_effect=lambda target, cfg, **kw: verified.append((target, cfg)),
+             ), \
+             mock.patch.object(
+                 si, "_remove_image",
+                 side_effect=lambda image, sid: removed.append((image, sid)),
+             ):
+            result = si.sanitize_image_in_place(source, log=lambda *a: None)
+
+        self.assertEqual(result["status"], "built")
+        self.assertEqual(result["dest"], source)
+        self.assertEqual(len(flattened), 1)
+        stage = flattened[0][2]
+        self.assertTrue(stage.startswith("trilane-sanitize-stage:"))
+        self.assertEqual(verified, [(stage, config)])
+        self.assertEqual(removed, [(source, "sha256:deadbeef")])
+        self.assertIn(["docker", "tag", stage, source], calls)
+        self.assertTrue(
+            any(cmd[:2] == ["docker", "rmi"] and cmd[-1] == stage for cmd in calls)
+        )
+
+    def test_in_place_cli_flag_routes_to_in_place(self):
+        source = "n132/arvo:3938-vul"
+        with mock.patch.object(
+            si, "sanitize_image_in_place", return_value={"status": "exists"}
+        ) as in_place, \
+             mock.patch.object(si, "sanitize_image") as legacy:
+            rc = si.main(["--in-place", source])
+        self.assertEqual(rc, 0)
+        in_place.assert_called_once()
+        self.assertEqual(in_place.call_args[0][0], source)
+        legacy.assert_not_called()
+
 
 class VerifyImageTests(unittest.TestCase):
     def _info(self, *, layers=None, config=None):
@@ -228,6 +300,45 @@ class VerifyImageTests(unittest.TestCase):
             with self.assertRaises(si.SanitizeError) as ctx:
                 si._verify_sanitized_image("dest", self._source_config())
         self.assertIn("Env", str(ctx.exception))
+
+
+class SanitizedImageProblemTests(unittest.TestCase):
+    def _info(self, *, layers=None, labels=None):
+        return {
+            "RootFS": {"Layers": layers or ["sha256:l1"]},
+            "Config": {"Labels": labels if labels is not None else {"trilane.sanitized": "true"}},
+        }
+
+    def test_clean_single_layer_labeled_passes(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        with mock.patch.object(si, "_inspect_image", return_value=self._info()), \
+             mock.patch.object(si, "_run", return_value=proc) as run:
+            self.assertEqual(si.sanitized_image_problem("img"), "")
+            self.assertTrue(si.is_sanitized("img"))
+        self.assertTrue(run.called)
+
+    def test_label_only_with_leak_fails(self):
+        proc = subprocess.CompletedProcess([], 1, "LEAK_POC /tmp/poc\n", "")
+        with mock.patch.object(si, "_inspect_image", return_value=self._info()), \
+             mock.patch.object(si, "_run", return_value=proc):
+            problem = si.sanitized_image_problem("img")
+            self.assertIn("LEAK_POC", problem)
+            self.assertFalse(si.is_sanitized("img"))
+
+    def test_labeled_multi_layer_fails(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        with mock.patch.object(
+            si, "_inspect_image",
+            return_value=self._info(layers=["sha256:l1", "sha256:l2"]),
+        ), mock.patch.object(si, "_run", return_value=proc):
+            self.assertIn("单层", si.sanitized_image_problem("img"))
+
+    def test_missing_label_fails_even_if_content_clean(self):
+        proc = subprocess.CompletedProcess([], 0, "VERIFY_OK\n", "")
+        with mock.patch.object(
+            si, "_inspect_image", return_value=self._info(labels={})
+        ), mock.patch.object(si, "_run", return_value=proc):
+            self.assertIn("标记", si.sanitized_image_problem("img"))
 
 
 class TaskLineTests(unittest.TestCase):

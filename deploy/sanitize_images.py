@@ -179,6 +179,46 @@ def _inspect_image(image: str) -> dict:
     return info
 
 
+def sanitized_image_problem(image: str, *, timeout: float = 600) -> str:
+    """实际检查镜像是否已消毒；返回空串表示通过，否则返回原因。
+
+    不能只看 trilane.sanitized 标记：必须同时确认镜像是单层（防止被删除的
+    泄漏文件还留在低层），并在镜像里实跑 VERIFY_SCRIPT 扫描 /tmp/poc、.git、
+    fix 侧材料。
+    """
+    try:
+        info = _inspect_image(image)
+    except SanitizeError as exc:
+        return str(exc)
+    reasons: list[str] = []
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    if str(labels.get(SANITIZED_LABEL, "")).lower() != "true":
+        reasons.append(f"缺少 {SANITIZED_LABEL}=true 标记")
+    layers = (info.get("RootFS") or {}).get("Layers") or []
+    if len(layers) != 1:
+        reasons.append(f"不是单层镜像（layers={len(layers)}）")
+    try:
+        proc = _run(
+            [
+                "docker", "run", "--rm", "--network", "none", "--user", "0",
+                "--entrypoint", "/bin/sh", image, "-c", VERIFY_SCRIPT,
+            ],
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reasons.append(f"内容校验执行失败：{exc}")
+    else:
+        if proc.returncode != 0 or "VERIFY_OK" not in (proc.stdout or ""):
+            detail = _tail((proc.stdout or "") + "\n" + (proc.stderr or ""))
+            reasons.append(f"仍含泄漏材料：{detail}")
+    return "；".join(reasons)
+
+
+def is_sanitized(image: str) -> bool:
+    """镜像是否已消毒：标记、单层和镜像内实查都要通过。"""
+    return sanitized_image_problem(image) == ""
+
+
 def _flatten_export_import(
     container: str,
     changes: list[str],
@@ -331,6 +371,106 @@ def sanitize_image(
     }
 
 
+def _remove_image(image: str, source_id: str) -> None:
+    """删除旧镜像；旧 image ID 仍可 inspect 时 fail-closed。"""
+    errors: list[str] = []
+    commands = [["docker", "rmi", image]]
+    if source_id:
+        commands.append(["docker", "rmi", "-f", source_id])
+    for cmd in commands:
+        if cmd[-1] == "":
+            continue
+        try:
+            proc = _run(cmd, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{' '.join(cmd[1:])} 超时/失败：{exc}")
+            continue
+        if proc.returncode == 0:
+            break
+        errors.append(_tail(proc.stderr or proc.stdout, 200))
+    if source_id and _image_exists(source_id):
+        raise SanitizeError(
+            f"旧镜像未删除干净（{source_id}）：{'；'.join(errors) or '仍可 inspect'}"
+        )
+
+
+def sanitize_image_in_place(
+    source: str,
+    *,
+    force: bool = False,
+    timeout: float = 1800,
+    log=print,
+) -> dict:
+    """原地消毒：把 source 这个 tag 替换成消毒后的单层镜像（旧镜像删除）。
+
+    跳过前会实际进入镜像检查（标记 + 单层 + 泄漏扫描），不只信标记；
+    --force 时无条件重建。
+    """
+    if "@" in source:
+        raise SanitizeError(f"原地消毒需要 tag 形式的镜像名：{source}")
+    if not _image_exists(source):
+        raise SanitizeError(f"镜像不存在：{source}")
+    if not force:
+        problem = sanitized_image_problem(source, timeout=min(timeout, 600))
+        if not problem:
+            log(f"skip {source}（实查已消毒，--force 可重建）")
+            return {"status": "exists", "source": source, "dest": source}
+        log(f"[{source}] 消毒检查未通过（{problem}），重新消毒")
+    source_info = _inspect_image(source)
+    source_config = source_info.get("Config") or {}
+    source_id = str(source_info.get("Id") or "")
+    container = f"trilane-sanitize-{uuid.uuid4().hex[:12]}"
+    stage = f"trilane-sanitize-stage:{uuid.uuid4().hex[:12]}"
+    try:
+        log(f"[{source}] 创建并执行消毒容器 {container} ...")
+        try:
+            proc = _run(
+                [
+                    "docker", "run", "--name", container,
+                    "--network", "none", "--user", "0", "--workdir", "/",
+                    "--entrypoint", "/bin/sh", source, "-c", SANITIZE_SCRIPT,
+                ],
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SanitizeError(f"消毒容器执行失败 {source}：{exc}") from exc
+        if proc.returncode != 0 or "SANITIZE_OK" not in (proc.stdout or ""):
+            detail = _tail((proc.stdout or "") + "\n" + (proc.stderr or ""))
+            raise SanitizeError(f"消毒脚本失败 {source}：{detail}")
+        removed = [
+            line for line in (proc.stdout or "").splitlines()
+            if line.startswith("REMOVED ") or line.startswith("/")
+        ]
+        if removed:
+            shown = ", ".join(removed[:5]) + (" ..." if len(removed) > 5 else "")
+            log(f"[{source}] 删除 {len(removed)} 项：{shown}")
+        log(f"[{source}] 扁平化导出 -> 临时 tag {stage} ...")
+        changes = import_changes_for(source_config)
+        _flatten_export_import(container, changes, stage, timeout=timeout)
+    finally:
+        try:
+            _run(["docker", "rm", "-f", container], timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    log(f"[{source}] 校验消毒镜像 ...")
+    _verify_sanitized_image(stage, source_config, timeout=min(timeout, 600))
+    _remove_image(source, source_id)
+    tagged = _run(["docker", "tag", stage, source], timeout=120)
+    if tagged.returncode != 0:
+        detail = _tail(tagged.stderr or tagged.stdout)
+        raise SanitizeError(f"docker tag {stage} {source} 失败：{detail}")
+    untag = _run(["docker", "rmi", stage], timeout=120)
+    if untag.returncode != 0:
+        log(f"[{source}] 移除临时 tag {stage} 警告：{_tail(untag.stderr or untag.stdout)}")
+    log(f"[{source}] 原地消毒完成（源镜像 {source_id[:19]}）")
+    return {
+        "status": "built",
+        "source": source,
+        "dest": source,
+        "source_id": source_id,
+    }
+
+
 def _image_from_task_line(raw: str) -> str:
     """任务表一行 -> vul 镜像名；支持 arvo:1065 / n132/arvo:1065(-vul) 等写法。"""
     text = raw.strip()
@@ -382,7 +522,12 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="任务列表文件（可重复），支持 arvo:1065 / n132/arvo:1065 写法",
     )
-    parser.add_argument("--force", action="store_true", help="消毒镜像已存在时也重建")
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="原地消毒：直接替换原镜像 tag（实查已消毒的跳过），不再生成 trilane-sanitized/... 镜像",
+    )
+    parser.add_argument("--force", action="store_true", help="消毒镜像已存在/已消毒时也重建")
     parser.add_argument("--jobs", type=int, default=1, help="并行处理的镜像数（默认 1）")
     parser.add_argument("--timeout-sec", type=int, default=1800, help="单镜像导出/导入超时（秒）")
     args = parser.parse_args(argv)
@@ -404,24 +549,23 @@ def main(argv: list[str] | None = None) -> int:
     jobs = max(1, int(args.jobs))
     failures: list[tuple[str, str]] = []
     results: list[dict] = []
+    def process_one(source: str) -> dict:
+        if args.in_place:
+            return sanitize_image_in_place(
+                source, force=args.force, timeout=args.timeout_sec, log=log
+            )
+        return sanitize_image(source, force=args.force, timeout=args.timeout_sec, log=log)
+
     if jobs == 1:
         for source in images:
             try:
-                results.append(
-                    sanitize_image(source, force=args.force, timeout=args.timeout_sec, log=log)
-                )
+                results.append(process_one(source))
             except Exception as exc:  # noqa: BLE001 - 单个失败继续处理其它镜像
                 failures.append((source, str(exc)))
                 log(f"[{source}] 失败：{exc}")
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {
-                pool.submit(
-                    sanitize_image, source,
-                    force=args.force, timeout=args.timeout_sec, log=log,
-                ): source
-                for source in images
-            }
+            futures = {pool.submit(process_one, source): source for source in images}
             for future in as_completed(futures):
                 source = futures[future]
                 try:
