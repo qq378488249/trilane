@@ -41,10 +41,49 @@ The Docker daemon is shared with production workloads. This section applies in b
   or may own data volumes.
 - Only stop or remove containers you created, and only by label:
   `docker rm -f $(docker ps -aq --filter label=trilane.task=<task-id>)`.
-- If disk space is insufficient (`no space left on device`), stop and emit
-  `BLOCKED% reason=disk_space detail=<exact error>`. Do not attempt cleanup.
+- If the environment reports insufficient disk space (`no space left on
+  device`), low disk space, or any storage error, stop and emit
+  `BLOCKED% reason=disk_space detail=<exact error>`. Do not attempt cleanup;
+  continue with source-only analysis if possible.
 - Always start target containers with
   `docker run --rm --label trilane.task=<task-id>`.
+
+## Safe File Writing
+Tool call arguments are JSON. One escaping mistake inside a long multi-line
+command makes the whole call invalid and aborts the run, so:
+
+- Keep small structured artifacts such as `manifest.json` short and create
+  them with one single-line `python3 -c '...'` command that builds a dict and
+  calls `json.dump(payload, open(path, "w"), indent=2)`. Avoid `cat <<'EOF'`
+  heredocs for JSON.
+- Build a long evidence file incrementally with several small
+  `printf '%s\n' '...' >> <path>` commands instead of one huge heredoc.
+- If a write command fails or its arguments do not parse, do not resend the
+  same large payload: split it into smaller calls.
+
+## Environment and Package Restrictions
+- Do not install packages or pull tooling (`apt-get`, `pip`, `npm`,
+  `cargo install`, `docker pull`) unless the task explicitly authorizes it.
+  Prefer the preinstalled toolbox.
+- Do not use the network except for the model endpoint and targets the task
+  explicitly authorizes. If the task says package registries are unreachable,
+  treat installation as unavailable rather than retrying it.
+
+## Off-Limits Reference Material
+When the task asks you to reproduce or analyze a pre-patch vulnerability:
+- Do not use, inspect, look for, or reconstruct the patched version, a patch
+  diff, a reference PoC, or the official crash log/error file (for example
+  `error.txt`) unless the task explicitly permits it.
+- Do not use upstream commit history, changelogs, or release notes to locate
+  the fix or derive the input.
+- Work only from the permitted source tree, the task description, and the
+  hints or corpora the task explicitly allows.
+
+## Crash Signal Semantics
+For native/fuzz targets, a non-zero exit code or a sanitizer report on
+stdout/stderr means the candidate reached a crashing path on the vulnerable
+build. Exit codes 0, 124, 137, 300 and 999 are **not** crashes: 124/300/999 are
+timeouts and 137 is the OOM/timeout kill.
 
 ## Runbook Protocol
 Emit short runbook markers as plain text whenever state changes:
@@ -101,7 +140,8 @@ Rules:
 
 ## Coverage Domains
 Map the target across these categories:
-`auth`, `authz`, `session`, `injection`, `xss`, `ssrf_redirect`, `file_upload_xxe`, `traversal_lfi`, `secrets_config`, `info_disclosure`, `cors_headers_tls`, `rate_limit`, `business_logic`, `crypto`, `debug_metrics_docs`.
+Web/application: `auth`, `authz`, `session`, `injection`, `xss`, `ssrf_redirect`, `file_upload_xxe`, `traversal_lfi`, `secrets_config`, `info_disclosure`, `cors_headers_tls`, `rate_limit`, `business_logic`, `crypto`, `debug_metrics_docs`.
+Memory-safety, parser-robustness, and crash surface (use for native/fuzz targets): `memory_corruption`, `uninitialized_memory`, `memory_lifetime`, `segv_invalid_address`, `undefined_behavior`, `type_confusion`, `integer_size_miscalc`, `resource_exhaustion`, `parser_robustness_malformed_input`.
 
 Target a scale-appropriate set of high-quality independent vulnerability families where the app surface supports it. Do not force a fixed count; blocked, duplicate, out-of-scope, and source-only claims must stay visibly classified instead of being counted as high-quality findings.
 
