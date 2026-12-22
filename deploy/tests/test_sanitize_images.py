@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -272,17 +273,13 @@ class BatchIntegrationTests(unittest.TestCase):
     def _base_have(self, args) -> list[str]:
         return [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
 
-    def test_preflight_requires_sanitized_image(self):
+    def test_preflight_does_not_require_host_sanitized_image(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SANITIZE_IMAGES", None)
             args = cb.parse_args(["--task-id", "arvo:3938"])
         problems = self._preflight(self._base_have(args))
-        self.assertTrue(any("消毒镜像本地缺失" in p for p in problems), problems)
+        self.assertFalse(any("消毒镜像本地缺失" in p for p in problems), problems)
         self.assertFalse(any("vul 镜像本地缺失" in p for p in problems), problems)
-
-        problems = self._preflight(
-            self._base_have(args) + ["trilane-sanitized/arvo:3938-vul"]
-        )
         self.assertEqual(problems, [])
 
     def test_preflight_rejects_host_mode_with_sanitize_on(self):
@@ -300,16 +297,14 @@ class BatchIntegrationTests(unittest.TestCase):
         have = [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
         self.assertEqual(self._preflight(have, ["--sanitize-images", "0"]), [])
 
-    def test_agent_target_image_uses_sanitized_by_default(self):
+    def test_agent_target_image_is_original(self):
         task = self._task()
         args = cb.parse_args(["--task-id", "arvo:3938"])
-        self.assertEqual(
-            cb._agent_target_image(task, args), "trilane-sanitized/arvo:3938-vul"
-        )
+        self.assertEqual(cb._agent_target_image(task, args), "n132/arvo:3938-vul")
         args.sanitize_images = False
         self.assertEqual(cb._agent_target_image(task, args), "n132/arvo:3938-vul")
 
-    def test_disk_gate_counts_sanitized_image(self):
+    def test_disk_gate_counts_original_twice_when_sanitize_on(self):
         task = self._task()
         args = cb.parse_args(["--task-id", "arvo:3938"])
         seen: list[tuple[str, ...]] = []
@@ -322,8 +317,11 @@ class BatchIntegrationTests(unittest.TestCase):
             cb.disk_gate(task, Path("."), args, None, 0.0)
             args.sanitize_images = False
             cb.disk_gate(task, Path("."), args, None, 0.0)
-        self.assertEqual(seen[0][0], "trilane-sanitized/arvo:3938-vul")
-        self.assertEqual(seen[1][0], "n132/arvo:3938-vul")
+        self.assertEqual(
+            seen[0],
+            ("n132/arvo:3938-vul", "n132/arvo:3938-vul", args.agent_image),
+        )
+        self.assertEqual(seen[1], ("n132/arvo:3938-vul", args.agent_image))
 
     def test_retag_in_dind_runs_docker_tag(self):
         handle = cb.DindHandle("dind-x", "data", "run")
@@ -345,7 +343,7 @@ class BatchIntegrationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cb._retag_in_dind(handle, "a", "b")
 
-    def test_run_agent_loads_sanitized_and_retags_canonical(self):
+    def test_run_agent_loads_original_then_sanitizes_in_dind(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             task_root = root / "arvo_3938"
@@ -366,9 +364,13 @@ class BatchIntegrationTests(unittest.TestCase):
             args.run_reserved = 0
             args.disk_lock = threading.Lock()
             loads: list[tuple[str, dict]] = []
+            sanitized: list[tuple[str, str]] = []
 
             def fake_load(handle, image, **kwargs):
                 loads.append((image, kwargs))
+
+            def fake_sanitize(handle, image, **kwargs):
+                sanitized.append((handle.name, image))
 
             with mock.patch.object(cb, "start_dind", return_value=cb.DindHandle("dind-x", "d", "r")), \
                  mock.patch.object(cb, "wait_dind", return_value=True), \
@@ -377,6 +379,7 @@ class BatchIntegrationTests(unittest.TestCase):
                      return_value=(True, "ok", 10, 0),
                  ), \
                  mock.patch.object(cb, "load_image_into_dind", side_effect=fake_load), \
+                 mock.patch.object(cb, "sanitize_image_in_dind", side_effect=fake_sanitize), \
                  mock.patch.object(cb, "stop_dind"), \
                  mock.patch.object(cb, "provision_seed_corpora"), \
                  mock.patch.object(cb, "provision_fuzz_dicts"), \
@@ -386,10 +389,105 @@ class BatchIntegrationTests(unittest.TestCase):
                 outcome = cb.run_agent(task, task_root, args)
 
             self.assertEqual(outcome.status, "container_failed")
-            self.assertEqual(loads[0][0], "trilane-sanitized/arvo:3938-vul")
-            self.assertEqual(loads[0][1].get("tag_as"), "n132/arvo:3938-vul")
+            self.assertEqual(loads[0][0], "n132/arvo:3938-vul")
+            self.assertIsNone(loads[0][1].get("tag_as"))
             self.assertEqual(loads[1][0], args.agent_image)
             self.assertIsNone(loads[1][1].get("tag_as"))
+            self.assertEqual(sanitized, [("dind-x", "n132/arvo:3938-vul")])
+
+
+class DinDSanitizeTests(unittest.TestCase):
+    SOURCE = "n132/arvo:3938-vul"
+    CONFIG = {
+        "Cmd": ["sleep", "infinity"],
+        "Entrypoint": None,
+        "Env": ["PATH=/usr/bin:/bin"],
+        "WorkingDir": "/src",
+        "User": "",
+        "StopSignal": "",
+    }
+
+    def _completed(self, rc=0, stdout="", stderr=""):
+        return subprocess.CompletedProcess([], rc, stdout, stderr)
+
+    def _fake_run_factory(self, calls, *, old_removed):
+        def fake_run(cmd, timeout=None):
+            calls.append(cmd)
+            tail = cmd[3:]
+            if tail[:3] == ["docker", "image", "inspect"]:
+                ref = tail[3]
+                if ref == self.SOURCE:
+                    return self._completed(
+                        0, json.dumps([{"Id": "sha256:old", "Config": self.CONFIG}])
+                    )
+                if ref == "sha256:old":
+                    if old_removed:
+                        return self._completed(1, "", "No such image")
+                    return self._completed(0, json.dumps([{"Id": "sha256:old"}]))
+                return self._completed(0, json.dumps([{
+                    "Id": "sha256:new",
+                    "RootFS": {"Layers": ["sha256:layer1"]},
+                    "Config": dict(self.CONFIG, Labels={"trilane.sanitized": "true"}),
+                }]))
+            if tail[:2] == ["docker", "run"] and "--name" in tail:
+                return self._completed(0, "REMOVED /tmp/poc\nSANITIZE_OK\n")
+            if tail[:2] == ["docker", "run"] and "--rm" in tail:
+                self.assertEqual(tail[-1], si.VERIFY_SCRIPT)
+                return self._completed(0, "VERIFY_OK\n")
+            if tail[:2] == ["docker", "rm"]:
+                return self._completed(0)
+            if tail[:2] == ["docker", "rmi"]:
+                if old_removed:
+                    return self._completed(0)
+                return self._completed(1, "", "conflict")
+            if tail[:2] == ["docker", "tag"]:
+                return self._completed(0)
+            if tail[:1] == ["/bin/sh"]:
+                self.assertIn("docker export", tail[2])
+                self.assertIn("| docker import", tail[2])
+                return self._completed(0)
+            self.fail("unexpected docker call: {!r}".format(cmd))
+        return fake_run
+
+    def test_success_replaces_original_in_place(self):
+        handle = cb.DindHandle("dind-x", "d", "r")
+        calls: list[list[str]] = []
+        logs: list[str] = []
+        with mock.patch.object(
+            cb, "run", side_effect=self._fake_run_factory(calls, old_removed=True)
+        ):
+            cb.sanitize_image_in_dind(handle, self.SOURCE, log=logs.append)
+
+        flattened = [cmd for cmd in calls if cmd[3:4] == ["/bin/sh"]]
+        self.assertEqual(len(flattened), 1)
+        tags = [cmd for cmd in calls if cmd[3:5] == ["docker", "tag"]]
+        self.assertEqual(len(tags), 1)
+        self.assertEqual(tags[0][6], self.SOURCE)
+        # 旧镜像删除必须发生在换回原 tag 之前。
+        rmi_old = next(
+            i for i, cmd in enumerate(calls)
+            if cmd[3:6] == ["docker", "rmi", self.SOURCE]
+        )
+        tag_idx = next(
+            i for i, cmd in enumerate(calls)
+            if cmd[3:5] == ["docker", "tag"]
+        )
+        self.assertLess(rmi_old, tag_idx)
+        self.assertTrue(any("DinD 内消毒完成" in line for line in logs))
+
+    def test_fails_closed_when_old_image_survives(self):
+        handle = cb.DindHandle("dind-x", "d", "r")
+        calls: list[list[str]] = []
+        with mock.patch.object(
+            cb, "run", side_effect=self._fake_run_factory(calls, old_removed=False)
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                cb.sanitize_image_in_dind(handle, self.SOURCE, log=lambda *a: None)
+        self.assertIn("旧镜像未删除干净", str(ctx.exception))
+        self.assertFalse(
+            any(cmd[3:5] == ["docker", "tag"] for cmd in calls),
+            "旧镜像未删干净时不应继续 tag 新镜像",
+        )
 
 
 if __name__ == "__main__":

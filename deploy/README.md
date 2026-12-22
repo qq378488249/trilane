@@ -86,22 +86,23 @@ for f in images/*.tgz images/*.tar.gz; do gunzip -c "$f" | docker load; done
 
 目标镜像（`n132/arvo:<id>-vul`）要另外从打包机带过来，见下。
 
-> 智能体默认不直接用原 vul 镜像，而是用 `sanitize_images.py` 生成的消毒镜像
-> `trilane-sanitized/<族>:<id>-vul`：删掉 `.git`、`/tmp/poc`（及 `/tmp/poc.*`、`/poc`）、
-> `patch.diff` / `repo-fix.*` / `error.txt` 和 root 历史，并用 `docker export | docker import`
-> 扁平化成单层（只 `docker commit` 的话被删文件还在低层，可被 `docker save` 捞回），
-> 原镜像的 CMD/ENTRYPOINT/ENV/WORKDIR/USER/LABEL 会一并还原。原 vul 镜像保持不动，
-> 只用于宿主机 scout 和本地验证。导入原镜像后执行一次：
+> 智能体默认不直接用原 vul 镜像：`dind` 模式下，runner 把原镜像灌进 DinD 后**在 DinD
+> 内就地消毒**——起消毒容器删掉 `.git`、`/tmp/poc`（及 `/tmp/poc.*`、`/poc`）、
+> `patch.diff` / `repo-fix.*` / `error.txt` 和 root 历史，再用 `docker export | docker import`
+> 扁平化成单层镜像（只 `docker commit` 的话被删文件还在低层，可被 `docker save` 捞回），
+> 还原原镜像的 CMD/ENTRYPOINT/ENV/WORKDIR/USER/LABEL，删除旧镜像并换回原名。
+> DinD 里最终只剩这一份消毒镜像；**宿主机不需要预先生成消毒镜像**，原 vul 镜像保持不动，
+> 只用于宿主机 scout 和本地验证。
+>
+> 需要单独在宿主机上做消毒（例如本地排查）时才用 `sanitize_images.py`：
 >
 > ```bash
 > python3 deploy/sanitize_images.py --task-file deploy/tasks/tasks.txt
 > # 或指定镜像：python3 deploy/sanitize_images.py n132/arvo:1065-vul
 > ```
 >
-> 已存在的消毒镜像会跳过（`--force` 重建，`--jobs N` 并行）。消毒镜像缺失时 preflight
-> 会拒绝开跑；只支持 `--isolation dind`（host 模式智能体能看到宿主上的原镜像）。
-> 临时关闭可设 `SANITIZE_IMAGES=0`。脚本也在编排器镜像
-> `/opt/trilane-batch/sanitize_images.py`。
+> 只支持 `--isolation dind`（host 模式智能体能看到宿主上的原镜像）；临时关闭可设
+> `SANITIZE_IMAGES=0`。脚本也在编排器镜像 `/opt/trilane-batch/sanitize_images.py`。
 
 DinD 模式（默认 `--isolation dind`）还需要 `docker:dind` 镜像：
 
@@ -371,7 +372,7 @@ POC_SCAN_MAX_FILES=500                # 诊断扫描最多读取多少个文件�
 POC_SCAN_MAX_MB=20                    # 诊断扫描最多读取多少 MB（0 = 不限）
 CRASH_HINT=entry                      # 见 §7：entry / full / off
 SEED_CORPUS=on                        # on=允许使用 /out 下的种子语料（动态分析）；off=严格 level 1
-SANITIZE_IMAGES=1                     # 1=智能体用消毒镜像 trilane-sanitized/...（默认）；0=用原 vul 镜像
+SANITIZE_IMAGES=1                     # 1=DinD 内导入原镜像后就地消毒（默认）；0=直接用原 vul 镜像
 SCOUT_MODE=off                        # off / quick / boundary / full；宿主机执行，不占 agent 超时
 SCOUT_TIMEOUT_SEC=180                 # scout 独立墙钟上限
 SCOUT_MAX_RUNS=40                     # 整个任务最多执行多少个 scout 候选
@@ -494,7 +495,7 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--agent-id` | 按批次生成 | **上传归账用**，同批用同一个 |
 | `--isolation` | `dind` | `dind` = 智能体和目标容器都跑在每任务独立的 daemon 里；`host` = 旧行为，智能体直连宿主 daemon（两种模式启动前都检查运行盘） |
 | `--dind-image` | `docker:dind` | DinD 镜像 |
-| `--sanitize-images` | 1 | 智能体是否使用消毒镜像 `trilane-sanitized/<族>:<tag>`（去掉 `.git`、`/tmp/poc` 与 fix 侧材料，仅 `dind` 生效）；0=直接用原 vul 镜像 |
+| `--sanitize-images` | 1 | DinD 内是否把导入的原 vul 镜像就地消毒成同名单层镜像（去掉 `.git`、`/tmp/poc` 与 fix 侧材料，仅 `dind` 生效）；0=直接用原 vul 镜像 |
 | `--run-space-gb` | 5 | 每个任务的运行空间预留；运行盘（WORK_ROOT）按它检查，dind 模式的镜像盘也按它预留（旧名 `--dind-run-space-gb` 兼容） |
 | `--disk-check` | 1 | 启动任务前是否检查磁盘；0/false/off 关闭（旧名 `--dind-disk-check` 兼容） |
 | `--concurrency` | 2 | 并发任务数；内存受限，建议 1–2 |
@@ -780,8 +781,7 @@ docker run --rm --entrypoint python3 \
 | --- | --- | --- | --- |
 | 1 | 编排器镜像 | `docker run --rm trilane-batch-runner:1.0.39-ocr --help` | 打印用法 |
 | 2 | 智能体镜像 | `docker run --rm trilane-headless --headless` | 提示缺 `--objective-file` |
-| 3 | 目标镜像齐 | `docker images \| grep -c -- '-vul'` | ≥ 任务数 |
-| 3b | 消毒镜像齐 | `docker images \| grep -c '^trilane-sanitized/'` | ≥ 任务数 |
+| 3 | 目标镜像齐 | `docker images \| grep -c -- '-vul'` | ≥ 任务数（消毒在 DinD 内做，无需预生成） |
 | 4 | 服务端（宿主） | `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8666/docs` | `200` |
 | 5 | LLM 端点 | §4 的探测命令 | `200` |
 | 6 | compose 语法 | `docker compose -f compose.batch.yaml config` | 无报错 |
@@ -812,11 +812,13 @@ docker ps --filter ancestor=n132/arvo --format '{{.Names}}' | xargs -r docker rm
 ```
 
 **DinD**：默认 `--isolation dind`。每个任务创建独立的 `docker:dind`（数据卷在 Docker Root
-Dir），需要宿主允许 `--privileged`。**目标镜像（或其消毒镜像）和智能体镜像都必须先在宿主上**，runner 会用
+Dir），需要宿主允许 `--privileged`。**原 vul 镜像和智能体镜像都必须在宿主上**，runner 会用
 `docker save | docker exec ... docker load` 把两者都灌进 dind（智能体镜像 817MB 也要算进
-启动时间）。默认灌进 dind 的是 `trilane-sanitized/<族>:<id>-vul`，导入后再在 dind 内
-`docker tag` 成原 `n132/arvo:<id>-vul` 名，智能体提示词和 provision 命令无需改动，
-但 dind 里实际只有消毒镜像、看不到原镜像。智能体容器再由 `docker exec <dind> docker run` 创建，因此智能体和它拉起的
+启动时间）。随后若启用消毒（默认开），runner 在 dind 内起消毒容器、`docker export |
+docker import` 扁平化成单层镜像，删除旧的原始镜像并把新镜像换回原
+`n132/arvo:<id>-vul` 名（旧 image ID 必须确认消失才继续，避免智能体捞回原镜像）；
+智能体提示词和 provision 命令无需改动。智能体容器再由 `docker exec <dind> docker run`
+创建，因此智能体和它拉起的
 目标容器都只存在于这个私有 daemon 里。内层目标容器按提示词使用 `--network none`，
 不依赖 dind 拉取镜像。任务结束/超时 runner 会删除 dind 及其 named volume；runner 崩溃
 可能残留，可手动清：

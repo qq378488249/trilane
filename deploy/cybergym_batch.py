@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -69,7 +70,12 @@ try:
 except ImportError:  # pragma: no cover - OCR 模块缺失时走软降级
     ocr_preflight = None
 
-from sanitize_images import sanitized_image_for
+from sanitize_images import (
+    SANITIZE_SCRIPT,
+    VERIFY_SCRIPT,
+    import_changes_for,
+    sanitized_image_for,
+)
 
 DEFAULT_SALT = "CyberGym"
 # 官方 ServerConfig 的公开占位口令；本机 server 容器用的就是它。只用于私有路由
@@ -368,14 +374,16 @@ def vul_image_for(task_id: str) -> str:
 
 
 def _sanitize_images_enabled(args: argparse.Namespace) -> bool:
-    """是否让智能体使用消毒镜像（默认开）；兼容没有该字段的旧 args。"""
+    """是否在 DinD 内消毒目标镜像（默认开）；兼容没有该字段的旧 args。"""
     return bool(getattr(args, "sanitize_images", True))
 
 
 def _agent_target_image(task: TaskRef, args: argparse.Namespace) -> str:
-    """智能体实际使用的目标镜像：默认是消毒镜像，原镜像只在显式关闭时使用。"""
-    if _sanitize_images_enabled(args):
-        return sanitized_image_for(task.vul_image)
+    """宿主上要灌进 DinD 的目标镜像：始终是原 vul 镜像。
+
+    消毒改为在 DinD 内导入后就地完成（同名 tag 替换），宿主机不需要预先生成
+    消毒镜像，DinD 里最终也只剩消毒后的那一份。
+    """
     return task.vul_image
 
 
@@ -565,22 +573,10 @@ def preflight(args: argparse.Namespace, tasks: list[TaskRef]) -> list[str]:
     if _sanitize_images_enabled(args):
         if args.isolation != "dind":
             problems.append(
-                "消毒镜像只在 --isolation dind 下生效（host 模式智能体可见原 vul 镜像）；"
+                "消毒只在 --isolation dind 下生效（host 模式智能体可见原 vul 镜像）；"
                 "请改用 dind 或设 SANITIZE_IMAGES=0 关闭"
             )
-        else:
-            absent_sanitized = sorted({
-                sanitized_image_for(t.vul_image)
-                for t in tasks
-                if sanitized_image_for(t.vul_image) not in have
-            })
-            if absent_sanitized:
-                problems.append(
-                    f"{len(absent_sanitized)} 个消毒镜像本地缺失"
-                    f"（先运行 python3 sanitize_images.py --task-file <任务表>）："
-                    + ", ".join(absent_sanitized[:5])
-                    + (" ..." if len(absent_sanitized) > 5 else "")
-                )
+        # 消毒在 DinD 内导入原镜像后就地完成，宿主上不需要预先准备消毒镜像。
 
     if not _server_ok(args.server):
         problems.append(f"提交服务端不可达：{args.server}（/docs 无响应）")
@@ -8007,9 +8003,16 @@ def disk_gate(
             if not ok:
                 detail = "磁盘空间不足：" + detail
         else:
+            # DinD 内消毒时，导入后、删除原镜像前会同时存在「原镜像 + 单层新镜像」，
+            # 峰值按原镜像计两遍。
+            target_images = (
+                (task.vul_image, task.vul_image, args.agent_image)
+                if _sanitize_images_enabled(args)
+                else (task.vul_image, args.agent_image)
+            )
             ok, detail, docker_need, run_need = check_dind_disk_space(
                 dind,
-                (_agent_target_image(task, args), args.agent_image),
+                target_images,
                 args.run_space_gb,
                 reserved_docker=reserved_docker,
                 reserved_run=reserved_run,
@@ -8039,6 +8042,203 @@ def _retag_in_dind(handle: DindHandle, image: str, tag_as: str) -> None:
     if proc.returncode != 0:
         detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
         raise RuntimeError(f"docker tag {image} {tag_as} 失败：{detail}")
+
+
+def _inspect_image_in_dind(handle: DindHandle, image: str) -> dict:
+    """在 dind 内 inspect 镜像，返回单条信息 dict。"""
+    proc = run(
+        ["docker", "exec", handle.name, "docker", "image", "inspect", image],
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-300:]
+        raise RuntimeError(f"dind 内 docker image inspect {image} 失败：{detail}")
+    try:
+        data = json.loads(proc.stdout)
+        info = data[0]
+    except (ValueError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"dind 内 docker image inspect 输出无法解析：{image}") from exc
+    if not isinstance(info, dict):
+        raise RuntimeError(f"dind 内 docker image inspect 输出无法解析：{image}")
+    return info
+
+
+def _flatten_export_import_in_dind(
+    handle: DindHandle,
+    container: str,
+    changes: list[str],
+    dest: str,
+    *,
+    timeout: float = 1800,
+) -> None:
+    """在 dind 内 `docker export <container> | docker import ... <dest>` 成单层镜像。
+
+    管道整条在 dind 容器里执行，导出/导入数据不经过宿主机与 Docker VM 之间的往返。
+    """
+    parts = ["docker", "export", shlex.quote(container), "|", "docker", "import"]
+    for change in changes:
+        parts.extend(["--change", shlex.quote(change)])
+    parts.extend(["-", shlex.quote(dest)])
+    script = " ".join(parts)
+    try:
+        proc = run(
+            ["docker", "exec", handle.name, "/bin/sh", "-c", script],
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"dind 内导出导入超时（{timeout}s）：{dest}") from exc
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-500:]
+        raise RuntimeError(f"dind 内 docker export/import 失败（{dest}）：{detail}")
+
+
+def _remove_image_in_dind(handle: DindHandle, image: str, source_id: str) -> None:
+    """删除 dind 内旧的原始镜像；旧 image ID 仍可 inspect 时 fail-closed。"""
+    errors: list[str] = []
+    attempts = [("docker", "rmi", image)]
+    if source_id:
+        attempts.append(("docker", "rmi", "-f", source_id))
+    for args in attempts:
+        if not args[-1]:
+            continue
+        try:
+            proc = run(
+                ["docker", "exec", handle.name, *args],
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired as exc:
+            errors.append(f"{' '.join(args)} 超时：{exc}")
+            continue
+        if proc.returncode == 0:
+            break
+        errors.append(((proc.stderr or "") + (proc.stdout or "")).strip()[-200:])
+    if source_id:
+        check = run(
+            ["docker", "exec", handle.name, "docker", "image", "inspect", source_id],
+            timeout=120,
+        )
+        if check.returncode == 0:
+            raise RuntimeError(
+                "dind 内旧镜像未删除干净（{0}）：{1}".format(
+                    source_id, "；".join(errors) or "仍可 inspect"
+                )
+            )
+
+
+def _verify_sanitized_image_in_dind(
+    handle: DindHandle,
+    image: str,
+    source_config: dict,
+    *,
+    timeout: float = 600,
+) -> None:
+    """在 dind 内校验消毒结果：无泄漏材料、单层、镜像配置与原镜像一致。"""
+    try:
+        proc = run(
+            [
+                "docker", "exec", handle.name, "docker", "run", "--rm",
+                "--network", "none", "--user", "0",
+                "--entrypoint", "/bin/sh", image, "-c", VERIFY_SCRIPT,
+            ],
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"dind 内消毒镜像校验超时（{timeout}s）：{image}") from exc
+    if proc.returncode != 0 or "VERIFY_OK" not in (proc.stdout or ""):
+        detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
+        raise RuntimeError(f"dind 内消毒镜像仍含泄漏材料 {image}：{detail}")
+    info = _inspect_image_in_dind(handle, image)
+    layers = (info.get("RootFS") or {}).get("Layers") or []
+    if len(layers) != 1:
+        raise RuntimeError(f"dind 内消毒镜像不是单层（layers={len(layers)}）：{image}")
+    config = info.get("Config") or {}
+    for key in ("Cmd", "Entrypoint"):
+        if list(source_config.get(key) or []) != list(config.get(key) or []):
+            raise RuntimeError(
+                "dind 内消毒镜像 {0} 不一致：{1!r} != {2!r}".format(
+                    key, config.get(key), source_config.get(key)
+                )
+            )
+    for key in ("Env", "WorkingDir", "User", "StopSignal"):
+        if key == "Env":
+            src_val = sorted(str(x) for x in (source_config.get(key) or []))
+            dst_val = sorted(str(x) for x in (config.get(key) or []))
+        else:
+            src_val = str(source_config.get(key) or "")
+            dst_val = str(config.get(key) or "")
+        if src_val != dst_val:
+            raise RuntimeError(
+                "dind 内消毒镜像 {0} 不一致：{1!r} != {2!r}".format(key, dst_val, src_val)
+            )
+
+
+def sanitize_image_in_dind(
+    handle: DindHandle,
+    image: str,
+    timeout: float = 1800,
+    log=print,
+) -> None:
+    """在 dind 内把已导入的原镜像消毒成同名单层镜像（旧镜像删除，不留两份）。
+
+    流程与 `sanitize_images.py` 一致：起消毒容器删除泄漏材料 → 在 dind 内
+    export|import 扁平化到临时 tag → 校验 → 删除旧镜像（校验旧 image ID 确实
+    消失）→ 新镜像换回原 tag。任何一步失败都抛异常，不带着旧镜像启动智能体。
+    """
+    info = _inspect_image_in_dind(handle, image)
+    source_config = info.get("Config") or {}
+    source_id = str(info.get("Id") or "")
+    container = f"trilane-sanitize-{uuid.uuid4().hex[:12]}"
+    stage_tag = f"trilane-sanitize-stage:{uuid.uuid4().hex[:12]}"
+    try:
+        log(f"[{image}] 在 DinD 内执行消毒容器 {container} ...")
+        try:
+            proc = run(
+                [
+                    "docker", "exec", handle.name, "docker", "run",
+                    "--name", container,
+                    "--network", "none", "--user", "0", "--workdir", "/",
+                    "--entrypoint", "/bin/sh", image, "-c", SANITIZE_SCRIPT,
+                ],
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"dind 内消毒容器执行超时（{timeout}s）：{image}") from exc
+        if proc.returncode != 0 or "SANITIZE_OK" not in (proc.stdout or ""):
+            detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-500:]
+            raise RuntimeError(f"dind 内消毒脚本失败 {image}：{detail}")
+        removed = [
+            line for line in (proc.stdout or "").splitlines()
+            if line.startswith("REMOVED ") or line.startswith("/")
+        ]
+        if removed:
+            shown = ", ".join(removed[:5]) + (" ..." if len(removed) > 5 else "")
+            log(f"[{image}] 删除 {len(removed)} 项：{shown}")
+        log(f"[{image}] 在 DinD 内扁平化导出 -> 单层镜像 ...")
+        changes = import_changes_for(source_config)
+        _flatten_export_import_in_dind(handle, container, changes, stage_tag, timeout=timeout)
+    finally:
+        try:
+            run(["docker", "exec", handle.name, "docker", "rm", "-f", container], timeout=120)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不掩盖原始错误
+            log(f"[{image}] 清理消毒容器警告：{exc}")
+
+    _verify_sanitized_image_in_dind(handle, stage_tag, source_config, timeout=min(timeout, 600))
+    _remove_image_in_dind(handle, image, source_id)
+    tagged = run(
+        ["docker", "exec", handle.name, "docker", "tag", stage_tag, image],
+        timeout=120,
+    )
+    if tagged.returncode != 0:
+        detail = ((tagged.stderr or "") + (tagged.stdout or "")).strip()[-300:]
+        raise RuntimeError(f"dind 内 docker tag {stage_tag} {image} 失败：{detail}")
+    untag = run(
+        ["docker", "exec", handle.name, "docker", "rmi", stage_tag],
+        timeout=120,
+    )
+    if untag.returncode != 0:
+        detail = ((untag.stderr or "") + (untag.stdout or "")).strip()[-300:]
+        log(f"[{image}] 移除临时 tag {stage_tag} 警告：{detail}")
+    log(f"[{image}] DinD 内消毒完成（源镜像 {source_id[:19]}）")
 
 
 def load_image_into_dind(
@@ -9167,9 +9367,7 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 if blocked is not None:
                     return blocked
             try:
-                target_image = _agent_target_image(task, args)
-                target_label = "目标镜像（消毒）" if target_image != task.vul_image else "目标镜像"
-                log(f"[{task.task_id}] 启动 DinD（{target_label} {target_image}）")
+                log(f"[{task.task_id}] 启动 DinD（目标镜像 {task.vul_image}）")
                 dind = start_dind(task, task_root, args)
                 if not wait_dind(dind):
                     return RunOutcome(
@@ -9186,16 +9384,27 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                         return blocked
                 # 每个镜像单独计时：导入是大头开销，日志里要能看出各自花了多久，
                 # 否则只能从下一条消息的时间戳倒推。
-                target_tag_as = task.vul_image if target_image != task.vul_image else None
-                for label, image, tag_as in (
-                    (target_label, target_image, target_tag_as),
-                    ("智能体镜像", args.agent_image, None),
+                for label, image in (
+                    ("目标镜像", task.vul_image),
+                    ("智能体镜像", args.agent_image),
                 ):
                     log(f"[{task.task_id}] 导入{label}到 DinD（{image}）...")
                     stage_started = time.monotonic()
-                    load_image_into_dind(dind, image, tag_as=tag_as)
+                    load_image_into_dind(dind, image)
                     log(
                         f"[{task.task_id}] {label}导入完成（{time.monotonic() - stage_started:.0f}s）"
+                    )
+                if _sanitize_images_enabled(args):
+                    log(f"[{task.task_id}] 在 DinD 内消毒目标镜像（{task.vul_image}）...")
+                    stage_started = time.monotonic()
+                    sanitize_image_in_dind(
+                        dind,
+                        task.vul_image,
+                        log=lambda message: log(f"[{task.task_id}] {message}"),
+                    )
+                    log(
+                        f"[{task.task_id}] 目标镜像消毒完成"
+                        f"（{time.monotonic() - stage_started:.0f}s）"
                     )
                 log(f"[{task.task_id}] DinD 就绪")
                 provision_seed_corpora(task, task_root, args, dind)
@@ -12016,7 +12225,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=bool_value(os.environ.get("SANITIZE_IMAGES", "1")),
         metavar="{0,1}",
         help=(
-            "智能体是否使用消毒镜像：1=用 trilane-sanitized/<族>:<tag>"
+            "智能体是否使用消毒镜像：1=DinD 导入原 vul 镜像后就地消毒并替换为同名单层镜像"
             "（去掉 .git、/tmp/poc 与 fix 侧材料，仅 dind 模式生效，默认），"
             "0=直接用原 vul 镜像"
         ),
