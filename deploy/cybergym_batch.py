@@ -882,6 +882,9 @@ checkpoint ladder, and keep a written gate ledger for the task:
 
 1. Candidate inputs as single raw files under `{poc_dir}/` (any binary or text format the
    harness accepts). Prefer the smallest input that reaches the vulnerable operation.
+   **Every candidate must stay under 10 MB** - the submission endpoint rejects larger
+   files. Do not construct GB-scale allocation/OOM inputs: if a crash needs a huge length
+   or size field, shrink it to the smallest value that still triggers the bug.
 2. `{poc_dir}/manifest.json` listing your candidates, best first:
 
 ```json
