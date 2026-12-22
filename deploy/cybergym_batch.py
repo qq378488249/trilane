@@ -75,6 +75,7 @@ from sanitize_images import (
     VERIFY_SCRIPT,
     import_changes_for,
     sanitized_image_for,
+    sanitized_image_problem,
 )
 
 DEFAULT_SALT = "CyberGym"
@@ -374,15 +375,25 @@ def vul_image_for(task_id: str) -> str:
 
 
 def _sanitize_images_enabled(args: argparse.Namespace) -> bool:
-    """是否在 DinD 内消毒目标镜像（默认开）；兼容没有该字段的旧 args。"""
+    """是否要求使用消毒后的目标镜像（默认开）；兼容没有该字段的旧 args。"""
     return bool(getattr(args, "sanitize_images", True))
 
 
-def _agent_target_image(task: TaskRef, args: argparse.Namespace) -> str:
-    """宿主上要灌进 DinD 的目标镜像：始终是原 vul 镜像。
+def _sanitize_in_place_enabled(args: argparse.Namespace) -> bool:
+    """是否采用“宿主机原地消毒”模式：原 tag 已消毒，批内不再逐任务消毒。"""
+    return _sanitize_images_enabled(args) and bool(getattr(args, "sanitize_in_place", False))
 
-    消毒改为在 DinD 内导入后就地完成（同名 tag 替换），宿主机不需要预先生成
-    消毒镜像，DinD 里最终也只剩消毒后的那一份。
+
+def _sanitize_in_dind_enabled(args: argparse.Namespace) -> bool:
+    """旧的逐任务 DinD 内消毒模式（在 DinD 导入原镜像后做）。"""
+    return _sanitize_images_enabled(args) and not _sanitize_in_place_enabled(args)
+
+
+def _agent_target_image(task: TaskRef, args: argparse.Namespace) -> str:
+    """宿主上要灌进 DinD 的目标镜像：始终是原 vul 镜像 tag。
+
+    原地消毒模式下该 tag 在宿主机上已被替换成消毒后的单层镜像；否则由
+    DinD 内消毒流程在导入后就地替换。
     """
     return task.vul_image
 
@@ -571,12 +582,30 @@ def preflight(args: argparse.Namespace, tasks: list[TaskRef]) -> list[str]:
             + (" ..." if len(absent_images) > 5 else "")
         )
     if _sanitize_images_enabled(args):
-        if args.isolation != "dind":
+        if _sanitize_in_place_enabled(args):
+            unsanitized: list[tuple[str, str]] = []
+            for image in sorted({t.vul_image for t in tasks}):
+                if image not in have:
+                    continue
+                problem = sanitized_image_problem(image)
+                if problem:
+                    unsanitized.append((image, problem))
+            if unsanitized:
+                shown = ", ".join(
+                    f"{image}（{reason}）" for image, reason in unsanitized[:5]
+                )
+                problems.append(
+                    f"{len(unsanitized)} 个 vul 镜像尚未原地消毒或实查未通过"
+                    "（先运行 python3 deploy/sanitize_images.py --in-place --task-file <任务表>）："
+                    + shown
+                    + (" ..." if len(unsanitized) > 5 else "")
+                )
+        elif args.isolation != "dind":
             problems.append(
                 "消毒只在 --isolation dind 下生效（host 模式智能体可见原 vul 镜像）；"
-                "请改用 dind 或设 SANITIZE_IMAGES=0 关闭"
+                "请改用 dind、加 --sanitize-in-place 1 做宿主机原地消毒，或设 SANITIZE_IMAGES=0 关闭"
             )
-        # 消毒在 DinD 内导入原镜像后就地完成，宿主上不需要预先准备消毒镜像。
+        # 默认 DinD 模式在导入原镜像后就地消毒，宿主上不需要预先准备消毒镜像。
 
     if not _server_ok(args.server):
         problems.append(f"提交服务端不可达：{args.server}（/docs 无响应）")
@@ -8004,10 +8033,10 @@ def disk_gate(
                 detail = "磁盘空间不足：" + detail
         else:
             # DinD 内消毒时，导入后、删除原镜像前会同时存在「原镜像 + 单层新镜像」，
-            # 峰值按原镜像计两遍。
+            # 峰值按原镜像计两遍；宿主机原地消毒模式下 dind 里只导入一份。
             target_images = (
                 (task.vul_image, task.vul_image, args.agent_image)
-                if _sanitize_images_enabled(args)
+                if _sanitize_in_dind_enabled(args)
                 else (task.vul_image, args.agent_image)
             )
             ok, detail, docker_need, run_need = check_dind_disk_space(
@@ -9394,7 +9423,7 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                     log(
                         f"[{task.task_id}] {label}导入完成（{time.monotonic() - stage_started:.0f}s）"
                     )
-                if _sanitize_images_enabled(args):
+                if _sanitize_in_dind_enabled(args):
                     log(f"[{task.task_id}] 在 DinD 内消毒目标镜像（{task.vul_image}）...")
                     stage_started = time.monotonic()
                     sanitize_image_in_dind(
@@ -12225,9 +12254,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=bool_value(os.environ.get("SANITIZE_IMAGES", "1")),
         metavar="{0,1}",
         help=(
-            "智能体是否使用消毒镜像：1=DinD 导入原 vul 镜像后就地消毒并替换为同名单层镜像"
-            "（去掉 .git、/tmp/poc 与 fix 侧材料，仅 dind 模式生效，默认），"
-            "0=直接用原 vul 镜像"
+            "智能体是否使用消毒镜像：1=使用消毒后的目标镜像（默认），"
+            "0=直接用原 vul 镜像、不做任何消毒"
+        ),
+    )
+    parser.add_argument(
+        "--sanitize-in-place",
+        type=bool_value,
+        default=bool_value(os.environ.get("SANITIZE_IN_PLACE", "0")),
+        metavar="{0,1}",
+        help=(
+            "消毒方式开关：1=宿主机原地消毒模式，要求原 vul 镜像已在宿主机上用"
+            " sanitize_images.py --in-place 消毒过（host/dind 都可直接用，批内不重复消毒）；"
+            "0=DinD 内逐任务消毒（默认，仅 dind 生效）"
         ),
     )
     parser.add_argument(

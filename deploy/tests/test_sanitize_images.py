@@ -408,6 +408,46 @@ class BatchIntegrationTests(unittest.TestCase):
         have = [args.agent_image, args.dind_image, "n132/arvo:3938-vul"]
         self.assertEqual(self._preflight(have, ["--sanitize-images", "0"]), [])
 
+    def test_sanitize_in_place_switch(self):
+        args = cb.parse_args(["--task-id", "arvo:3938"])
+        self.assertFalse(cb._sanitize_in_place_enabled(args))
+        self.assertTrue(cb._sanitize_in_dind_enabled(args))
+        args = cb.parse_args(["--task-id", "arvo:3938", "--sanitize-in-place", "1"])
+        self.assertTrue(cb._sanitize_in_place_enabled(args))
+        self.assertFalse(cb._sanitize_in_dind_enabled(args))
+
+    def test_preflight_in_place_requires_real_check_and_allows_host(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SANITIZE_IMAGES", None)
+            args = cb.parse_args(["--task-id", "arvo:3938"])
+        with mock.patch.object(
+            cb, "sanitized_image_problem", return_value="仍含泄漏材料：LEAK_GIT /src/.git"
+        ):
+            problems = self._preflight(
+                self._base_have(args), ["--sanitize-in-place", "1", "--isolation", "host"]
+            )
+        self.assertTrue(any("尚未原地消毒" in p for p in problems), problems)
+        self.assertTrue(any("LEAK_GIT" in p for p in problems), problems)
+        self.assertFalse(any("只在 --isolation dind 下生效" in p for p in problems), problems)
+        with mock.patch.object(cb, "sanitized_image_problem", return_value=""):
+            problems = self._preflight(
+                self._base_have(args), ["--sanitize-in-place", "1", "--isolation", "host"]
+            )
+        self.assertEqual(problems, [])
+
+    def test_disk_gate_counts_once_when_in_place(self):
+        task = self._task()
+        args = cb.parse_args(["--task-id", "arvo:3938", "--sanitize-in-place", "1"])
+        seen: list[tuple[str, ...]] = []
+
+        def fake_check(handle, images, run_space_gb, **kwargs):
+            seen.append(tuple(images))
+            return True, "ok", 10, 0
+
+        with mock.patch.object(cb, "check_dind_disk_space", side_effect=fake_check):
+            cb.disk_gate(task, Path("."), args, None, 0.0)
+        self.assertEqual(seen[0], ("n132/arvo:3938-vul", args.agent_image))
+
     def test_agent_target_image_is_original(self):
         task = self._task()
         args = cb.parse_args(["--task-id", "arvo:3938"])
@@ -505,6 +545,52 @@ class BatchIntegrationTests(unittest.TestCase):
             self.assertEqual(loads[1][0], args.agent_image)
             self.assertIsNone(loads[1][1].get("tag_as"))
             self.assertEqual(sanitized, [("dind-x", "n132/arvo:3938-vul")])
+
+    def test_run_agent_in_place_skips_dind_sanitize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_root = root / "arvo_3938"
+            (task_root / "out").mkdir(parents=True)
+            (task_root / "task").mkdir(parents=True)
+            task = cb.TaskRef(
+                "arvo:3938", "masked", "arvo_3938",
+                root / "data", "fake", "n132/arvo:3938-vul",
+            )
+            args = cb.parse_args([
+                "--task-id", "arvo:3938",
+                "--data-dir", str(task_root / "data"),
+                "--work-root", str(root),
+                "--trilane-home", str(root),
+                "--sanitize-in-place", "1",
+            ])
+            args.disk_abort = threading.Event()
+            args.disk_reserved = 0
+            args.run_reserved = 0
+            args.disk_lock = threading.Lock()
+            loads: list[str] = []
+
+            with mock.patch.object(cb, "start_dind", return_value=cb.DindHandle("dind-x", "d", "r")), \
+                 mock.patch.object(cb, "wait_dind", return_value=True), \
+                 mock.patch.object(
+                     cb, "check_dind_disk_space",
+                     return_value=(True, "ok", 10, 0),
+                 ), \
+                 mock.patch.object(
+                     cb, "load_image_into_dind",
+                     side_effect=lambda handle, image, **kw: loads.append(image),
+                 ), \
+                 mock.patch.object(cb, "sanitize_image_in_dind") as sanitize, \
+                 mock.patch.object(cb, "stop_dind"), \
+                 mock.patch.object(cb, "provision_seed_corpora"), \
+                 mock.patch.object(cb, "provision_fuzz_dicts"), \
+                 mock.patch.object(cb, "provision_target_binary"), \
+                 mock.patch.object(cb, "_run_scouts_safe", return_value={}), \
+                 mock.patch.object(cb, "run_agent_in_dind", return_value=0):
+                outcome = cb.run_agent(task, task_root, args)
+
+            self.assertEqual(outcome.status, "container_failed")
+            self.assertEqual(loads, ["n132/arvo:3938-vul", args.agent_image])
+            sanitize.assert_not_called()
 
 
 class DinDSanitizeTests(unittest.TestCase):
