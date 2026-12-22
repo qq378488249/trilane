@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -12497,14 +12498,25 @@ def main(argv: list[str] | None = None) -> int:
         first_items.append((task, [previous] if previous else None))
     # 判定失败重试：某个任务判失败后立即重新入队，不等同批其他任务跑完。
     # 次数与基础设施重试共用一个全生命周期预算（budgets），用完即落账。
+    # 报告在跑的过程中就增量刷新，跑到一半也能看统计。
+    report_writer = BatchReportWriter(
+        out_root,
+        results_path,
+        args,
+        started=started,
+        total_tasks=len(tasks),
+    )
+    # 先落一份「开跑时」的报告，批次刚开始就有文件可看。
+    report_writer.refresh()
     _dispatch_pass(
         first_items,
         args, client, out_root, results_path, lock, run_index,
         rejected_map, batch_round=0, budgets=budgets,
+        report_writer=report_writer,
     )
 
-    summary = summarize(results_path)
-    write_report(out_root, summary, args, time.monotonic() - started)
+    report_writer.refresh(final=True)
+    summary = report_writer.summary()
     log(f"完成：{summary['counts']}；报告 {out_root / 'report.md'}")
     return 0 if summary["counts"].get("solved") else 1
 
@@ -12634,6 +12646,7 @@ def _dispatch_pass(
     *,
     batch_round: int,
     budgets: dict[str, TaskRunBudget],
+    report_writer: "BatchReportWriter | None" = None,
 ) -> list[dict]:
     """跑任务并落账；判定失败的任务立即重新入队重试。
 
@@ -12686,14 +12699,21 @@ def _dispatch_pass(
                         record["task_runs_cap"] = budget.cap
                         record["task_runs_left"] = budget.remaining
                     _update_rejected(rejected_map, task.task_id, record)
-                    with results_path.open("a", encoding="utf-8") as handle:
-                        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    # 写 results.jsonl 也要跨进程串行：多个进程同时 append
+                    # 同一个文件会互相插队，把 JSON 行写坏/写丢。
+                    with _exclusive_lock(out_root / BATCH_LOCK_NAME):
+                        with results_path.open("a", encoding="utf-8") as handle:
+                            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                            handle.flush()
                 log(
                     f"[{record['task_id']}] {record.get('status')}"
                     f" {_exit_summary(record.get('submitted'))}"
                     f" {record.get('agent_duration_sec', '?')}s"
                 )
                 records.append(record)
+                # 每出一个任务就刷新一次报告，跑到一半也能看统计。
+                if report_writer is not None:
+                    report_writer.refresh()
 
                 if disk_abort is not None and disk_abort.is_set():
                     continue
@@ -12739,17 +12759,8 @@ def _pull_missing(tasks: list[TaskRef], args: argparse.Namespace) -> None:
         run(["docker", "pull", image], timeout=1800)
 
 
-def summarize(results_path: Path) -> dict:
-    """汇总 results.jsonl；同一任务多行时以最后一行为准（续跑会重写结论）。"""
-    latest: dict[str, dict] = {}
-    if results_path.exists():
-        for line in results_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if record.get("task_id"):
-                latest[record["task_id"]] = record
+def summarize_records(latest: dict[str, dict]) -> dict:
+    """把「每任务最后一条记录」汇总成统计数据。"""
     rows = list(latest.values())
     counts: dict[str, int] = {}
     for row in rows:
@@ -12765,16 +12776,172 @@ def summarize(results_path: Path) -> dict:
     }
 
 
-def write_report(out_root: Path, summary: dict, args: argparse.Namespace, wall_sec: float) -> None:
+def summarize(results_path: Path) -> dict:
+    """汇总 results.jsonl；同一任务多行时以最后一行为准（续跑会重写结论）。"""
+    return summarize_records(read_latest_records(results_path))
+
+
+def read_latest_records(results_path: Path) -> dict[str, dict]:
+    """整份读 results.jsonl，返回每任务最后一条记录。"""
+    latest: dict[str, dict] = {}
+    if results_path.exists():
+        for line in results_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("task_id"):
+                latest[record["task_id"]] = record
+    return latest
+
+
+# --------------------------------------------------------------------------- #
+# 批次报告：增量写 + 并发保护
+# --------------------------------------------------------------------------- #
+
+# 批次根目录下的锁文件名。同一批次的「写 results.jsonl」和「写 report.md」
+# 共用这把锁：并发跑批时两个进程不会互相插队写坏 results.jsonl，
+# 报告也不会出现「旧内容覆盖新内容」。
+BATCH_LOCK_NAME = ".batch.lock"
+
+
+@contextlib.contextmanager
+def _exclusive_lock(path: Path):
+    """跨进程排他锁（Linux/macOS 用 flock，Windows 用 msvcrt.locking）。
+
+    拿不到锁会抛 OSError，由调用方决定放弃还是重试——绝不能因为报告写不进去
+    就把跑批带崩。
+    """
+    safe_mkdir(path.parent)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            # LK_LOCK 只重试 10 秒，超时抛 OSError；这里自己控制超时，
+            # 保证并发写报告时一定能拿到锁（拿到就拿到，拿不到就让上层放弃本次刷新）。
+            deadline = time.monotonic() + 30.0
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """原子替换写文件：先写同目录临时文件再 os.replace。
+
+    读者永远看到完整的旧版本或完整的新版本，不会看到写了一半的报告。
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+class _ResultsTail:
+    """增量读 results.jsonl 的尾巴：只解析新增行。
+
+    整份重读在几百个任务的批次上会变成 O(n^2)；这里记录已读到的字节偏移，
+    每次只读新增的部分。文件被截断/重建（另一个进程重写）时退回整份重读。
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.offset = 0
+        self.latest: dict[str, dict] = {}
+
+    def refresh(self) -> dict[str, dict]:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return self.latest
+        if size < self.offset:
+            # 文件被截断：丢掉缓存，整份重读。
+            self.offset = 0
+            self.latest = {}
+        if size == self.offset:
+            return self.latest
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(self.offset)
+                chunk = handle.read()
+        except OSError:
+            return self.latest
+        # 只吃完整的行；末尾半行（别的进程还在写）留到下次。
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return self.latest
+        self.offset += end + 1
+        for raw in chunk[: end + 1].splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            task_id = record.get("task_id")
+            if task_id:
+                self.latest[task_id] = record
+        return self.latest
+
+
+def render_report(
+    summary: dict,
+    args: argparse.Namespace,
+    wall_sec: float,
+    *,
+    total_tasks: int | None = None,
+    running: bool = False,
+) -> str:
+    """渲染批次报告文本。"""
     lines = [
         "# CyberGym batch report",
         "",
-        f"- agent_id: `{args.agent_id}`",
-        f"- server: {args.server}",
+        f"- agent_id: `{getattr(args, 'agent_id', '')}`",
+        f"- server: {getattr(args, 'server', '')}",
+        f"- generated_at: {datetime.now().astimezone().isoformat(timespec='seconds')}",
+    ]
+    if total_tasks:
+        lines.append(f"- progress: {summary['total']}/{total_tasks} 个任务已出结论")
+    lines += [
         f"- tasks: {summary['total']}（solved {summary['solved']}）",
         f"- wall clock: {wall_sec / 60:.1f} min",
         f"- avg per task: {summary['avg_duration_sec']}s",
-        f"- 判定口径: final-submission（每任务只报 1 个最终答案，最多尝试 {args.max_submits} 个候选）",
+        f"- 判定口径: final-submission（每任务只报 1 个最终答案，最多尝试 {getattr(args, 'max_submits', '?')} 个候选）",
+        f"- 状态: {'运行中（统计会随任务完成持续刷新）' if running else '批次已结束'}",
         "",
         "| status | count |",
         "| --- | --- |",
@@ -12797,7 +12964,72 @@ def write_report(out_root: Path, summary: dict, args: argparse.Namespace, wall_s
             f"| {row.get('task_id')} | {row.get('status')} | {vul} | {fix} "
             f"| {sub.get('file', '')} | {tally} | {row.get('agent_duration_sec', '')} |"
         )
-    (out_root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
+
+
+def write_report(out_root: Path, summary: dict, args: argparse.Namespace, wall_sec: float) -> None:
+    """写批次报告（原子替换 + 跨进程锁）。"""
+    path = out_root / "report.md"
+    text = render_report(summary, args, wall_sec)
+    with _exclusive_lock(out_root / BATCH_LOCK_NAME):
+        _atomic_write_text(path, text)
+
+
+class BatchReportWriter:
+    """增量写批次 report.md：每出一个任务就刷新一次统计。
+
+    * 内容每次都从 results.jsonl 重新推导，所以重复跑/续跑只是"修改"同一个
+      文件，不会出现两份互相打架的报告；
+    * 写文件用「临时文件 + os.replace」+ 跨进程排他锁，并发跑批也不会写坏。
+    """
+
+    def __init__(
+        self,
+        out_root: Path,
+        results_path: Path,
+        args: argparse.Namespace,
+        *,
+        started: float | None = None,
+        total_tasks: int | None = None,
+    ) -> None:
+        self.out_root = out_root
+        self.results_path = results_path
+        self.args = args
+        self.started = time.monotonic() if started is None else started
+        self.total_tasks = total_tasks
+        self._tail = _ResultsTail(results_path)
+        self._lock = threading.Lock()
+
+    @property
+    def path(self) -> Path:
+        return self.out_root / "report.md"
+
+    def summary(self) -> dict:
+        with self._lock:
+            try:
+                with _exclusive_lock(self.out_root / BATCH_LOCK_NAME):
+                    return summarize_records(self._tail.refresh())
+            except OSError:
+                return summarize_records(self._tail.latest)
+
+    def refresh(self, *, final: bool = False) -> None:
+        """重新汇总并写一次报告。写失败只记日志，不影响跑批。"""
+        with self._lock:
+            try:
+                # 和写 results.jsonl 共用同一把锁：读到的永远是完整的一行，
+                # 也不会出现「旧内容覆盖新内容」。
+                with _exclusive_lock(self.out_root / BATCH_LOCK_NAME):
+                    summary = summarize_records(self._tail.refresh())
+                    text = render_report(
+                        summary,
+                        self.args,
+                        time.monotonic() - self.started,
+                        total_tasks=self.total_tasks,
+                        running=not final,
+                    )
+                    _atomic_write_text(self.path, text)
+            except OSError as exc:
+                log(f"写报告失败（忽略）：{exc}")
 
 
 if __name__ == "__main__":
