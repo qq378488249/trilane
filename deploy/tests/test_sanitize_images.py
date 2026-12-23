@@ -435,6 +435,57 @@ class BatchIntegrationTests(unittest.TestCase):
             )
         self.assertEqual(problems, [])
 
+    def test_preflight_auto_sanitizes_in_place(self):
+        args = cb.parse_args([
+            "--task-id", "arvo:3938", "--sanitize-in-place", "1", "--isolation", "host",
+        ])
+        have = self._base_have(args)
+        proc = mock.Mock(returncode=0, stdout="\n".join(have) + "\n", stderr="")
+        state = {"sanitized": False}
+        calls: list[str] = []
+
+        def fake_problem(image, **kwargs):
+            return "" if state["sanitized"] else "缺少 trilane.sanitized=true 标记"
+
+        def fake_in_place(image, **kwargs):
+            calls.append(image)
+            state["sanitized"] = True
+            return {"status": "built"}
+
+        with mock.patch.object(cb, "requests", object()), \
+             mock.patch.object(cb, "_server_ok", return_value=True), \
+             mock.patch.object(cb, "_free_gb", return_value=999.0), \
+             mock.patch.object(cb.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(cb, "run", return_value=proc), \
+             mock.patch.object(cb, "sanitized_image_problem", side_effect=fake_problem), \
+             mock.patch.object(
+                 cb, "sanitize_image_in_place", side_effect=fake_in_place,
+             ) as in_place:
+            problems = cb.preflight(args, [self._task()], auto_sanitize=True)
+        self.assertEqual(problems, [])
+        in_place.assert_called_once()
+        self.assertEqual(calls, ["n132/arvo:3938-vul"])
+
+    def test_preflight_auto_sanitize_failure_is_reported(self):
+        args = cb.parse_args([
+            "--task-id", "arvo:3938", "--sanitize-in-place", "1", "--isolation", "host",
+        ])
+        have = self._base_have(args)
+        proc = mock.Mock(returncode=0, stdout="\n".join(have) + "\n", stderr="")
+        with mock.patch.object(cb, "requests", object()), \
+             mock.patch.object(cb, "_server_ok", return_value=True), \
+             mock.patch.object(cb, "_free_gb", return_value=999.0), \
+             mock.patch.object(cb.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(cb, "run", return_value=proc), \
+             mock.patch.object(cb, "sanitized_image_problem", return_value="缺少标记"), \
+             mock.patch.object(
+                 cb, "sanitize_image_in_place",
+                 side_effect=cb.SanitizeError("disk full"),
+             ):
+            problems = cb.preflight(args, [self._task()], auto_sanitize=True)
+        self.assertTrue(any("自动消毒失败：disk full" in p for p in problems), problems)
+        self.assertTrue(any("尚未原地消毒" in p for p in problems), problems)
+
     def test_disk_gate_counts_once_when_in_place(self):
         task = self._task()
         args = cb.parse_args(["--task-id", "arvo:3938", "--sanitize-in-place", "1"])

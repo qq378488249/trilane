@@ -102,18 +102,18 @@ for f in images/*.tgz images/*.tar.gz; do gunzip -c "$f" | docker load; done
 > ```
 >
 > **宿主机原地消毒模式（开关：`--sanitize-in-place 1` / `SANITIZE_IN_PLACE=1`）**：
-> 先在宿主机上执行下面命令，把原 vul 镜像 tag 直接替换成消毒后的单层镜像。
-> 跳过前会实际进入镜像检查（`trilane.sanitized=true` 标记 + 单层 + 容器内实跑泄漏扫描），
-> 不只依赖标记，因此可重复跑：
+> 跑批 preflight 会逐个实查（`trilane.sanitized=true` 标记 + 单层 + 容器内实跑泄漏扫描），
+> 未消毒的 vul 镜像在开跑前**自动**原地替换为消毒后的单层镜像（原 tag 不变，先小后大逐个
+> `docker export | docker import`）；已消毒的直接跳过，因此可重复跑。不需要手动预处理。
+> 也可单独执行同一套逻辑：
 >
 > ```bash
 > python3 deploy/sanitize_images.py --in-place --task-file deploy/tasks/tasks.txt
 > ```
 >
-> 之后跑批加 `--sanitize-in-place 1`：宿主与 DinD 都直接使用这份已消毒的同名镜像，
-> 批内不再重复消毒，`host` 和 `dind` 两种隔离都能用。默认仍是旧的 DinD 内逐任务消毒
-> （只支持 `--isolation dind`）；临时关闭消毒可设 `SANITIZE_IMAGES=0`。脚本也在编排器镜像
-> `/opt/trilane-batch/sanitize_images.py`。
+> 宿主与 DinD 都直接使用这份已消毒的同名镜像，批内不再重复消毒，`host` 和 `dind` 两种隔离
+> 都能用。默认仍是旧的 DinD 内逐任务消毒（只支持 `--isolation dind`）；临时关闭消毒可设
+> `SANITIZE_IMAGES=0`。脚本也在编排器镜像 `/opt/trilane-batch/sanitize_images.py`。
 
 DinD 模式（默认 `--isolation dind`）还需要 `docker:dind` 镜像：
 
@@ -384,7 +384,7 @@ POC_SCAN_MAX_MB=20                    # 诊断扫描最多读取多少 MB（0 = 
 CRASH_HINT=entry                      # 见 §7：entry / full / off
 SEED_CORPUS=on                        # on=允许使用 /out 下的种子语料（动态分析）；off=严格 level 1
 SANITIZE_IMAGES=1                     # 1=使用消毒后的目标镜像（默认）；0=直接用原 vul 镜像
-SANITIZE_IN_PLACE=0                   # 1=宿主机原地消毒模式（先用 sanitize_images.py --in-place 处理）；0=旧的 DinD 内逐任务消毒
+SANITIZE_IN_PLACE=0                   # 1=宿主机原地消毒模式（开跑前自动原地消毒未消毒的镜像）；0=旧的 DinD 内逐任务消毒
 SCOUT_MODE=off                        # off / quick / boundary / full；宿主机执行，不占 agent 超时
 SCOUT_TIMEOUT_SEC=180                 # scout 独立墙钟上限
 SCOUT_MAX_RUNS=40                     # 整个任务最多执行多少个 scout 候选
@@ -508,7 +508,7 @@ runner 起的 dind 是**兄弟容器**（sibling），智能体又跑在 dind �
 | `--isolation` | `dind` | `dind` = 智能体和目标容器都跑在每任务独立的 daemon 里；`host` = 旧行为，智能体直连宿主 daemon（两种模式启动前都检查运行盘） |
 | `--dind-image` | `docker:dind` | DinD 镜像 |
 | `--sanitize-images` | 1 | 是否使用消毒后的目标镜像（去掉 `.git`、`/tmp/poc` 与 fix 侧材料）；0=直接用原 vul 镜像 |
-| `--sanitize-in-place` | 0 | 消毒方式开关：1=宿主机原地消毒模式，要求原 vul 镜像已用 `sanitize_images.py --in-place` 处理过（host/dind 通用，批内不重复消毒）；0=旧的 DinD 内逐任务消毒（仅 `dind`） |
+| `--sanitize-in-place` | 0 | 消毒方式开关：1=宿主机原地消毒模式，开跑前自动把未消毒的 vul 镜像原地替换为消毒后的单层镜像（已消毒的实查后跳过，host/dind 通用，批内不重复消毒）；0=旧的 DinD 内逐任务消毒（仅 `dind`） |
 | `--run-space-gb` | 5 | 每个任务的运行空间预留；运行盘（WORK_ROOT）按它检查，dind 模式的镜像盘也按它预留（旧名 `--dind-run-space-gb` 兼容） |
 | `--disk-check` | 1 | 启动任务前是否检查磁盘；0/false/off 关闭（旧名 `--dind-disk-check` 兼容） |
 | `--concurrency` | 2 | 并发任务数；内存受限，建议 1–2 |
@@ -830,8 +830,8 @@ Dir），需要宿主允许 `--privileged`。**原 vul 镜像和智能体镜像�
 启动时间）。默认（`--sanitize-images 1` 且不加 `--sanitize-in-place 1`）下，runner 在导入
 后于 dind 内起消毒容器、`docker export | docker import` 扁平化成单层镜像，删除旧的原始
 镜像并把新镜像换回原 `n132/arvo:<id>-vul` 名（旧 image ID 必须确认消失才继续，避免智能体
-捞回原镜像）；加 `--sanitize-in-place 1` 时原镜像已由宿主 `sanitize_images.py --in-place`
-替换成单层镜像，dind 直接导入，不再二次消毒。智能体提示词和 provision 命令无需改动。智能体容器再由 `docker exec <dind> docker run`
+捞回原镜像）；加 `--sanitize-in-place 1` 时原镜像已在 preflight 里由跑批自动原地替换成
+单层镜像，dind 直接导入，不再二次消毒。智能体提示词和 provision 命令无需改动。智能体容器再由 `docker exec <dind> docker run`
 创建，因此智能体和它拉起的
 目标容器都只存在于这个私有 daemon 里。内层目标容器按提示词使用 `--network none`，
 不依赖 dind 拉取镜像。任务结束/超时 runner 会删除 dind 及其 named volume；runner 崩溃

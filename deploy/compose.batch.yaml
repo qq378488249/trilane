@@ -213,8 +213,8 @@ x-batch-args: &batch-args
   # 与 fix 侧材料，旧镜像删除）；0=直接用原 vul 镜像
   - --sanitize-images
   - "${SANITIZE_IMAGES:-0}"
-  # 消毒方式：1=宿主机已用 sanitize_images.py --in-place 原地消毒过（host/dind 通用，
-  # 批内不重复消毒）；0=旧的 DinD 内逐任务消毒
+  # 消毒方式：1=宿主机原地消毒（开跑前自动把未消毒的 vul 镜像原地替换成消毒后的
+  # 单层镜像，host/dind 通用，批内不重复消毒）；0=旧的 DinD 内逐任务消毒
   - --sanitize-in-place
   - "${SANITIZE_IN_PLACE:-0}"
   # 每个任务的运行空间预留（GB）：dind 模式导入镜像前按 本任务需要 + 其他在跑任务预留

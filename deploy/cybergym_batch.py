@@ -73,7 +73,9 @@ except ImportError:  # pragma: no cover - OCR 模块缺失时走软降级
 from sanitize_images import (
     SANITIZE_SCRIPT,
     VERIFY_SCRIPT,
+    SanitizeError,
     import_changes_for,
+    sanitize_image_in_place,
     sanitized_image_for,
     sanitized_image_problem,
 )
@@ -380,7 +382,8 @@ def _sanitize_images_enabled(args: argparse.Namespace) -> bool:
 
 
 def _sanitize_in_place_enabled(args: argparse.Namespace) -> bool:
-    """是否采用“宿主机原地消毒”模式：原 tag 已消毒，批内不再逐任务消毒。"""
+    """是否采用“宿主机原地消毒”模式：开跑前自动把未消毒的 vul 镜像原地替换成
+    消毒后的单层镜像（原 tag 不变），批内不再逐任务消毒。"""
     return _sanitize_images_enabled(args) and bool(getattr(args, "sanitize_in_place", False))
 
 
@@ -560,8 +563,73 @@ def _assert_prompt_sanitized(task_md: Path) -> None:
         )
 
 
-def preflight(args: argparse.Namespace, tasks: list[TaskRef]) -> list[str]:
-    """返回致命问题列表；空列表表示可以开跑。"""
+def _parse_human_size(raw: str) -> float:
+    """docker images 的 Size 字段（如 1.49GB / 512MB）换算成字节；解析失败返回 0。"""
+    units = {
+        "b": 1.0, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+        "kib": 1024.0, "mib": 1024.0 ** 2, "gib": 1024.0 ** 3, "tib": 1024.0 ** 4,
+    }
+    text = (raw or "").strip()
+    num = "".join(ch for ch in text if ch.isdigit() or ch == ".")
+    unit = "".join(ch for ch in text if not (ch.isdigit() or ch == ".")).strip().lower()
+    try:
+        return float(num) * units.get(unit, 1.0)
+    except ValueError:
+        return 0.0
+
+
+def _image_sizes(images: list[str]) -> dict[str, float]:
+    try:
+        proc = run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.Size}}"], timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    sizes: dict[str, float] = {}
+    for line in (proc.stdout or "").splitlines():
+        name, _, size = line.partition("\t")
+        if name.strip():
+            sizes[name.strip()] = _parse_human_size(size)
+    return sizes
+
+
+def _auto_sanitize_in_place(unsanitized: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """开跑前自动原地消毒：逐个把未消毒的 vul 镜像导出/导入成消毒后的单层镜像
+    （原 tag 不变），返回仍不合格的镜像及原因；空列表表示全部通过。"""
+    sizes = _image_sizes([image for image, _ in unsanitized])
+    # 先小后大：原地消毒期间新旧镜像并存，先替换小镜像能给大镜像腾出更多空间。
+    ordered = sorted(unsanitized, key=lambda item: sizes.get(item[0], 0.0))
+    log(
+        f"自动原地消毒：{len(ordered)} 个 vul 镜像未消毒，开跑前逐个替换为消毒后的单层镜像"
+        f"（导出/导入耗时较长，需要镜像盘有足够余量）"
+    )
+    failed: list[tuple[str, str]] = []
+    for idx, (image, problem) in enumerate(ordered, 1):
+        log(f"原地消毒 [{idx}/{len(ordered)}] {image}（{problem}）")
+        try:
+            sanitize_image_in_place(image, log=log)
+        except (SanitizeError, OSError, subprocess.TimeoutExpired) as exc:
+            log(f"原地消毒失败 {image}：{exc}")
+            failed.append((image, f"自动消毒失败：{exc}"))
+            continue
+        remaining = sanitized_image_problem(image)
+        if remaining:
+            log(f"原地消毒后校验仍未通过 {image}：{remaining}")
+            failed.append((image, f"自动消毒后校验未通过：{remaining}"))
+    if not failed:
+        log(f"自动原地消毒完成：{len(ordered)} 个镜像全部通过校验")
+    return failed
+
+
+def preflight(
+    args: argparse.Namespace,
+    tasks: list[TaskRef],
+    *,
+    auto_sanitize: bool = False,
+) -> list[str]:
+    """返回致命问题列表；空列表表示可以开跑。
+
+    `auto_sanitize=True` 且处于原地消毒模式时，未消毒的 vul 镜像会在 preflight
+    里自动原地消毒（逐个导出/导入），而不是要求先手动跑 sanitize_images.py。
+    """
     problems: list[str] = []
     if requests is None:
         problems.append("缺少 requests：pip install requests")
@@ -583,22 +651,28 @@ def preflight(args: argparse.Namespace, tasks: list[TaskRef]) -> list[str]:
         )
     if _sanitize_images_enabled(args):
         if _sanitize_in_place_enabled(args):
+            wanted = sorted({t.vul_image for t in tasks if t.vul_image in have})
             unsanitized: list[tuple[str, str]] = []
-            for image in sorted({t.vul_image for t in tasks}):
-                if image not in have:
-                    continue
+            for image in wanted:
                 problem = sanitized_image_problem(image)
                 if problem:
                     unsanitized.append((image, problem))
+            if unsanitized and auto_sanitize:
+                unsanitized = _auto_sanitize_in_place(unsanitized)
             if unsanitized:
                 shown = ", ".join(
                     f"{image}（{reason}）" for image, reason in unsanitized[:5]
                 )
                 problems.append(
                     f"{len(unsanitized)} 个 vul 镜像尚未原地消毒或实查未通过"
-                    "（先运行 python3 deploy/sanitize_images.py --in-place --task-file <任务表>）："
+                    "（可自动消毒，或先运行 python3 deploy/sanitize_images.py --in-place --task-file <任务表>）："
                     + shown
                     + (" ..." if len(unsanitized) > 5 else "")
+                )
+            elif wanted:
+                log(
+                    f"vul 镜像实查已消毒：{len(wanted)} 个全部跳过原地消毒"
+                    "（trilane.sanitized=true + 单层 + 无泄漏材料）"
                 )
         elif args.isolation != "dind":
             problems.append(
@@ -12264,8 +12338,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=bool_value(os.environ.get("SANITIZE_IN_PLACE", "0")),
         metavar="{0,1}",
         help=(
-            "消毒方式开关：1=宿主机原地消毒模式，要求原 vul 镜像已在宿主机上用"
-            " sanitize_images.py --in-place 消毒过（host/dind 都可直接用，批内不重复消毒）；"
+            "消毒方式开关：1=宿主机原地消毒模式，开跑前自动把未消毒的 vul 镜像"
+            "原地替换成消毒后的单层镜像（原 tag 不变，host/dind 都可直接用，已消毒的实查后跳过，批内不重复消毒）；"
             "0=DinD 内逐任务消毒（默认，仅 dind 生效）"
         ),
     )
@@ -12632,13 +12706,18 @@ def main(argv: list[str] | None = None) -> int:
                 f"提示将为空：{', '.join(no_error[:5])}"
             )
 
-    problems = preflight(args, pending)
+    # 原地消毒模式：preflight 里自动消毒未消毒的 vul 镜像（dry-run 不动镜像）。
+    auto_sanitize = _sanitize_in_place_enabled(args) and not args.dry_run
+    problems = preflight(args, pending, auto_sanitize=auto_sanitize)
     if problems:
         for problem in problems:
             log(f"preflight: {problem}")
         if args.pull_missing and any("vul 镜像本地缺失" in p for p in problems):
             _pull_missing(pending, args)
-            problems = [p for p in preflight(args, pending) if "vul 镜像" not in p]
+            problems = [
+                p for p in preflight(args, pending, auto_sanitize=auto_sanitize)
+                if "vul 镜像" not in p
+            ]
         if problems:
             log("preflight 未通过，退出")
             return 3
