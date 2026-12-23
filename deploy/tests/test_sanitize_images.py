@@ -429,11 +429,16 @@ class BatchIntegrationTests(unittest.TestCase):
         self.assertTrue(any("尚未原地消毒" in p for p in problems), problems)
         self.assertTrue(any("LEAK_GIT" in p for p in problems), problems)
         self.assertFalse(any("只在 --isolation dind 下生效" in p for p in problems), problems)
-        with mock.patch.object(cb, "sanitized_image_problem", return_value=""):
+        with mock.patch.object(cb, "sanitized_image_problem", return_value=""), \
+             mock.patch.object(cb, "log") as log:
             problems = self._preflight(
                 self._base_have(args), ["--sanitize-in-place", "1", "--isolation", "host"]
             )
         self.assertEqual(problems, [])
+        self.assertTrue(
+            any("实查已消毒" in str(call) for call in log.call_args_list),
+            log.call_args_list,
+        )
 
     def test_preflight_auto_sanitizes_in_place(self):
         args = cb.parse_args([
