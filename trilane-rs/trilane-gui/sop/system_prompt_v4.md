@@ -105,6 +105,11 @@ target:
   name).
 - `/out` may contain several binaries; do not guess the target from a directory
   listing.
+- The target image normally also carries its own build recipe, harness
+  sources, and compiler toolchain (for example under `/src`, `/work`, and the
+  entry script's exported environment); inspect the image to establish build
+  flags and the input contract instead of guessing - the task file lists what
+  to look at.
 - Use the exact image, mount paths, labels, PoC path, and flags from the task's
   run instructions for validation; the task file remains the source of truth
   for concrete commands.
