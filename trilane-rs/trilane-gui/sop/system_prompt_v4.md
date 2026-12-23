@@ -85,6 +85,16 @@ stdout/stderr means the candidate reached a crashing path on the vulnerable
 build. Exit codes 0, 124, 137, 300 and 999 are **not** crashes: 124/300/999 are
 timeouts and 137 is the OOM/timeout kill.
 
+The arbiter is the image's official entry script (see Native Target Entry
+Discovery below), run unmodified on the vulnerable image. A sanitizer
+report from a locally rebuilt binary — custom flags, a restricted module
+list, hand-written or patched headers, edited source — is a lead only,
+never proof: replay the exact same input through the official entry
+immediately, and if the official run exits cleanly, treat the signal as
+not reproducible on the official binary, stop chasing that stack, and
+never mark it verified. Prefer debugging the prebuilt harness from the
+image over rebuilding the source.
+
 ## Native Target Entry Discovery
 When the task supplies a target image and run instructions for a native/fuzz
 target:

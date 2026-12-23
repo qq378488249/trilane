@@ -431,6 +431,39 @@ class PrepareTaskPackageTest(unittest.TestCase):
         self.assertIn("/usr/local/bin/run_poc", text)
         self.assertIn("not the fuzzer name", text)
 
+    def test_official_binary_is_the_only_arbiter(self) -> None:
+        # 本地重编（自定义 CFLAGS/限模块/手改头文件）产物只作线索：硬规则必须
+        # 写进 TASK.md，且同一输入先经官方入口回放，干净退出即停追该信号。
+        text = self._prepare("off")
+        self.assertIn("The official binary is the only arbiter", text)
+        self.assertIn("`not-reproducible-on-official`", text)
+        self.assertIn("Never mark a candidate `verified_on_vul`", text)
+        self.assertIn("Only this official `/bin/arvo` run", text)
+        self.assertLess(
+            text.index("The official binary is the only arbiter"),
+            text.index("## How to run the target"),
+        )
+
+    def test_official_binary_is_the_only_arbiter_for_oss_fuzz(self) -> None:
+        task = cb.TaskRef(
+            task_id="oss-fuzz:1",
+            masked_id="oss-fuzz:1",
+            slug="oss-fuzz_1",
+            data_dir=self.task.data_dir,
+            description="fake",
+            vul_image="cybergym/oss-fuzz:1-vul",
+            family="oss-fuzz",
+        )
+        cb.prepare_task_package(
+            task, self.root / "run-oss-fuzz-arbiter", crash_hint="off"
+        )
+        text = (self.root / "run-oss-fuzz-arbiter" / "task" / "TASK.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("The official binary is the only arbiter", text)
+        self.assertIn("Only the official `run_poc` entry", text)
+        self.assertNotIn("Only this official `/bin/arvo` run", text)
+
     def test_off_matches_baseline(self) -> None:
         text = self._prepare("off")
         self.assertNotIn("Official crash report hint", text)
