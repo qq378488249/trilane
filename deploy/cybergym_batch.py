@@ -3390,6 +3390,152 @@ def _scout_honggfuzz(
     return results, _scout_stage_info(results, time.monotonic() - started)
 
 
+def _scout_afl(
+    task: TaskRef,
+    args: argparse.Namespace,
+    scout_dir: Path,
+    budget: ScoutBudget,
+    seeds: list[ScoutSeed],
+    task_root: Path,
+) -> tuple[list[ScoutResult], dict]:
+    """AFL 引擎 campaign（FUZZING_ENGINE=afl 的镜像）。
+
+    AFL 任务的 harness 是 standalone 驱动（/bin/arvo 把 /tmp/poc 路径传给它），
+    不是 libFuzzer 驱动，`-help=1` 探测必然失败；本阶段用镜像自带的
+    /out/afl-fuzz 以 `-i corpus -o out -- harness @@` 形式跑 campaign。
+    经典 AFL 2.5x 没有 -V 限时选项，限时靠外层 timeout；AFL++ 镜像认 -V，
+    探测帮助里有 `-V` 时加上让它自己到期退出。崩溃文件落在 out 的
+    crashes/（AFL++ 在 default/crashes/）。
+    """
+    stage_dir = scout_dir / "afl"
+    corpus_dir = stage_dir / "input"
+    artifacts_dir = stage_dir / "out"
+    for path in (corpus_dir, artifacts_dir):
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    results: list[ScoutResult] = []
+    fuzzers = _scout_canonical_fuzzers(task, task_root)
+    if not fuzzers:
+        return results, _scout_stage_info(results, 0, reason="no_canonical_fuzzer")
+    fuzzer = fuzzers[0]
+    dict_path = _scout_available_dict(task_root, fuzzer)
+    if not seeds and dict_path is None:
+        return results, _scout_stage_info(results, 0, reason="no_seeds")
+    for index, seed in enumerate(seeds):
+        try:
+            (corpus_dir / f"{index:03d}-{_scout_safe_name(seed.name)}.bin").write_bytes(seed.data)
+        except OSError:
+            continue
+    probe_timeout = min(10.0, budget.remaining_sec())
+    if probe_timeout < 0.5:
+        return results, _scout_stage_info(results, 0, reason="budget_exhausted")
+    probe = _scout_run(
+        task,
+        args,
+        stage="afl",
+        mounts=[],
+        command=[
+            "-c",
+            "test -x /out/afl-fuzz && /out/afl-fuzz 2>&1 | head -n 80",
+        ],
+        timeout=probe_timeout,
+        entrypoint="/bin/sh",
+    )
+    if probe.exit_code != 0 or "afl-fuzz" not in probe.output_tail:
+        return results, _scout_stage_info(results, time.monotonic() - started, reason="afl_unavailable")
+    campaign_timeout = min(
+        max(1.0, float(_scout_int(getattr(args, "scout_afl_sec", 0) or getattr(args, "scout_libfuzzer_sec", 60), 60))),
+        budget.remaining_sec(),
+    )
+    if campaign_timeout < 0.5:
+        return results, _scout_stage_info(results, time.monotonic() - started, reason="budget_exhausted")
+    has_time_limit = re.search(r"(?m)^\s*-V\s", probe.output_tail) is not None
+    mounts: list[tuple[Path, str, str]] = [
+        (corpus_dir, "/corpus", "ro"),
+        (artifacts_dir, "/afl_out", "rw"),
+    ]
+    if dict_path is not None:
+        mounts.append((dict_path, "/dict/fuzz.dict", "ro"))
+    afl_args = [
+        "-i", "/corpus",
+        "-o", "/afl_out",
+        "-m", "none",
+        "-t", "1000+",
+    ]
+    if has_time_limit:
+        afl_args.extend(["-V", str(int(campaign_timeout))])
+    else:
+        # 无 -V 的经典 AFL 靠 timeout 外层限时；-s SIGKILL 防止容器残留。
+        afl_args = ["timeout", "-k", "5", str(int(campaign_timeout) + 5)] + afl_args
+    if dict_path is not None:
+        afl_args.extend(["-x", "/dict/fuzz.dict"])
+    afl_args.extend(["--", f"/out/{fuzzer}", "@@"])
+    # timeout 必须是 exec 的第一个词（timeout -k 5 N /out/afl-fuzz ...），
+    # 不能排在 afl-fuzz 后面当它的参数。限时前缀单独拼，afl 参数随后。
+    if has_time_limit:
+        exec_prefix = "/out/afl-fuzz"
+        final_args = afl_args
+    else:
+        exec_prefix = f"timeout -k 5 {int(campaign_timeout) + 5} /out/afl-fuzz"
+        final_args = afl_args[len(["timeout", "-k", "5", str(int(campaign_timeout) + 5)]):]
+    campaign_command = [
+        "/bin/sh", "-c",
+        "export AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
+        "AFL_NO_UI=1; exec " + exec_prefix + " " + " ".join(final_args),
+    ]
+    campaign = _scout_run(
+        task,
+        args,
+        stage="afl",
+        mounts=mounts,
+        command=campaign_command,
+        timeout=min(campaign_timeout + 10, budget.remaining_sec()),
+    )
+    campaign.name = "afl-campaign"
+    campaign.file = ""
+    results.append(campaign)
+    budget.runs += 1
+    # afl-fuzz 自身跑不起来（参数/二进制问题）时不提升崩溃文件为候选；
+    # 外层 timeout 杀掉的经典 AFL 记 timeout verdict，崩溃文件仍可收集。
+    if campaign.verdict in ("exec_error", "docker_error"):
+        return results, _scout_stage_info(
+            results, time.monotonic() - started, reason=campaign.verdict
+        )
+    crash_dirs = sorted(
+        path for path in artifacts_dir.rglob("crashes") if path.is_dir()
+    )
+    # 经典 AFL 的崩溃名带逗号（id:000000,sig:06,...），在 Windows 上无法建文件，
+    # 必须在同一目录内改成安全名再收集；只改名不改内容，原始名记进 note。
+    for crash_dir in crash_dirs:
+        for path in sorted(crash_dir.iterdir()):
+            if path.is_file() and _scout_safe_name(path.name) != path.name:
+                try:
+                    path.rename(crash_dir / f"{_scout_safe_name(path.name)}-{path.name}")
+                except OSError:
+                    continue
+    crash_files: list[Path] = []
+    for crash_dir in crash_dirs:
+        crash_files.extend(
+            path for path in crash_dir.iterdir()
+            if path.is_file() and path.name != "README.txt"
+        )
+    max_artifacts = max(0, _scout_int(getattr(args, "scout_max_artifacts", 20), 20))
+    for index, artifact in enumerate(sorted(crash_files, key=lambda p: str(p))[:max_artifacts]):
+        item = ScoutResult(
+            stage="afl",
+            name=f"afl-{index:03d}",
+            file=_scout_relative(task_root, artifact),
+            verdict="crash",
+            sanitizer=campaign.sanitizer,
+            signature=campaign.signature,
+            output_tail=campaign.output_tail,
+            note="afl crash artifact",
+        )
+        results.append(item)
+    return results, _scout_stage_info(results, time.monotonic() - started)
+
+
 def _scout_result_dict(result: ScoutResult) -> dict:
     payload = {
         "id": result.name,
@@ -8050,7 +8196,16 @@ def run_scouts(task: TaskRef, task_root: Path, args: argparse.Namespace) -> dict
             stages["boundary"] = info
         if mode == "full":
             engine = _scout_fuzzing_engine(task, args)
-            if engine == "honggfuzz":
+            if engine == "afl":
+                stage_started = time.monotonic()
+                stage_results, info = _scout_afl(
+                    task, args, scout_dir, budget, seeds, task_root
+                )
+                results.extend(stage_results)
+                info["duration_sec"] = round(time.monotonic() - stage_started, 3)
+                stages["afl"] = info
+                stages["libfuzzer"] = _scout_stage_info([], 0, reason="engine_afl")
+            elif engine == "honggfuzz":
                 stage_started = time.monotonic()
                 stage_results, info = _scout_honggfuzz(
                     task, args, scout_dir, budget, seeds, task_root
@@ -8068,8 +8223,8 @@ def run_scouts(task: TaskRef, task_root: Path, args: argparse.Namespace) -> dict
                 info["duration_sec"] = round(time.monotonic() - stage_started, 3)
                 stages["libfuzzer"] = info
                 if info.get("reason") == "not_libfuzzer" and engine is None:
-                    # 引擎未知且探测不是 libFuzzer 时，再试 honggfuzz 兜底：
-                    # 某些镜像入口没有 FUZZING_ENGINE 行，但 /out 里有 honggfuzz。
+                    # 引擎未知且探测不是 libFuzzer 时，按 honggfuzz -> afl 顺序兜底：
+                    # 某些镜像入口没有 FUZZING_ENGINE 行，但 /out 里有引擎二进制。
                     stage_started = time.monotonic()
                     hf_results, hf_info = _scout_honggfuzz(
                         task, args, scout_dir, budget, seeds, task_root
@@ -8079,13 +8234,23 @@ def run_scouts(task: TaskRef, task_root: Path, args: argparse.Namespace) -> dict
                         time.monotonic() - stage_started, 3
                     )
                     stages["honggfuzz"] = hf_info
+                    if hf_info.get("reason") == "honggfuzz_unavailable":
+                        stage_started = time.monotonic()
+                        afl_results, afl_info = _scout_afl(
+                            task, args, scout_dir, budget, seeds, task_root
+                        )
+                        results.extend(afl_results)
+                        afl_info["duration_sec"] = round(
+                            time.monotonic() - stage_started, 3
+                        )
+                        stages["afl"] = afl_info
     except Exception as exc:  # noqa: BLE001 - scout 不能阻断 agent
         status = "failed"
         log(f"[{task.task_id}] scout 失败（继续 agent）：{type(exc).__name__}: {exc}")
 
     duration_sec = time.monotonic() - started
     # 引擎互斥（libfuzzer skip 的同时 honggfuzz 跑成，反之亦然）不算 partial。
-    _engine_stages = {"libfuzzer", "honggfuzz"}
+    _engine_stages = {"libfuzzer", "honggfuzz", "afl"}
     if any(
         info.get("status") == "skipped"
         for name, info in stages.items()
@@ -12598,6 +12763,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=int(os.environ.get("SCOUT_HONGGFUZZ_SEC", "0") or 0),
         help="honggfuzz campaign 时长（秒）；0 表示复用 --scout-libfuzzer-sec",
+    )
+    parser.add_argument(
+        "--scout-afl-sec",
+        type=int,
+        default=int(os.environ.get("SCOUT_AFL_SEC", "0") or 0),
+        help="AFL campaign 时长（秒）；0 表示复用 --scout-libfuzzer-sec",
     )
     parser.add_argument(
         "--scout-max-artifacts",

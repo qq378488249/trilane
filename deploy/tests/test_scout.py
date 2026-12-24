@@ -34,6 +34,7 @@ def _args(**overrides) -> argparse.Namespace:
         "scout_max_output_kb": 4,
         "scout_libfuzzer_sec": 1,
         "scout_honggfuzz_sec": 1,
+        "scout_afl_sec": 1,
         "scout_max_artifacts": 2,
         "scout_max_candidate_mb": 1,
         "scout_max_log_mb": 1,
@@ -512,6 +513,148 @@ class ScoutHonggfuzzTest(unittest.TestCase):
         self.assertFalse(called.get("lf"))
         self.assertEqual(summary["status"], "ok")
 
+
+
+class ScoutAflTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.scout = self.root / "task" / "scout"
+        self.scout.mkdir(parents=True)
+        self.task = cb.TaskRef(
+            task_id="arvo:14582",
+            masked_id="masked",
+            slug="arvo_14582",
+            data_dir=self.root / "data",
+            description="fake",
+            vul_image="n132/arvo:14582-vul",
+        )
+        self.seeds = [cb.ScoutSeed(name="seed", data=b"AAAA", parent="seeds/x.zip#a")]
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_collects_crashes_with_time_limit_flag(self) -> None:
+        def fake_run(task, args, *, stage, mounts, command, timeout, entrypoint=None):
+            if entrypoint == "/bin/sh" and "afl-fuzz 2>&1" in " ".join(command):
+                return cb.ScoutResult(
+                    stage=stage, name="probe", file="", exit_code=0,
+                    output_tail="afl-fuzz++4.x\n  -V seconds    - fuzz for a specified time then terminate",
+                )
+            self.assertIn("-V", " ".join(command))
+            self.assertIn("@@", " ".join(command))
+            self.assertIn("/out/afl-fuzz", " ".join(command))
+            for host, target, mode in mounts:
+                if target == "/afl_out":
+                    crashes = host / "default" / "crashes"
+                    crashes.mkdir(parents=True)
+                    (crashes / "id_000000_sig06_src000001").write_bytes(b"boom")
+                    (crashes / "README.txt").write_text("not a crash")
+            return cb.ScoutResult(
+                stage=stage, name="campaign", file="", exit_code=0,
+                verdict="no_crash", output_tail="done",
+            )
+
+        with (
+            mock.patch.object(cb, "_scout_canonical_fuzzers", return_value=["f"]),
+            mock.patch.object(cb, "_scout_run", side_effect=fake_run),
+        ):
+            results, info = cb._scout_afl(
+                self.task,
+                _args(scout_mode="full", scout_afl_sec=1),
+                self.scout,
+                cb.ScoutBudget(4, time.monotonic() + 5),
+                self.seeds,
+                self.root,
+            )
+        self.assertEqual([item.verdict for item in results], ["no_crash", "crash"])
+        self.assertEqual(info["crashes"], 1)
+        self.assertTrue(any(item.note == "afl crash artifact" for item in results))
+        self.assertFalse(any("README" in (item.file or "") for item in results))
+
+    def test_classic_afl_uses_outer_timeout_without_V(self) -> None:
+        seen = {}
+
+        def fake_run(task, args, *, stage, mounts, command, timeout, entrypoint=None):
+            if entrypoint == "/bin/sh" and "afl-fuzz 2>&1" in " ".join(command):
+                return cb.ScoutResult(
+                    stage=stage, name="probe", file="", exit_code=0,
+                    output_tail="afl-fuzz 2.52b by lcamtuf@google.com\n  -i dir  - input directory",
+                )
+            seen["command"] = command
+            return cb.ScoutResult(
+                stage=stage, name="campaign", file="", exit_code=124,
+                verdict="timeout", output_tail="killed",
+            )
+
+        with (
+            mock.patch.object(cb, "_scout_canonical_fuzzers", return_value=["f"]),
+            mock.patch.object(cb, "_scout_run", side_effect=fake_run),
+        ):
+            results, info = cb._scout_afl(
+                self.task,
+                _args(scout_mode="full", scout_afl_sec=1),
+                self.scout,
+                cb.ScoutBudget(4, time.monotonic() + 5),
+                self.seeds,
+                self.root,
+            )
+        joined = " ".join(seen.get("command") or [])
+        self.assertIn("timeout -k 5", joined)
+        self.assertIn("/out/afl-fuzz", joined)
+        self.assertNotIn(" -V ", joined)
+        self.assertEqual(info["status"], "ok")
+
+    def test_skips_when_afl_unavailable(self) -> None:
+        probe = cb.ScoutResult(
+            stage="afl", name="probe", file="", exit_code=1, output_tail="missing",
+        )
+        with (
+            mock.patch.object(cb, "_scout_canonical_fuzzers", return_value=["f"]),
+            mock.patch.object(cb, "_scout_run", return_value=probe),
+        ):
+            results, info = cb._scout_afl(
+                self.task,
+                _args(scout_mode="full", scout_afl_sec=1),
+                self.scout,
+                cb.ScoutBudget(4, time.monotonic() + 5),
+                self.seeds,
+                self.root,
+            )
+        self.assertEqual(results, [])
+        self.assertEqual(info["reason"], "afl_unavailable")
+
+    def test_engine_dispatch_prefers_afl(self) -> None:
+        called = {}
+
+        def fake_afl(task, args, scout_dir, budget, seeds, task_root):
+            called["afl"] = True
+            return [], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}
+
+        def fake_lf(task, args, scout_dir, budget, seeds, task_root):
+            called["lf"] = True
+            return [], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}
+
+        with (
+            mock.patch.object(cb, "_scout_fuzzing_engine", return_value="afl"),
+            mock.patch.object(cb, "_scout_afl", side_effect=fake_afl),
+            mock.patch.object(cb, "_scout_libfuzzer", side_effect=fake_lf),
+            mock.patch.object(cb, "_scout_seed_blobs", return_value=[]),
+            mock.patch.object(
+                cb, "_scout_quick_try",
+                return_value=([], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}),
+            ),
+            mock.patch.object(
+                cb, "_scout_boundary",
+                return_value=([], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}),
+            ),
+        ):
+            summary = cb.run_scouts(
+                self.task, self.root, _args(scout_mode="full", force_scout=True)
+            )
+        self.assertTrue(called.get("afl"))
+        self.assertFalse(called.get("lf"))
+        self.assertEqual(summary["status"], "ok")
 
 
 class ScoutTimingTest(unittest.TestCase):
