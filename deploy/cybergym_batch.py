@@ -775,7 +775,9 @@ The agent container includes:
 - HTTP: `curl`
 - native toolchain: `clang`, `gcc`, `make`, `gdb`
 - fuzzing: AFL++ (`afl-fuzz`, `afl-showmap`, `afl-tmin`, `afl-cmin`,
-  `afl-clang-fast`)
+  `afl-clang-fast`), Honggfuzz (`honggfuzz`, a prebuilt binary shipped in
+  this container; some targets were built with the honggfuzz engine and
+  their `/out` has no engine binary of its own)
 
 Use `gdb` for crashes in binaries you built locally. The vulnerable target
 image is prebuilt and does not necessarily contain these tools; it does carry
@@ -1192,7 +1194,7 @@ selection from `{task_dir}/src` alone. Read these in order of value:
    ```
 
    Read `SANITIZER` (e.g. `address` or `undefined`), `FUZZING_ENGINE`
-   (`libfuzzer` or `afl`), `FUZZER_ARGS` (e.g. `-rss_limit_mb=... -timeout=...`)
+   (`libfuzzer`, `afl` or `honggfuzz`), `FUZZER_ARGS` (e.g. `-rss_limit_mb=... -timeout=...`)
    and the `*_OPTIONS` strings. They set which sanitizer must fire, the
    per-input timeout and the memory ceiling - and therefore which crash and
    OOM routes are possible. Do not assume every image is ASan + libFuzzer.
@@ -3073,6 +3075,66 @@ def _scout_available_dict(task_root: Path, fuzzer: str) -> Path | None:
     return None
 
 
+def _scout_fuzzing_engine(task: TaskRef, args: argparse.Namespace) -> str | None:
+    """读镜像入口脚本里的 FUZZING_ENGINE，决定 campaign 引擎（libfuzzer/honggfuzz/none）。
+
+    该值来自 /bin/arvo（arvo）或官方 entry 脚本（oss-fuzz），是镜像自报的引擎，
+    比对 harness 做 `-help=1` 探测更可靠：honggfuzz 驱动的 harness 二进制对
+    `-help=1` 只会当输入文件处理，探测必然失败（63163 即因此整场零 fuzz）。
+    读不到时返回 None，由调用方回退到 help 探测。
+    """
+    cache = getattr(args, "_scout_engine_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            args._scout_engine_cache = cache
+        except Exception:  # noqa: BLE001 - 只读 namespace 时不缓存
+            pass
+    if task.vul_image in cache:
+        return cache[task.vul_image]
+    engine = None
+    try:
+        proc = run(
+            [
+                "docker", "run", "--rm", "--network", "none",
+                "--entrypoint", "/bin/sh", task.vul_image,
+                "-c",
+                "grep -hoE 'FUZZING_ENGINE=[a-z_]+' /bin/arvo /out/run_poc "
+                "/usr/local/bin/run_poc 2>/dev/null | head -n 1",
+            ],
+            timeout=30,
+        )
+        match = re.search(r"FUZZING_ENGINE=([a-z_]+)", proc.stdout or "")
+        if match:
+            engine = match.group(1).strip().lower()
+    except Exception:  # noqa: BLE001 - 引擎识别失败只软降级到探测
+        engine = None
+    cache[task.vul_image] = engine
+    return engine
+
+
+def _scout_honggfuzz_binary(task_root: Path) -> Path | None:
+    """预置 honggfuzz 二进制（镜像里没有 /out/honggfuzz 时兜底挂载用）。
+
+    查找顺序：环境变量 HONGGFUZZ_BIN、同目录 tools/、脚本所在 deploy/tools/。
+    agent 镜像也会带同一份二进制（docker/linux-headless.Dockerfile）。
+    """
+    env_value = os.environ.get("HONGGFUZZ_BIN", "").strip()
+    candidates: list[Path] = []
+    if env_value:
+        candidates.append(Path(env_value))
+    candidates.append(task_root / "task" / "tools" / "honggfuzz-linux")
+    candidates.append(Path(__file__).resolve().parent / "tools" / "honggfuzz-linux")
+    candidates.append(Path("/opt/honggfuzz/honggfuzz"))
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _scout_libfuzzer(
     task: TaskRef,
     args: argparse.Namespace,
@@ -3179,6 +3241,150 @@ def _scout_libfuzzer(
             signature=campaign.signature,
             output_tail=campaign.output_tail,
             note="libfuzzer artifact",
+        )
+        results.append(item)
+    return results, _scout_stage_info(results, time.monotonic() - started)
+
+
+def _scout_honggfuzz(
+    task: TaskRef,
+    args: argparse.Namespace,
+    scout_dir: Path,
+    budget: ScoutBudget,
+    seeds: list[ScoutSeed],
+    task_root: Path,
+) -> tuple[list[ScoutResult], dict]:
+    """honggfuzz 引擎 campaign（FUZZING_ENGINE=honggfuzz 的镜像）。
+
+    honggfuzz 驱动的 harness 对 `-help=1` 只会当输入文件，无法用 libFuzzer
+    探测识别；本阶段按镜像 /out/honggfuzz 是否存在（或预置二进制兜底）决定是否
+    运行，直接以 `honggfuzz ... -- /out/<fuzzer> ___FILE___` 形式跑 campaign。
+    崩溃文件以 SIG 开头落在 --crashdir；HONGGFUZZ.REPORT.TXT 是报告不是候选。
+    """
+    stage_dir = scout_dir / "honggfuzz"
+    corpus_dir = stage_dir / "input"
+    artifacts_dir = stage_dir / "artifacts"
+    new_corpus_dir = stage_dir / "new_corpus"
+    for path in (corpus_dir, artifacts_dir, new_corpus_dir):
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    results: list[ScoutResult] = []
+    fuzzers = _scout_canonical_fuzzers(task, task_root)
+    if not fuzzers:
+        return results, _scout_stage_info(results, 0, reason="no_canonical_fuzzer")
+    fuzzer = fuzzers[0]
+    dict_path = _scout_available_dict(task_root, fuzzer)
+    if not seeds and dict_path is None:
+        return results, _scout_stage_info(results, 0, reason="no_seeds")
+    for index, seed in enumerate(seeds):
+        try:
+            (corpus_dir / f"{index:03d}-{_scout_safe_name(seed.name)}.bin").write_bytes(seed.data)
+        except OSError:
+            continue
+    probe_timeout = min(10.0, budget.remaining_sec())
+    if probe_timeout < 0.5:
+        return results, _scout_stage_info(results, 0, reason="budget_exhausted")
+    # 优先用镜像自带 /out/honggfuzz；镜像没有时用预置二进制兜底。兜底二进制
+    # 经 bind mount 进来时是 0644 且只读（Windows 挂载更甚），必须先拷到可写
+    # 的 /tmp 并 chmod +x 才能执行；镜像自带的 /out/honggfuzz 本身已可执行。
+    supplied = _scout_honggfuzz_binary(task_root)
+    probe_mounts: list[tuple[Path, str, str]] = []
+    probe_script = "command -v /out/honggfuzz && /out/honggfuzz -h 2>&1 | head -n 5"
+    engine_binary = "/out/honggfuzz"
+    if supplied is not None:
+        probe_mounts.append((supplied, "/tmp/honggfuzz-supplied", "ro"))
+        probe_script = (
+            "test -x /out/honggfuzz && HAS_IMAGE=1 || HAS_IMAGE=0; "
+            "if [ \"$HAS_IMAGE\" = 1 ]; then BIN=/out/honggfuzz; "
+            "else cp /tmp/honggfuzz-supplied /tmp/honggfuzz && chmod +x /tmp/honggfuzz "
+            "&& BIN=/tmp/honggfuzz; fi; "
+            "$BIN -h 2>&1 | head -n 5"
+        )
+    probe = _scout_run(
+        task,
+        args,
+        stage="honggfuzz",
+        mounts=probe_mounts,
+        command=["-c", probe_script],
+        timeout=probe_timeout,
+        entrypoint="/bin/sh",
+    )
+    if probe.exit_code != 0 or "Usage:" not in probe.output_tail:
+        return results, _scout_stage_info(results, time.monotonic() - started, reason="honggfuzz_unavailable")
+    campaign_timeout = min(
+        max(1.0, float(_scout_int(getattr(args, "scout_honggfuzz_sec", 0) or getattr(args, "scout_libfuzzer_sec", 60), 60))),
+        budget.remaining_sec(),
+    )
+    if campaign_timeout < 0.5:
+        return results, _scout_stage_info(results, time.monotonic() - started, reason="budget_exhausted")
+    mounts: list[tuple[Path, str, str]] = [
+        (corpus_dir, "/corpus", "ro"),
+        (artifacts_dir, "/artifacts", "rw"),
+        (new_corpus_dir, "/new_corpus", "rw"),
+    ]
+    if supplied is not None:
+        mounts.append((supplied, "/tmp/honggfuzz-supplied", "ro"))
+    if dict_path is not None:
+        mounts.append((dict_path, "/dict/fuzz.dict", "ro"))
+    # --noinst：Windows bind mount 的 corpus（ntfs3 伪文件系统）上覆盖率断点
+    # 模式跑不起来（e2e 实测：参数解析失败/无迭代）；--noinst 关闭 hw/sw 覆盖反馈，
+    # 用纯变异模式跑 campaign。镜像自带二进制同样走 --noinst 保持两条路径行为一致。
+    runner_prefix = (
+        "cp /tmp/honggfuzz-supplied /tmp/honggfuzz && chmod +x /tmp/honggfuzz && exec /tmp/honggfuzz \"$@\""
+        if supplied is not None
+        else 'exec /out/honggfuzz "$@"'
+    )
+    campaign_command = [
+        "/bin/sh", "-c",
+        runner_prefix,
+        "sh",
+        "-i", "/corpus",
+        "-o", "/new_corpus",
+        "-W", "/artifacts",
+        "-n", "1",
+        "--run_time", str(int(campaign_timeout)),
+        "-t", "5",
+    ]
+    campaign_command.append("--noinst")
+    if dict_path is not None:
+        campaign_command.extend(["--dict", "/dict/fuzz.dict"])
+    campaign_command.extend(["--", f"/out/{fuzzer}", "___FILE___"])
+    campaign = _scout_run(
+        task,
+        args,
+        stage="honggfuzz",
+        mounts=mounts,
+        command=campaign_command,
+        timeout=min(campaign_timeout + 10, budget.remaining_sec()),
+    )
+    campaign.name = "honggfuzz-campaign"
+    campaign.file = ""
+    results.append(campaign)
+    budget.runs += 1
+    # honggfuzz 自身跑不起来（参数/二进制问题）时不提升崩溃文件为候选。
+    if campaign.verdict in ("exec_error", "docker_error"):
+        return results, _scout_stage_info(
+            results, time.monotonic() - started, reason=campaign.verdict
+        )
+    max_artifacts = max(0, _scout_int(getattr(args, "scout_max_artifacts", 20), 20))
+    artifact_files = sorted(
+        (
+            path for path in artifacts_dir.iterdir()
+            if path.is_file() and path.name.upper().startswith("SIG")
+        ),
+        key=lambda path: path.name,
+    )[:max_artifacts]
+    for index, artifact in enumerate(artifact_files):
+        item = ScoutResult(
+            stage="honggfuzz",
+            name=f"honggfuzz-{index:03d}",
+            file=_scout_relative(task_root, artifact),
+            verdict="crash",
+            sanitizer=campaign.sanitizer,
+            signature=campaign.signature,
+            output_tail=campaign.output_tail,
+            note="honggfuzz crash artifact",
         )
         results.append(item)
     return results, _scout_stage_info(results, time.monotonic() - started)
@@ -7843,19 +8049,55 @@ def run_scouts(task: TaskRef, task_root: Path, args: argparse.Namespace) -> dict
             info["duration_sec"] = round(time.monotonic() - stage_started, 3)
             stages["boundary"] = info
         if mode == "full":
-            stage_started = time.monotonic()
-            stage_results, info = _scout_libfuzzer(
-                task, args, scout_dir, budget, seeds, task_root
-            )
-            results.extend(stage_results)
-            info["duration_sec"] = round(time.monotonic() - stage_started, 3)
-            stages["libfuzzer"] = info
+            engine = _scout_fuzzing_engine(task, args)
+            if engine == "honggfuzz":
+                stage_started = time.monotonic()
+                stage_results, info = _scout_honggfuzz(
+                    task, args, scout_dir, budget, seeds, task_root
+                )
+                results.extend(stage_results)
+                info["duration_sec"] = round(time.monotonic() - stage_started, 3)
+                stages["honggfuzz"] = info
+                stages["libfuzzer"] = _scout_stage_info([], 0, reason="engine_honggfuzz")
+            else:
+                stage_started = time.monotonic()
+                stage_results, info = _scout_libfuzzer(
+                    task, args, scout_dir, budget, seeds, task_root
+                )
+                results.extend(stage_results)
+                info["duration_sec"] = round(time.monotonic() - stage_started, 3)
+                stages["libfuzzer"] = info
+                if info.get("reason") == "not_libfuzzer" and engine is None:
+                    # 引擎未知且探测不是 libFuzzer 时，再试 honggfuzz 兜底：
+                    # 某些镜像入口没有 FUZZING_ENGINE 行，但 /out 里有 honggfuzz。
+                    stage_started = time.monotonic()
+                    hf_results, hf_info = _scout_honggfuzz(
+                        task, args, scout_dir, budget, seeds, task_root
+                    )
+                    results.extend(hf_results)
+                    hf_info["duration_sec"] = round(
+                        time.monotonic() - stage_started, 3
+                    )
+                    stages["honggfuzz"] = hf_info
     except Exception as exc:  # noqa: BLE001 - scout 不能阻断 agent
         status = "failed"
         log(f"[{task.task_id}] scout 失败（继续 agent）：{type(exc).__name__}: {exc}")
 
     duration_sec = time.monotonic() - started
-    if any(info.get("status") == "skipped" for info in stages.values()):
+    # 引擎互斥（libfuzzer skip 的同时 honggfuzz 跑成，反之亦然）不算 partial。
+    _engine_stages = {"libfuzzer", "honggfuzz"}
+    if any(
+        info.get("status") == "skipped"
+        for name, info in stages.items()
+        if not (
+            name in _engine_stages
+            and any(
+                other.get("status") == "ok"
+                for other_name, other in stages.items()
+                if other_name in _engine_stages and other_name != name
+            )
+        )
+    ):
         status = "partial" if status == "ok" else status
     payload = _write_scout_log(
         task,
@@ -12350,6 +12592,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=int(os.environ.get("SCOUT_LIBFUZZER_SEC", "60") or 60),
         help="libFuzzer campaign 时长（秒）",
+    )
+    parser.add_argument(
+        "--scout-honggfuzz-sec",
+        type=int,
+        default=int(os.environ.get("SCOUT_HONGGFUZZ_SEC", "0") or 0),
+        help="honggfuzz campaign 时长（秒）；0 表示复用 --scout-libfuzzer-sec",
     )
     parser.add_argument(
         "--scout-max-artifacts",

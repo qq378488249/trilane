@@ -95,6 +95,7 @@ x-batch-common: &batch-common
     SCOUT_MAX_RUNS: ${SCOUT_MAX_RUNS:-40}
     SCOUT_MAX_OUTPUT_KB: ${SCOUT_MAX_OUTPUT_KB:-128}
     SCOUT_LIBFUZZER_SEC: ${SCOUT_LIBFUZZER_SEC:-180}
+    SCOUT_HONGGFUZZ_SEC: ${SCOUT_HONGGFUZZ_SEC:-0}
     SCOUT_MAX_ARTIFACTS: ${SCOUT_MAX_ARTIFACTS:-20}
     SCOUT_MAX_CANDIDATE_MB: ${SCOUT_MAX_CANDIDATE_MB:-4}
     SCOUT_MAX_LOG_MB: ${SCOUT_MAX_LOG_MB:-16}
@@ -274,6 +275,8 @@ x-batch-args: &batch-args
   - "${SCOUT_MAX_OUTPUT_KB:-128}"
   - --scout-libfuzzer-sec
   - "${SCOUT_LIBFUZZER_SEC:-180}"
+  - --scout-honggfuzz-sec
+  - "${SCOUT_HONGGFUZZ_SEC:-0}"
   - --scout-max-artifacts
   - "${SCOUT_MAX_ARTIFACTS:-20}"
   - --scout-max-candidate-mb

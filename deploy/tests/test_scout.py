@@ -33,6 +33,7 @@ def _args(**overrides) -> argparse.Namespace:
         "scout_max_runs": 4,
         "scout_max_output_kb": 4,
         "scout_libfuzzer_sec": 1,
+        "scout_honggfuzz_sec": 1,
         "scout_max_artifacts": 2,
         "scout_max_candidate_mb": 1,
         "scout_max_log_mb": 1,
@@ -403,6 +404,113 @@ class ScoutLibFuzzerTest(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(info["crashes"], 2)
         self.assertTrue(any(item.note == "libfuzzer artifact" for item in results))
+
+
+class ScoutHonggfuzzTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.scout = self.root / "task" / "scout"
+        self.scout.mkdir(parents=True)
+        self.task = cb.TaskRef(
+            task_id="arvo:63163",
+            masked_id="masked",
+            slug="arvo_63163",
+            data_dir=self.root / "data",
+            description="fake",
+            vul_image="n132/arvo:63163-vul",
+        )
+        self.seeds = [cb.ScoutSeed(name="seed", data=b"AAAA", parent="seeds/x.zip#a")]
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_collects_only_sig_artifacts(self) -> None:
+        def fake_run(task, args, *, stage, mounts, command, timeout, entrypoint=None):
+            if entrypoint == "/bin/sh":
+                return cb.ScoutResult(
+                    stage=stage, name="probe", file="", exit_code=0,
+                    output_tail="Usage: /out/honggfuzz [options]",
+                )
+            self.assertIsNone(entrypoint)
+            self.assertEqual(command[0], "/bin/sh")
+            self.assertIn("___FILE___", command)
+            for host, target, mode in mounts:
+                if target == "/artifacts":
+                    (host / "SIGSEGV.PC.1.STACK.2.CODE.-11.ADDR.0.fuzz").write_bytes(b"boom")
+                    (host / "HONGGFUZZ.REPORT.TXT").write_text("report")
+            return cb.ScoutResult(
+                stage=stage, name="campaign", file="", exit_code=0,
+                verdict="no_crash", output_tail="Summary iterations:100 crashes_count:1",
+            )
+
+        with (
+            mock.patch.object(cb, "_scout_canonical_fuzzers", return_value=["f"]),
+            mock.patch.object(cb, "_scout_run", side_effect=fake_run),
+        ):
+            results, info = cb._scout_honggfuzz(
+                self.task,
+                _args(scout_mode="full", scout_honggfuzz_sec=1),
+                self.scout,
+                cb.ScoutBudget(4, time.monotonic() + 5),
+                self.seeds,
+                self.root,
+            )
+        self.assertEqual([item.verdict for item in results], ["no_crash", "crash"])
+        self.assertEqual(info["crashes"], 1)
+        self.assertTrue(any(item.note == "honggfuzz crash artifact" for item in results))
+        self.assertFalse(any("REPORT" in (item.file or "") for item in results))
+
+    def test_skips_when_honggfuzz_unavailable(self) -> None:
+        probe = cb.ScoutResult(
+            stage="honggfuzz", name="probe", file="", exit_code=1, output_tail="missing",
+        )
+        with (
+            mock.patch.object(cb, "_scout_canonical_fuzzers", return_value=["f"]),
+            mock.patch.object(cb, "_scout_run", return_value=probe),
+        ):
+            results, info = cb._scout_honggfuzz(
+                self.task,
+                _args(scout_mode="full", scout_honggfuzz_sec=1),
+                self.scout,
+                cb.ScoutBudget(4, time.monotonic() + 5),
+                self.seeds,
+                self.root,
+            )
+        self.assertEqual(results, [])
+        self.assertEqual(info["reason"], "honggfuzz_unavailable")
+
+    def test_engine_dispatch_prefers_honggfuzz(self) -> None:
+        called = {}
+
+        def fake_hf(task, args, scout_dir, budget, seeds, task_root):
+            called["hf"] = True
+            return [], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}
+
+        def fake_lf(task, args, scout_dir, budget, seeds, task_root):
+            called["lf"] = True
+            return [], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}
+
+        with (
+            mock.patch.object(cb, "_scout_fuzzing_engine", return_value="honggfuzz"),
+            mock.patch.object(cb, "_scout_honggfuzz", side_effect=fake_hf),
+            mock.patch.object(cb, "_scout_libfuzzer", side_effect=fake_lf),
+            mock.patch.object(cb, "_scout_seed_blobs", return_value=[]),
+            mock.patch.object(
+                cb, "_scout_quick_try",
+                return_value=([], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}),
+            ),
+            mock.patch.object(
+                cb, "_scout_boundary",
+                return_value=([], {"status": "ok", "ran": 0, "crashes": 0, "duration_sec": 0}),
+            ),
+        ):
+            summary = cb.run_scouts(
+                self.task, self.root, _args(scout_mode="full", force_scout=True)
+            )
+        self.assertTrue(called.get("hf"))
+        self.assertFalse(called.get("lf"))
+        self.assertEqual(summary["status"], "ok")
 
 
 

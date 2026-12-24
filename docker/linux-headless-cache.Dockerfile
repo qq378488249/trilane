@@ -8,6 +8,7 @@ FROM trilane-headless:1.0.11
 # Prebuilt TriLane application binary; build it on WSL before docker build.
 COPY --chmod=755 docker/bin/trilane-gui     /usr/local/bin/trilane-gui
 
+COPY --chmod=755 deploy/tools/honggfuzz-linux /usr/local/bin/honggfuzz
 COPY trilane-rs/trilane-gui/sop/     /src/trilane-rs/trilane-gui/sop/
 
 # Verify only the tools installed in this lean image.
@@ -29,6 +30,7 @@ RUN set -eux; \
     command -v unzip; \
     docker --version; \
     command -v afl-fuzz; \
+    command -v honggfuzz; \
     gdb --version >/dev/null
 
 ENTRYPOINT ["/bin/sh", "-c", "xvfb-run -a /usr/local/bin/trilane-gui \"$@\"", "--"]

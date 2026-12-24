@@ -64,6 +64,12 @@ RUN set -eux; \
       gdb; \
     rm -rf /var/lib/apt/lists/*
 
+# Honggfuzz: Ubuntu has no honggfuzz package, so ship the prebuilt binary
+# extracted from an oss-fuzz honggfuzz image (/out/honggfuzz). Targets built
+# with FUZZING_ENGINE=honggfuzz otherwise have no fuzzing engine available
+# (the vul image has no engine binary in PATH either).
+COPY --chmod=755 deploy/tools/honggfuzz-linux /usr/local/bin/honggfuzz
+
 # Docker CLI: connects to the per-task DinD socket mounted at runtime.
 COPY --from=docker.1ms.run/library/docker:cli \
     /usr/local/bin/docker /usr/local/bin/docker
@@ -97,6 +103,7 @@ RUN set -eux; \
     command -v unzip; \
     docker --version; \
     command -v afl-fuzz; \
+    command -v honggfuzz; \
     ctags --version | head -1; \
     gdb --version >/dev/null
 
