@@ -89,3 +89,4 @@ ocr-host-test-26682/
 deploy/offline-bundle/
 runs-root/
 scratch-solve/
+.scratch/
