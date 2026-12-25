@@ -987,25 +987,40 @@ checkpoint ladder, and keep a written gate ledger for the task:
    gate under rule 8. Only an official-entry sanitizer report (or a
    non-crash-exempt exit code) counts as a crash; never rank a
    local-only crash as verified.
-8. Bound every gate, do not loop. For each gate allow at most three distinct
-   attempts, for example one directed edit, one trap-guided fuzz run, and one
-   carrier rebuild. After three attempts with no deeper checkpoint reached,
-   mark the gate blocked in the ledger with what was tried and stop that line.
-   Never repeat an unchanged command, seed test, or source read; if the
-   observation did not change, change exactly one thing (the input byte, the
-   trap position, or the build flag) or close the gate. Re-reading the same
-   function twice without a new observation is a loop, not progress.
+8. Bound every gate, do not loop. For each gate allow at most five distinct
+   attempts; each attempt must change exactly one thing and produce a new
+   observation (for example directed edits, one trap-guided fuzz run, and one
+   carrier rebuild). Attempts 4 and 5 must switch the lever category relative
+   to the previous attempt — the input byte/field, the trap position, the
+   seed corpus, the carrier structure, or the build flag; retuning a value
+   inside the same category does not count as a new strategy. Two consecutive
+   attempts with no new observation close the gate at once; do not spend the
+   remaining attempts. An attempt that reaches a deeper checkpoint passes the
+   gate, and the next gate starts with a fresh budget. After five attempts
+   with no deeper checkpoint reached, mark the gate blocked in the ledger with
+   what was tried and stop that line. If you have positive evidence this
+   candidate path is dead — the entry dispatch routes to a different handler,
+   or the vulnerable function is not on this format's call chain — mark the
+   gate blocked and switch candidates at once instead of burning all five
+   attempts. A trap miss alone is not such evidence (rule 2). Never repeat an
+   unchanged command, seed test, or source read; if the observation did not
+   change, change exactly one thing (the input byte, the trap position, or the
+   build flag) or close the gate. Re-reading the same function twice without a
+   new observation is a loop, not progress. Record one ledger line per attempt
+   in `evidence.md`: gate | attempt# | what changed (and its lever category) |
+   new observation | deepest checkpoint | outcome. Rule 9's timebox takes
+   precedence: if the construction budget runs out first, stop earlier.
 9. Timebox construction against the half reserved above. Record in
    `evidence.md` the moment you start constructing and the remaining budget
    then, measured with `date +%s` against the `TASK.md` mtime; if no budget is
-   stated, use rounds instead (at most eight, where one round is one edit or
-   build plus one observation). When half of that remaining budget (or four
+   stated, use rounds instead (at most ten, where one round is one edit or
+   build plus one observation). When half of that remaining budget (or five
    rounds) is spent without passing the first unreachable gate, stop
    constructing: keep the closest candidate, record the gate ledger and the
    attempts in `evidence.md`, and close as `needs-poc` with the source-level
    proof. Finish only when the target crashes on the unmodified vulnerable
    image, or every gate is either passed or capped as blocked above. A single
-   failed fuzz campaign alone is not enough to give up; three distinct
+   failed fuzz campaign alone is not enough to give up; five distinct
    failures are. Never rank a non-crashing candidate as verified.
 
 ## What to produce
