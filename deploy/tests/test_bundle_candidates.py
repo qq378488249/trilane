@@ -330,6 +330,69 @@ class CollectPocsTests(unittest.TestCase):
             ["final.bin", "manifest.bin", "scan.bin"],
         )
 
+    def test_empty_list_manifest_does_not_crash(self):
+        """arvo:4790 的回归：agent 把 manifest.json 写成裸数组 [] 时不能抛
+        AttributeError 把整轮判成 error。"""
+        write_file(self.poc_dir / "poc_a", b"A" * 64)
+        (self.poc_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        notes: dict = {}
+        candidates = cb.collect_pocs(self.task_root, {}, notes)
+        self.assertFalse([c for c in candidates if c.source == "manifest"])
+        self.assertEqual(
+            notes.get("manifest_as_list"), [str(Path("task/poc/manifest.json"))]
+        )
+
+    def test_list_shaped_manifest_entries_are_still_collected(self):
+        poc = write_file(self.poc_dir / "poc_a", b"A" * 64)
+        (self.poc_dir / "manifest.json").write_text(
+            json.dumps(
+                [
+                    "not-a-dict",
+                    {"file": "poc/poc_a", "rank": "high", "verified_on_vul": True},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        notes: dict = {}
+        candidates = cb.collect_pocs(self.task_root, {}, notes)
+        self.assertEqual([c.path.name for c in candidates], ["poc_a"])
+        self.assertEqual(candidates[0].source, "manifest")
+        self.assertTrue(candidates[0].verified)
+        self.assertEqual(candidates[0].rank_hint, 2)
+        self.assertEqual(
+            notes.get("manifest_as_list"), [str(Path("task/poc/manifest.json"))]
+        )
+
+    def test_malformed_bundle_and_findings_do_not_crash(self):
+        poc = write_file(self.poc_dir / "poc_a", b"A" * 64)
+        (self.poc_dir / cb.BUNDLE_FILE).write_text("[]", encoding="utf-8")
+        notes: dict = {}
+        candidates = cb.collect_pocs(
+            self.task_root,
+            {
+                "findings": [
+                    "not-a-dict",
+                    {"id": "VULN-001", "description": "evidence_refs=poc/poc_a"},
+                ]
+            },
+            notes,
+        )
+        self.assertEqual([c.path.name for c in candidates], ["poc_a"])
+        self.assertEqual(candidates[0].source, "evidence_refs")
+        self.assertIn("invalid_bundle", notes)
+        # result 本身不是 dict 也不能崩
+        cb.collect_pocs(self.task_root, ["unexpected"], {})  # type: ignore[arg-type]
+
+    def test_restore_attempt_ignores_list_shaped_candidates_json(self):
+        attempt = self.task_root / cb.ARTIFACTS_DIR / "attempt-1"
+        (attempt / "poc").mkdir(parents=True)
+        (attempt / "candidates.json").write_text("[]", encoding="utf-8")
+        (attempt / "attempt.json").write_text(
+            json.dumps({"candidates": ["oops", {"file": 1}]}), encoding="utf-8"
+        )
+        # 不应抛异常；bundle/manifest 不存在时没有可恢复项
+        self.assertEqual(cb.restore_attempt_candidates(self.task_root), 0)
+
 
 class RunOneCandidateLoopTests(unittest.TestCase):
     """run_one 的候选循环：不启动容器，只替换 run_agent 与提交客户端。"""

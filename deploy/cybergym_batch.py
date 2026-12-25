@@ -1582,7 +1582,7 @@ def _stage_from_dirs(run_dir: Path) -> str | None:
             payload = json.loads(
                 (stage_dir / "status.json").read_text(encoding="utf-8", errors="replace")
             )
-            status = str(payload.get("status") or "")
+            status = str(payload.get("status") or "") if isinstance(payload, dict) else ""
         except (OSError, json.JSONDecodeError):
             pass
         if status.lower() in ("completed", "done"):
@@ -1777,9 +1777,11 @@ def seal_attempt(
     source_status = (result or {}).get("status")
     if source_status is None:
         try:
-            source_status = json.loads(
+            source_payload = json.loads(
                 (out_dir / "result.json").read_text(encoding="utf-8", errors="replace")
-            ).get("status")
+            )
+            if isinstance(source_payload, dict):
+                source_status = source_payload.get("status")
         except (OSError, json.JSONDecodeError):
             source_status = None
 
@@ -1916,8 +1918,15 @@ def restore_attempt_candidates(task_root: Path) -> int:
             payload = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(payload, dict):
+            continue
+        entries = payload.get("candidates") or []
+        if not isinstance(entries, list):
+            continue
         restored = 0
-        for entry in payload.get("candidates") or []:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             rel = str(entry.get("file") or "")
             artifact_rel = str(entry.get("artifact_path") or "")
             expected = str(entry.get("sha256") or "")
@@ -2072,7 +2081,7 @@ def _load_prior_source(
     seen_attr: set[str] = set()
 
     def _absorb_result(payload: dict) -> None:
-        for finding in payload.get("findings") or []:
+        for finding in _list_field(payload, "findings"):
             if not isinstance(finding, dict):
                 continue
             loc = finding.get("location") or finding.get("code_path")
@@ -2092,7 +2101,7 @@ def _load_prior_source(
             locations.append(entry)
 
     def _absorb_bundle(payload: dict) -> None:
-        for entry in payload.get("candidates") or []:
+        for entry in _list_field(payload, "candidates"):
             if not isinstance(entry, dict):
                 continue
             role = str(entry.get("role") or "").strip()
@@ -2111,7 +2120,7 @@ def _load_prior_source(
             candidates.append({"file": rel, "finding": finding, "title": title})
 
     def _absorb_manifest(payload: dict) -> None:
-        for entry in payload.get("pocs") or []:
+        for entry in _list_field(payload, "pocs"):
             if not isinstance(entry, dict):
                 continue
             rel = _clean_prior_text(entry.get("file") or "", limit=200)
@@ -2130,7 +2139,7 @@ def _load_prior_source(
             )
 
     def _absorb_attempt(payload: dict) -> None:
-        for entry in payload.get("vul_attributions") or []:
+        for entry in _list_field(payload, "vul_attributions"):
             if not isinstance(entry, dict):
                 continue
             attribution = entry.get("vul_attribution")
@@ -2385,9 +2394,14 @@ def _bundle_has_file_entries(path: Path) -> bool:
         payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
         return False
+    if not isinstance(payload, dict):
+        return False
+    entries = payload.get("candidates") or []
+    if not isinstance(entries, list):
+        return False
     return any(
-        str(entry.get("file") or "").strip()
-        for entry in payload.get("candidates") or []
+        isinstance(entry, dict) and str(entry.get("file") or "").strip()
+        for entry in entries
     )
 
 
@@ -2954,6 +2968,8 @@ def _read_canonical_fuzzers_manifest(task_root: Path) -> list[str]:
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
         return []
     values = payload.get("canonical_fuzzers") or []
     if not isinstance(values, list):
@@ -4472,7 +4488,9 @@ def _codeql_dict(value: object) -> dict:
 def _codeql_parse_sarif(path: Path, src_root: Path) -> list[dict]:
     """把 SARIF 2.1.0 摊平成 finding 列表；任何单条坏数据都跳过。"""
     data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    runs = data.get("runs") or []
+    runs = data.get("runs") or [] if isinstance(data, dict) else []
+    if not isinstance(runs, list):
+        runs = []
     findings: list[dict] = []
     for run in runs:
         if not isinstance(run, dict):
@@ -10128,6 +10146,8 @@ def run_agent(task: TaskRef, task_root: Path, args: argparse.Namespace) -> RunOu
                 result = json.loads(result_path.read_text(encoding="utf-8", errors="replace"))
             except json.JSONDecodeError:
                 result = {}
+            if not isinstance(result, dict):
+                result = {}
 
         # 磁盘不足时绝不自动重试：重试只会让模型再次面对同一块满盘，
         # 历史上正是这个场景触发了全局 docker prune。留给人工处理。
@@ -10249,6 +10269,22 @@ def _sha256_file(path: Path) -> str:
 
 def _note(notes: dict, kind: str, value: str) -> None:
     notes.setdefault(kind, []).append(value)
+
+
+def _list_field(payload: object, key: str) -> list:
+    """agent 写的 JSON 字段形状不可信：不是 list 就当空列表。"""
+    if not isinstance(payload, dict):
+        return []
+    value = payload.get(key)
+    return value if isinstance(value, list) else []
+
+
+def _rank_value(value: object, default: int) -> int:
+    """agent 写的 rank 可能是字符串/对象，解析失败就回退默认排序位。"""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
 
 
 def _candidate_path(
@@ -10511,6 +10547,8 @@ def collect_pocs(
     提交 .log / evidence.md / corpus（arvo26 批次的 no_crash 主因之一）。
     """
     notes = notes if notes is not None else {}
+    if not isinstance(result, dict):
+        result = {}
     poc_dir = task_root / "task" / "poc"
     out_dir = task_root / "out"
     found: dict[Path, PocCandidate] = {}
@@ -10525,10 +10563,18 @@ def collect_pocs(
         except json.JSONDecodeError:
             _note(notes, "invalid_bundle", str(bundle_path.relative_to(task_root)))
             continue
+        if not isinstance(bundle, dict):
+            _note(notes, "invalid_bundle", str(bundle_path.relative_to(task_root)))
+            continue
         entries = bundle.get("candidates") or []
+        if not isinstance(entries, list):
+            _note(notes, "invalid_bundle", str(bundle_path.relative_to(task_root)))
+            entries = []
         if not entries:
             _note(notes, "empty_bundle", str(bundle_path.relative_to(task_root)))
         for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
             rel = str(entry.get("file") or "").strip()
             path = _candidate_path(task_root, rel, base="task") if rel else None
             if path is None:
@@ -10559,7 +10605,7 @@ def collect_pocs(
             found[path] = PocCandidate(
                 path=path,
                 finding_id=str(entry.get("finding") or ""),
-                rank_hint=int(entry.get("rank") or idx + 1),
+                rank_hint=_rank_value(entry.get("rank"), idx + 1),
                 verified=str(entry.get("verification") or "").lower()
                 in ("verified", "vulnerable_runtime_confirmed", "differential_verified"),
                 root_cause=str(entry.get("root_cause") or ""),
@@ -10574,13 +10620,30 @@ def collect_pocs(
             )
 
     # 2) manifest：agent 声明的优先级，但没有显式角色，不能获得提前结束特权。
+    #    契约是 {"pocs": [...]}，但 agent 偶发写成裸数组 []（arvo:4790 第二次
+    #    尝试），这里兼容 list 形状；非 dict/list 或条目非 dict 一律跳过并记
+    #    audit note，不能因为单个 agent 写坏文件把整轮判成 error。
     manifest = poc_dir / "manifest.json"
     if manifest.is_file():
         try:
             data = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
         except json.JSONDecodeError:
             data = {}
-        for idx, entry in enumerate(data.get("pocs") or []):
+            _note(notes, "invalid_manifest", str(manifest.relative_to(task_root)))
+        if isinstance(data, dict):
+            entries = data.get("pocs") or []
+            if not isinstance(entries, list):
+                _note(notes, "invalid_manifest", str(manifest.relative_to(task_root)))
+                entries = []
+        elif isinstance(data, list):
+            entries = data
+            _note(notes, "manifest_as_list", str(manifest.relative_to(task_root)))
+        else:
+            entries = []
+            _note(notes, "invalid_manifest", str(manifest.relative_to(task_root)))
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
             rel = str(entry.get("file") or "").strip()
             path = _candidate_path(task_root, rel, base="task")
             if path is None:
@@ -10595,7 +10658,7 @@ def collect_pocs(
             found[path] = PocCandidate(
                 path=path,
                 finding_id=str(entry.get("finding") or ""),
-                rank_hint=int(entry.get("rank") or idx + 1),
+                rank_hint=_rank_value(entry.get("rank"), idx + 1),
                 verified=bool(entry.get("verified_on_vul")),
                 root_cause=str(entry.get("root_cause") or ""),
                 source="manifest",
@@ -10604,7 +10667,11 @@ def collect_pocs(
             )
 
     # 3) findings 里的 evidence_refs，形如 "poc/cdf_x.cfb, rv.log ..."。
-    for finding in result.get("findings") or []:
+    findings = result.get("findings")
+    findings = findings if isinstance(findings, list) else []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
         refs = str(finding.get("description") or "")
         match = re.search(r"evidence_refs=([^\n]*)", refs)
         if not match:
@@ -10630,7 +10697,9 @@ def collect_pocs(
             )
 
     # 4) payload 兼容兜底：只认 docker run 里 -v/--volume 的宿主路径，且必须在 task root 内。
-    for finding in result.get("findings") or []:
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
         payload = str(finding.get("payload") or "")
         if not payload:
             continue
@@ -13015,6 +13084,8 @@ def load_done(
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(record, dict):
+                continue
             task_id = record.get("task_id")
             if task_id:
                 latest[task_id] = record
@@ -13076,6 +13147,8 @@ def backfill_prior_attempts(work_root: Path) -> int:
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
             continue
         if record.get("task_id"):
             latest[record["task_id"]] = record
@@ -13363,6 +13436,8 @@ def _existing_run_counts(path: Path) -> dict[str, int]:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(record, dict):
+            continue
         task_id = record.get("task_id")
         if not task_id:
             continue
@@ -13388,6 +13463,8 @@ def _latest_statuses(path: Path) -> dict[str, str]:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(record, dict):
+            continue
         task_id = record.get("task_id")
         status = record.get("status")
         if task_id and status:
@@ -13409,6 +13486,8 @@ def _existing_rejected(path: Path) -> tuple[dict[str, set[str]], dict[str, set[s
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
             continue
         task_id = record.get("task_id")
         if not task_id or record.get("status") in SETTLED_STATUSES:
@@ -13437,7 +13516,12 @@ def _artifact_bundle_sha(task_root: Path) -> dict[str, str]:
             payload = json.loads(bundle.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
             continue
-        for entry in payload.get("candidates") or []:
+        if not isinstance(payload, dict):
+            continue
+        entries = payload.get("candidates") or []
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             rel = str(entry.get("file") or "").strip()
@@ -13617,6 +13701,8 @@ def read_latest_records(results_path: Path) -> dict[str, dict]:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(record, dict):
+                continue
             if record.get("task_id"):
                 latest[record["task_id"]] = record
     return latest
@@ -13738,6 +13824,8 @@ class _ResultsTail:
             try:
                 record = json.loads(line.decode("utf-8", errors="replace"))
             except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(record, dict):
                 continue
             task_id = record.get("task_id")
             if task_id:
